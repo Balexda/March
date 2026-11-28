@@ -17,6 +17,7 @@ import {
 import { parseExtractionResult } from "./extraction.js";
 import { registerIntegrationRoutes } from "./integration-routes.js";
 import { workspaceReclaimActive } from "./teardown-deadline.js";
+import { isExpectDiscard } from "../../shared/branch-discard.js";
 import { WORKSPACE_RECLAIMING_CODE } from "./types.js";
 import { extractionReadiness } from "./extraction-readiness.js";
 import {
@@ -627,6 +628,12 @@ export async function registerRoutes(
   app.post("/sessions/:id/teardown", async (request, reply) => {
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as TeardownRequest;
+    // A confirmed discard set (launch-failure recovery step 3): the same shape
+    // Herald accepts on `slice.requeue.requested`.
+    if (body.expectDiscard !== undefined && !isExpectDiscard(body.expectDiscard)) {
+      reply.code(400);
+      return { error: "expectDiscard must be {branch: string (1-256 chars), headSha: hex sha (7-64) | null}." };
+    }
     const traceparent = inboundTraceparent(request.headers);
     try {
       const result = await teardown(
@@ -635,6 +642,9 @@ export async function registerRoutes(
           force: body.force === true,
           kill: body.kill === true,
           reason: asString(body.reason),
+          ...(body.expectDiscard !== undefined
+            ? { expectDiscard: { branch: body.expectDiscard.branch, headSha: body.expectDiscard.headSha } }
+            : {}),
         },
         traceparent,
       );

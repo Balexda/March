@@ -39,12 +39,25 @@ import {
 } from "./substrate.js";
 import type {
   SessionRecord,
+  TeardownRefusal,
   TeardownRequest,
   TeardownResult,
   TeardownStep,
 } from "./types.js";
+import {
+  checkConfirmedDiscard,
+  type BranchLoss,
+  type ExpectDiscard,
+} from "../../shared/branch-discard.js";
 
 export const TEARDOWN_DETAIL_LIMIT = 500;
+
+/**
+ * Stable prefix of the failed `branch` step's detail when a guarded teardown
+ * (`expectDiscard`) refused to delete the workspace. {@link TeardownResult.refusal}
+ * carries the structured reason.
+ */
+export const DISCARD_REFUSED_PREFIX = "discard refused:";
 
 /** The requested session does not exist. Routes map this to HTTP 404. */
 export class BroodNotFoundError extends Error {
@@ -246,6 +259,11 @@ async function runTeardown(
 
   const steps: TeardownStep[] = [];
   const warnings: string[] = [];
+  // Set by the discard check (or a compare-and-delete that found the branch
+  // moved) of a guarded teardown; `finish` reports it. Declared before any
+  // early return so `finish` can always read it.
+  let refusal: TeardownRefusal | undefined;
+  let expectedHead: string | null | undefined;
   const startMs = Date.now();
   const span = startBroodSpan({
     name: "brood.teardown",
@@ -510,6 +528,15 @@ async function runTeardown(
       ? "deferred: steward registered or changed during teardown"
       : undefined;
 
+  // 3b. A confirmed discard is re-checked here: every known writer is stopped
+  // (compute and stewards verified gone) and nothing in Git is touched yet.
+  // A refusal keeps both the worktree and the branch. A pass fixes the head the
+  // branch delete compares against, so a later commit fails that delete.
+  if (!gitDeferral && request.expectDiscard && primary.branch && primary.repoPath) {
+    await checkDiscard(request.expectDiscard, primary.repoPath, primary.branch);
+  }
+  const discardDeferral = refusal ? "deferred: discard check refused" : undefined;
+
   let worktreeTimedOut = false;
   // 4. Worktree (re-check after steward; Castra may already have removed it).
   {
@@ -518,8 +545,8 @@ async function runTeardown(
         ? { "march.worktree.path": primary.worktreePath }
         : {}),
     });
-    if (gitDeferral) {
-      steps.push({ step: "worktree", outcome: "skipped", detail: gitDeferral });
+    if (gitDeferral ?? discardDeferral) {
+      steps.push({ step: "worktree", outcome: "skipped", detail: gitDeferral ?? discardDeferral });
     } else if (primary.worktreePath && primary.repoPath) {
       try {
         const worktreePath = primary.worktreePath;
@@ -561,16 +588,36 @@ async function runTeardown(
       (worktreeTimedOut ? "deferred: worktree removal timed out" :
         unremovedStewards(unchangedStewardIds(verifiedStewards))
           ? "deferred: steward registered or changed during teardown" : undefined);
-    if (branchDeferral) {
+    if (refusal) {
+      const detail = `${DISCARD_REFUSED_PREFIX} ${refusal.reason}: ${refusal.detail}`.slice(0, TEARDOWN_DETAIL_LIMIT);
+      steps.push({ step: "branch", outcome: "failed", detail });
+      child.setAttributes({ "march.teardown.refusal": refusal.reason });
+    } else if (branchDeferral) {
       steps.push({ step: "branch", outcome: "skipped", detail: branchDeferral });
     } else if (primary.branch && primary.repoPath) {
       try {
         const repoPath = primary.repoPath;
         const branch = primary.branch;
+        // A guarded teardown deletes only by compare-and-delete against the
+        // head the discard check read; otherwise today's exact-name delete.
+        const workspace = expectedHead === undefined ? { branch } : { branch, expectedHead };
         const res = await call("branch deletion", 4_000, (signal) => withWorkspaceReclaim(primary.id, async () => {
           requireWorkspaceOwnership("branch deletion");
-          return d.substrate.removeWorkspace(repoPath, { branch }, signal);
+          return d.substrate.removeWorkspace(repoPath, workspace, signal);
         }), true, cleanupEnd);
+        if (res.branchMoved && expectedHead !== undefined) {
+          const observed = res.branchMoved.observedHead;
+          refusal = {
+            reason: "discard_moved",
+            branch,
+            ...(observed ? { observedHead: observed } : {}),
+            detail: `branch ${branch} moved after the discard check` +
+              (observed ? ` (head ${observed.slice(0, 8)}, checked ${expectedHead?.slice(0, 8) ?? "absent"})` : ""),
+          };
+          warnings.push(`${DISCARD_REFUSED_PREFIX} ${refusal.detail}`);
+          child.setAttributes({ "march.teardown.refusal": refusal.reason });
+          throw new Error(`${DISCARD_REFUSED_PREFIX} ${refusal.reason}: ${refusal.detail}`);
+        }
         if (!res.branchDeleted) {
           throw new Error(`branch "${primary.branch}" may still exist`);
         }
@@ -578,7 +625,7 @@ async function runTeardown(
       } catch (err) {
         const detail = message(err);
         steps.push({ step: "branch", outcome: "failed", detail });
-        warnings.push(detail);
+        if (!refusal) warnings.push(detail);
       }
     } else {
       steps.push({ step: "branch", outcome: "skipped" });
@@ -594,6 +641,56 @@ async function runTeardown(
   return finalize(
     stewardRemovalFailed ? "error" : failed || changedSteward ? "partial" : "success",
   );
+
+  /**
+   * Re-read what deleting `branch` would lose and check it against the
+   * confirmed discard (the rule shared with the legate). Sets `refusal` on a
+   * mismatch or an unknown, else `expectedHead` for the compare-and-delete.
+   */
+  async function checkDiscard(expect: ExpectDiscard, repoPath: string, branch: string): Promise<void> {
+    const child = span.startChild("brood.teardown.discard_check", { "march.branch": branch });
+    let loss: BranchLoss | undefined;
+    let readError: string | undefined;
+    const read = d.substrate.readBranchLoss?.bind(d.substrate);
+    if (!read) {
+      readError = "the teardown substrate cannot read branch history";
+    } else {
+      try {
+        loss = await call("discard check", 3_000, (signal) => read(repoPath, branch, signal), false, worktreeEnd);
+      } catch (err) {
+        readError = message(err);
+      }
+    }
+    const check = checkConfirmedDiscard(expect, branch, loss);
+    if (check.ok && loss && (!loss.exists || loss.head)) {
+      expectedHead = loss.exists ? loss.head! : null;
+      child.setAttributes({ "march.teardown.refusal": "none" });
+      child.end();
+      return;
+    }
+    if (!check.ok && check.refuse) {
+      refusal = {
+        reason: check.refusal,
+        branch,
+        ...(check.loss?.head ? { observedHead: check.loss.head } : {}),
+        ...(check.loss ? { commitCount: check.loss.commitCount } : {}),
+        detail: check.reason.slice(0, TEARDOWN_DETAIL_LIMIT),
+      };
+    } else {
+      const why = !check.ok ? check.detail : `could not read the head of ${branch}`;
+      refusal = {
+        reason: "unverified",
+        branch,
+        detail: (readError ? `${why}: ${readError}` : why).slice(0, TEARDOWN_DETAIL_LIMIT),
+      };
+    }
+    warnings.push(`${DISCARD_REFUSED_PREFIX} ${refusal.detail}`);
+    child.setAttributes({
+      "march.teardown.refusal": refusal.reason,
+      "march.teardown.detail": refusal.detail,
+    });
+    child.end({ error: true });
+  }
 
   async function stopCompute(): Promise<TeardownStep> {
     const child = span.startChild("brood.teardown.stop");
@@ -789,7 +886,10 @@ async function runTeardown(
         ...(step.detail ? { detail: step.detail } : {}),
       });
     }
-    span.setAttributes({ "march.teardown.outcome": outcome });
+    span.setAttributes({
+      "march.teardown.outcome": outcome,
+      ...(refusal ? { "march.teardown.refusal": refusal.reason } : {}),
+    });
     span.end({ error: outcome !== "success" });
     recordBroodTeardown({
       kind: primary.kind,
@@ -798,7 +898,7 @@ async function runTeardown(
       durationSeconds: (Date.now() - startMs) / 1000,
     });
 
-    return { id: primary.id, status: finalStatus, steps, warnings };
+    return { id: primary.id, status: finalStatus, steps, warnings, ...(refusal ? { refusal } : {}) };
   }
 }
 

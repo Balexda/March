@@ -1,0 +1,145 @@
+/**
+ * @l0 @deterministic @ci
+ */
+import { describe, expect, it } from "vitest";
+import {
+  branchLossWalk,
+  checkConfirmedDiscard,
+  isExpectDiscard,
+  walkAsync,
+  walkSync,
+  type BranchLoss,
+  type GitResult,
+} from "./branch-discard.js";
+
+const HEAD = "a".repeat(40);
+const OTHER = "b".repeat(40);
+const loss = (over: Partial<BranchLoss> = {}): BranchLoss => ({
+  exists: true, head: HEAD, commitCount: 1, commits: [HEAD], ...over,
+});
+
+describe("checkConfirmedDiscard", () => {
+  const expect_ = (headSha: string | null, branch = "feature/x") => ({ branch, headSha });
+
+  it("passes when the unpushed head is the confirmed one (full or >=7-char prefix)", () => {
+    expect(checkConfirmedDiscard(expect_(HEAD), "feature/x", loss())).toEqual({ ok: true });
+    expect(checkConfirmedDiscard(expect_(HEAD.slice(0, 7).toUpperCase()), "feature/x", loss())).toEqual({ ok: true });
+  });
+
+  it("passes when there is less to lose than confirmed: nothing unpushed, or no branch", () => {
+    expect(checkConfirmedDiscard(expect_(HEAD), "feature/x", loss({ commitCount: 0, commits: [] }))).toEqual({ ok: true });
+    expect(checkConfirmedDiscard(expect_(null), "feature/x", { exists: false, commitCount: 0, commits: [] }))
+      .toEqual({ ok: true });
+  });
+
+  it("refuses a different branch as discard_moved", () => {
+    expect(checkConfirmedDiscard(expect_(HEAD, "feature/y"), "feature/x", loss()))
+      .toMatchObject({ ok: false, refuse: true, refusal: "discard_moved", branch: "feature/x" });
+  });
+
+  it("refuses when git cannot answer as unverified", () => {
+    expect(checkConfirmedDiscard(expect_(HEAD), "feature/x", undefined))
+      .toMatchObject({ ok: false, refuse: false, refusal: "unverified" });
+  });
+
+  it("refuses a head that moved past the confirmation, and any unpushed commit confirmed as none", () => {
+    const moved = checkConfirmedDiscard(expect_(OTHER), "feature/x", loss({ commitCount: 2, commits: [HEAD, OTHER] }));
+    expect(moved).toMatchObject({ ok: false, refuse: true, refusal: "discard_moved" });
+    expect(!moved.ok && moved.refuse && moved.reason).toContain("2 unpushed commits");
+    expect(checkConfirmedDiscard(expect_(null), "feature/x", loss()))
+      .toMatchObject({ ok: false, refuse: true, refusal: "discard_moved" });
+  });
+
+  it("does not accept a prefix shorter than 7 characters", () => {
+    // The wire validator already rejects these; the decision must not rely on it.
+    expect(checkConfirmedDiscard(expect_(HEAD.slice(0, 6)), "feature/x", loss()))
+      .toMatchObject({ ok: false, refusal: "discard_moved" });
+  });
+
+  it("uses the branch tip as the unpushed head, not rev-list order", () => {
+    expect(checkConfirmedDiscard(expect_(HEAD), "feature/x", loss({ commits: [OTHER, HEAD], commitCount: 2 })))
+      .toEqual({ ok: true });
+  });
+});
+
+describe("isExpectDiscard", () => {
+  it.each([
+    [{ branch: "feature/x", headSha: null }, true],
+    [{ branch: "feature/x", headSha: "abcdef0" }, true],
+    [{ branch: "feature/x", headSha: "A".repeat(64) }, true],
+    [{ branch: "", headSha: null }, false],
+    [{ branch: "x".repeat(257), headSha: null }, false],
+    [{ branch: "feature/x", headSha: "abcdef" }, false],
+    [{ branch: "feature/x", headSha: "z".repeat(40) }, false],
+    [{ branch: "feature/x" }, false],
+    [{ branch: "feature/x", headSha: null, extra: 1 }, false],
+    [[], false],
+    [null, false],
+    ["feature/x", false],
+  ])("%j → %s", (value, ok) => {
+    expect(isExpectDiscard(value)).toBe(ok);
+  });
+});
+
+describe("branchLossWalk", () => {
+  /** A fake git keyed by the first argv word. */
+  function fakeGit(map: Record<string, GitResult>, seen: string[][] = []) {
+    return (args: readonly string[]): GitResult => {
+      seen.push([...args]);
+      const key = args[0] === "rev-list" ? `rev-list ${args[1]?.startsWith("--count") ? "count" : "list"}` : args[0]!;
+      return map[key] ?? { code: 0, stdout: "" };
+    };
+  }
+
+  it("reads one snapshot relative to the tip SHA it read", async () => {
+    const seen: string[][] = [];
+    const git = fakeGit({
+      "rev-parse": { code: 0, stdout: HEAD + "\n" },
+      "symbolic-ref": { code: 0, stdout: "origin/main\n" },
+      "show-ref": { code: 0, stdout: "" },
+      "rev-list count": { code: 0, stdout: "1\n" },
+      "rev-list list": { code: 0, stdout: HEAD + "\n" },
+      log: { code: 0, stdout: "a.txt\n\nb.txt\n" },
+    }, seen);
+    const sync = walkSync(branchLossWalk("feature/x"), git);
+    expect(sync).toEqual({ exists: true, head: HEAD, commitCount: 1, commits: [HEAD], touchedFileCount: 2 });
+    expect(await walkAsync(branchLossWalk("feature/x"), async (a) => git(a))).toEqual(sync);
+    const revLists = seen.filter((a) => a[0] === "rev-list" || a[0] === "log");
+    for (const args of revLists) {
+      expect(args).toContain(HEAD);
+      expect(args).not.toContain("refs/heads/feature/x");
+      expect(args).toContain("refs/heads/main");
+    }
+  });
+
+  it("keeps 64-character commit ids (SHA-256 repositories)", () => {
+    const tip = "e".repeat(64);
+    expect(walkSync(branchLossWalk("feature/x"), fakeGit({
+      "rev-parse": { code: 0, stdout: tip + "\n" },
+      "rev-list count": { code: 0, stdout: "1\n" },
+      "rev-list list": { code: 0, stdout: tip + "\n" + "f".repeat(50) + "\n" },
+    }))).toMatchObject({ exists: true, head: tip, commitCount: 1, commits: [tip] });
+    // A 41-63 character "id" is not a commit id.
+    expect(walkSync(branchLossWalk("feature/x"), fakeGit({ "rev-parse": { code: 0, stdout: "a".repeat(50) } })))
+      .toBeUndefined();
+  });
+
+  it("reports an absent branch as nothing to lose", () => {
+    expect(walkSync(branchLossWalk("feature/x"), fakeGit({ "rev-parse": { code: 1, stdout: "" } })))
+      .toEqual({ exists: false, commitCount: 0, commits: [] });
+  });
+
+  it("returns undefined when git cannot answer", () => {
+    expect(walkSync(branchLossWalk("feature/x"), fakeGit({ "rev-parse": { code: 128, stdout: "" } }))).toBeUndefined();
+    expect(walkSync(branchLossWalk("feature/x"), fakeGit({
+      "rev-parse": { code: 0, stdout: HEAD },
+      "rev-list count": { code: 128, stdout: "" },
+    }))).toBeUndefined();
+    // A count that disagrees with the list is not trusted.
+    expect(walkSync(branchLossWalk("feature/x"), fakeGit({
+      "rev-parse": { code: 0, stdout: HEAD },
+      "rev-list count": { code: 0, stdout: "2" },
+      "rev-list list": { code: 0, stdout: "" },
+    }))).toBeUndefined();
+  });
+});

@@ -1,9 +1,12 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
+  readBranchLossAsync,
   removeSpawnWorktreeExactAsync,
   type RemoveWorktreeResult,
+  type WorkspaceTarget,
 } from "../worktree.js";
+import type { BranchLoss } from "../../shared/branch-discard.js";
 
 export interface ComputeTarget {
   sessionId: string;
@@ -23,12 +26,23 @@ export interface TeardownSubstrate {
   /** Resolve only after verifying absence. Throw on failed or unverified removal. */
   removeCompute(target: ComputeTarget, stopped?: StopComputeResult, signal?: AbortSignal): Promise<void>;
 
-  /** Reclaim only the supplied worktree path or branch. */
+  /**
+   * Reclaim only the supplied worktree path or branch. With `expectedHead`,
+   * delete the branch only while it still points there (compare-and-delete)
+   * and report `branchMoved` when it does not; never delete it unconditionally.
+   */
   removeWorkspace(
     repoRoot: string,
-    target: { worktreePath?: string; branch?: string },
+    target: WorkspaceTarget,
     signal?: AbortSignal,
   ): RemoveWorktreeResult | Promise<RemoveWorktreeResult>;
+
+  /**
+   * What deleting `branch` would discard (the shared `branchLossWalk` rule), or
+   * undefined when it cannot be read. A substrate without it cannot verify a
+   * confirmed discard, so such a teardown is refused as `unverified`.
+   */
+  readBranchLoss?(repoRoot: string, branch: string, signal?: AbortSignal): Promise<BranchLoss | undefined>;
 }
 
 const execFileAsync = promisify(execFile);
@@ -127,4 +141,5 @@ export const hostTeardownSubstrate: TeardownSubstrate = {
   stopCompute: stopHostCompute,
   removeCompute: removeHostCompute,
   removeWorkspace: removeSpawnWorktreeExactAsync,
+  readBranchLoss: readBranchLossAsync,
 };

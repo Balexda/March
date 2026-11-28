@@ -184,6 +184,70 @@ returns `torndown` with empty steps and warnings. Errors use `{ error: string }`
 with 404 for unknown IDs, 409 when force is required, and 500 for unexpected
 teardown errors.
 
+#### Guarded teardown (`expectDiscard`)
+
+The request may also carry `expectDiscard: { branch, headSha }`, the discard
+set a caller confirmed (launch-failure recovery step 3). `branch` is 1–256
+characters; `headSha` is 7–64 hex characters, or `null` for "nothing
+unpushed". No other keys are allowed; any other shape returns 400. A request
+without it behaves as before.
+
+When it is present and the group's primary record has a branch and a repo
+path, Brood re-checks it after compute is stopped and every steward is
+verified removed, and before the worktree step. It reads what deleting the
+branch would lose with the rule Hatchery's collision evidence uses
+(`src/shared/branch-discard.ts`): the commits reachable from the branch tip
+that are on no remote ref and not on the local default branch, all relative to
+the one tip SHA it read. The same module holds the refusal decision
+(`checkConfirmedDiscard`), shared with the legate. Brood refuses when:
+
+- the branch is not `expectDiscard.branch` (`discard_moved`);
+- git cannot answer, the read times out (3 seconds, inside the worktree
+  step's window), or the substrate cannot read branch history (`unverified`);
+- there are unpushed commits and the tip is not `headSha` (a prefix of at
+  least 7 characters matches), or there are any when `headSha` is `null`
+  (`discard_moved`).
+
+Fewer commits than confirmed, or none, passes. A pass fixes the tip Brood
+read, and the branch step then deletes by compare-and-delete
+(`git update-ref -d refs/heads/<branch> <tip>`) instead of `git branch -D`.
+A commit that lands after the check makes the delete fail and the branch is
+kept. When the check saw no branch, one that exists at the branch step is
+kept. Because `update-ref` does not refuse a checked-out branch, the host
+substrate first checks `git worktree list` and keeps a branch that is still
+checked out. It also keeps a branch that is a symbolic ref, and deletes with
+`--no-deref`, so the delete never reaches the branch a ref points at.
+Exact-path removal and the never-prune rule (#155) are unchanged.
+
+A refusal returns 200 with a `tearing-down` result, like any retryable step
+failure, plus a `refusal` field:
+
+```ts
+refusal?: {
+  reason: "discard_moved" | "unverified";
+  branch: string;
+  observedHead?: string; // the tip Brood read, when it read one
+  commitCount?: number;  // unpushed commits it counted, when it counted them
+  detail: string;
+}
+```
+
+The `branch` step is `failed` with a detail that starts `discard refused:`
+followed by the reason. A refusal at the check keeps the worktree and the
+branch: the `worktree` step is `skipped` with `deferred: discard check
+refused`. The compute and stewards removed before the check stay removed. A
+refusal at the compare-and-delete comes after the worktree was removed. The
+branch and its commits are kept. The session stays retryable, and a later
+request with a matching confirmation can complete it. `BroodClient.teardown`
+returns the field unchanged, and the legate seam (`broodTeardown`) returns it
+as `refusal` with `ok: false, deferred: true`, so a caller can tell a refusal
+apart from a generic deferral. A later teardown without `expectDiscard` is not
+guarded. Brood does not remember an earlier refusal.
+
+`march brood teardown <id> --expect-branch <branch> [--expect-head <sha>]`
+sends the guard (`--expect-head` omitted means `headSha: null`) and prints
+the refusal on stderr.
+
 A steward ID resolves to its owning spawn for admission. Created and running
 spawns require force. Brood records that requirement before archiving and
 enforces it on retries while teardown is in progress. Older in-progress spawn
@@ -191,7 +255,7 @@ records with unknown admission state also require force. Accepted cleanup
 reasons are stored on the primary record as `teardownReason`, alongside the
 original `failureReason`. Omitting a reason on retry preserves the stored value.
 
-`march brood teardown <id> [--force] [--kill] [--reason <text>] [--json]`
+`march brood teardown <id> [--force] [--kill] [--reason <text>] [--expect-branch <branch> [--expect-head <sha>]] [--json]`
 sends the request to Brood. The response contains the primary session ID,
 status, ordered cleanup steps, and warnings. Ordinary forced teardown of
 ephemeral compute checks for a graceful stop before capturing final evidence.
@@ -238,6 +302,7 @@ aborts in-flight Castra list and remove requests.
 | Graceful compute stop | 10s |
 | Compute removal | 6s |
 | Castra steward cleanup across the group | 8s |
+| Guarded-teardown discard check (`expectDiscard` only) | 3s |
 | Exact worktree removal and exact branch deletion | 4s each |
 
 A deadline reports the affected operation in the response and trace. A log
@@ -448,7 +513,8 @@ on these errors and when Brood is unreachable.
 
 Expected teardown-step failures return 200 with a `tearing-down` result and
 failed steps or warnings. A steward-removal failure reports `steward` as
-`failed` and `worktree` and `branch` as `skipped` with a deferral detail.
+`failed` and `worktree` and `branch` as `skipped` with a deferral detail. A guarded-teardown refusal reports `branch` as `failed` with a
+`discard refused:` detail and adds `refusal` to the result.
 A later teardown request can retry. Completion is signaled by `torndown`
 in the response body.
 

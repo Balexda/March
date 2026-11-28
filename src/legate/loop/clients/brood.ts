@@ -1,5 +1,11 @@
 import { BroodClient, BroodNotFoundError } from "../../../brood/service/client.js";
-import type { RegisterSessionInput, SessionRecord, UpdateSessionInput } from "../../../brood/service/types.js";
+import type {
+  RegisterSessionInput,
+  SessionRecord,
+  TeardownRefusal,
+  UpdateSessionInput,
+} from "../../../brood/service/types.js";
+import type { ExpectDiscard } from "../../../shared/branch-discard.js";
 import {
   buildTraceparent,
   spanIdForDispatch,
@@ -17,8 +23,8 @@ import {
 export interface BroodSeam {
   teardown(
     id: string,
-    request?: { force?: boolean; kill?: boolean; reason?: string },
-  ): Promise<{ id: string; status: string; warnings?: string[] }>;
+    request?: { force?: boolean; kill?: boolean; reason?: string; expectDiscard?: ExpectDiscard },
+  ): Promise<{ id: string; status: string; warnings?: string[]; refusal?: TeardownRefusal }>;
   list(filter?: { kind?: SessionRecord["kind"]; status?: SessionRecord["status"] }): Promise<SessionRecord[]>;
   register(input: RegisterSessionInput): Promise<SessionRecord>;
   update(id: string, changes: UpdateSessionInput): Promise<SessionRecord>;
@@ -33,6 +39,13 @@ export interface BroodTeardownOptions {
   readonly force?: boolean;
   readonly kill?: boolean;
   readonly reason?: string;
+  /**
+   * The discard set the caller confirmed (launch-failure recovery step 3).
+   * Brood re-checks it against git after stopping every writer and refuses
+   * (see {@link BroodTeardownResult.refusal}) instead of deleting unconfirmed
+   * unpushed commits. Omitted = today's unconditional teardown.
+   */
+  readonly expectDiscard?: ExpectDiscard;
   /**
    * Trace key identifying the trace this teardown belongs to — the slice id for a
    * terminal-PR cleanup, the session id for a ghost-steward cleanup. Translated to
@@ -84,6 +97,12 @@ export interface BroodTeardownResult {
   readonly notTracked: boolean;
   /** Brood accepted teardown and retained a non-terminal lifecycle state. */
   readonly deferred?: true;
+  /**
+   * Brood kept the workspace because the confirmed discard no longer matched
+   * (`discard_moved`) or could not be verified (`unverified`). Always with
+   * `ok:false, deferred:true`; distinguishes the refusal from a generic retry.
+   */
+  readonly refusal?: TeardownRefusal;
   readonly detail: string;
 }
 
@@ -107,10 +126,15 @@ export async function broodTeardown(
   // (tests) is used as-is.
   const c = client ?? teardownClient(opts);
   try {
-    const res = await c.teardown(sessionId, { force: opts.force, kill: opts.kill, reason: opts.reason });
+    const res = await c.teardown(sessionId, {
+      force: opts.force,
+      kill: opts.kill,
+      reason: opts.reason,
+      ...(opts.expectDiscard ? { expectDiscard: opts.expectDiscard } : {}),
+    });
     const detail = summarizeTeardown(res);
     if (res.status === "torndown") return { ok: true, notTracked: false, detail };
-    return { ok: false, notTracked: false, deferred: true, detail };
+    return { ok: false, notTracked: false, deferred: true, ...(res.refusal ? { refusal: res.refusal } : {}), detail };
   } catch (err) {
     if (err instanceof BroodNotFoundError) {
       return { ok: false, notTracked: true, detail: err.message };

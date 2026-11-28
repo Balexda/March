@@ -970,6 +970,45 @@ describe.skipIf(!sqliteAvailable)("brood routes", () => {
     expect((await app.inject({ method: "POST", url: "/sessions/live/teardown", payload: {} })).statusCode).toBe(409);
   });
 
+  it("POST /sessions/:id/teardown validates expectDiscard and carries it to teardown", async () => {
+    const requests: TeardownRequest[] = [];
+    const refused: TeardownResult = {
+      id: "s1",
+      status: "tearing-down",
+      steps: [{ step: "branch", outcome: "failed", detail: "discard refused: discard_moved: moved" }],
+      warnings: [],
+      refusal: { reason: "discard_moved", branch: "feature/x", observedHead: "a".repeat(40), commitCount: 2, detail: "moved" },
+    };
+    const { app } = await buildApp(async (_id, request) => {
+      requests.push(request);
+      return refused;
+    });
+    for (const expectDiscard of [
+      { branch: "feature/x" },
+      { branch: "", headSha: null },
+      { branch: "feature/x", headSha: "abc" },
+      { branch: "feature/x", headSha: null, extra: true },
+      "feature/x",
+    ]) {
+      const res = await app.inject({ method: "POST", url: "/sessions/s1/teardown", payload: { expectDiscard } });
+      expect(res.statusCode, JSON.stringify(expectDiscard)).toBe(400);
+    }
+    expect(requests).toEqual([]);
+
+    const res = await app.inject({
+      method: "POST", url: "/sessions/s1/teardown",
+      payload: { force: true, expectDiscard: { branch: "feature/x", headSha: "abcdef1" } },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual(refused);
+    expect(requests).toEqual([{
+      force: true, kill: false, reason: undefined, expectDiscard: { branch: "feature/x", headSha: "abcdef1" },
+    }]);
+    // A request without it is unchanged.
+    await app.inject({ method: "POST", url: "/sessions/s1/teardown", payload: { force: true } });
+    expect(requests[1]).not.toHaveProperty("expectDiscard");
+  });
+
   it("retries group cleanup by a torn-down steward ID and preserves the original archive", async () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "brood-group-teardown-"));
     const archiveDir = broodArchiveDir("spawn-1", homeDir);
