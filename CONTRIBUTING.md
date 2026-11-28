@@ -6,6 +6,7 @@
 npm install
 npm run build        # Build with tsup
 npm run typecheck    # Type-check without emitting
+npm run lint         # ESLint: new violations only (see below)
 npm test             # Run the aggregate deterministic PR gate
 ```
 
@@ -132,6 +133,7 @@ Day-to-day commands:
 - **`npm run test:l3-cassette`** — runs the L3 cassette-ready deterministic PR-gate layer: system coverage tagged `@l3 @deterministic @ci`, excluding quarantine.
 - **`npm test`** — runs the full deterministic PR gate by invoking `npm run test:l0`, `npm run test:l1`, `npm run test:l2-cassette`, and `npm run test:l3-cassette` sequentially, stopping at the first failing layer. It is the aggregate gate, not a synonym for one layer.
 - **`npm run typecheck`** — `tsc --noEmit`.
+- **`npm run lint`** — ESLint over `src/` with the narrow rule set in `eslint.config.mjs`: unawaited promises, `fetch` without a `signal`, blocking child processes outside one-shot CLI paths, disabled TLS verification, and a few always-a-bug core rules. Each rule maps to a defect class reviewers kept finding by hand; none is stylistic. Violations that predate the linter are listed in `eslint-suppressions.json`, so only new ones fail. `npm run lint:prune` shrinks that baseline after you fix one (lint fails on a stale entry until you do). `npm run lint:baseline` rewrites it wholesale and is for rule changes only, never for getting a new violation past the gate.
 
 Every layer is free to run and finishes in minutes; CI runs the same staged
 scripts as separate jobs on pull requests and on pushes to `main`. A push to a

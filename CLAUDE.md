@@ -134,6 +134,7 @@ Quick pointers:
 
 ```bash
 npm run typecheck
+npm run lint
 npm run build
 npm test
 ```

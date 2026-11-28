@@ -1,0 +1,77 @@
+{
+  "src/brood/service/steward-removal.ts": {
+    "no-restricted-syntax": {
+      "count": 1
+    }
+  },
+  "src/brood/worktree.ts": {
+    "no-restricted-syntax": {
+      "count": 8
+    }
+  },
+  "src/hatchery/integration-deadline.ts": {
+    "no-restricted-syntax": {
+      "count": 1
+    }
+  },
+  "src/hatchery/integration-publisher.ts": {
+    "no-restricted-syntax": {
+      "count": 1
+    }
+  },
+  "src/hatchery/launch-failure-evidence.ts": {
+    "no-restricted-syntax": {
+      "count": 1
+    }
+  },
+  "src/hatchery/orphan-branch.ts": {
+    "no-restricted-syntax": {
+      "count": 1
+    }
+  },
+  "src/hatchery/service/client.ts": {
+    "no-restricted-syntax": {
+      "count": 2
+    }
+  },
+  "src/hatchery/spawn-handoff.ts": {
+    "no-restricted-syntax": {
+      "count": 5
+    }
+  },
+  "src/legate/loop/coordinator.test.ts": {
+    "@typescript-eslint/await-thenable": {
+      "count": 1
+    }
+  },
+  "src/observe/sense-io.ts": {
+    "@typescript-eslint/await-thenable": {
+      "count": 1
+    }
+  },
+  "src/spawn/container-launch.ts": {
+    "no-restricted-syntax": {
+      "count": 8
+    }
+  },
+  "src/spawn/snapshot-build.ts": {
+    "no-restricted-syntax": {
+      "count": 2
+    }
+  },
+  "src/spawn/snapshot.ts": {
+    "no-restricted-syntax": {
+      "count": 1
+    }
+  },
+  "src/tessera/provider-health.test.ts": {
+    "@typescript-eslint/no-floating-promises": {
+      "count": 1
+    }
+  },
+  "src/tessera/provision.ts": {
+    "no-restricted-syntax": {
+      "count": 1
+    }
+  }
+}

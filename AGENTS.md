@@ -86,9 +86,15 @@ Run these after structural or runtime changes:
 
 ```bash
 npm run typecheck
+npm run lint
 npm run build
 npm test
 ```
+
+`npm run lint` (ESLint, `eslint.config.mjs`) fails only on violations that are
+not in the baseline `eslint-suppressions.json`. Fix a new violation instead of
+adding it to the baseline; after fixing a baselined one, run
+`npm run lint:prune` and commit the smaller baseline.
 
 For CLI-entrypoint changes, also spot-check:
 
