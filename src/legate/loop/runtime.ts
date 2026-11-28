@@ -28,6 +28,8 @@ import {
 } from "../../observability/loop-metrics.js";
 import { probeServices, type ServicesHealth } from "./service-health.js";
 import { findWorktreePathForBranch } from "../../hatchery/orphan-branch.js";
+import { lostWorkOnDelete } from "../../hatchery/launch-failure-evidence.js";
+import { remediationFor } from "./pure/remediation.js";
 import { stampDwell } from "./pure/dwell.js";
 import { createServiceLogger, resolveServiceLogFilePath } from "../../observability/logger.js";
 import { emitLoopLog } from "../../observability/logs.js";
@@ -412,6 +414,7 @@ export async function respondToEscalation(input: RespondInput): Promise<RespondR
  */
 export async function requeueSlice(input: RequeueInput): Promise<RequeueResult> {
   const profile = input.profile;
+  const remediation = remediationAttr(profile, input.sliceId);
   const finish = (result: RequeueResult): RequeueResult => {
     emitLoopSpan({
       name: "legate.requeue.request",
@@ -424,7 +427,10 @@ export async function requeueSlice(input: RequeueInput): Promise<RequeueResult> 
         "march.requeue.close_pr": input.closePr === true,
         "march.requeue.release_merged": input.releaseMerged === true,
         "march.requeue.requested": result.requested ?? false,
+        // Confirmed against a shown discard set (step 3), or a legacy unconfirmed requeue.
+        "march.requeue.confirmed": input.expectDiscard !== undefined,
         "march.operator": operatorOf(input),
+        ...remediation,
       },
     });
     recordOperatorAction("requeue", result.ok ? "accepted" : "refused");
@@ -454,6 +460,7 @@ export async function requeueSlice(input: RequeueInput): Promise<RequeueResult> 
       ...(input.releaseMerged === true ? { releaseMerged: true } : {}),
       ...(input.operator ? { operator: input.operator } : {}),
       ...(input.reason ? { reason: input.reason } : {}),
+      ...(input.expectDiscard ? { expectDiscard: { branch: input.expectDiscard.branch, headSha: input.expectDiscard.headSha } } : {}),
     }, attributionOf(input));
   } catch (err: any) {
     return finish({
@@ -497,6 +504,19 @@ function attributionOf(input: OperatorFields, fallbackNote?: string): OperatorAt
  * refusal; profile-level levers (tick/pause/resume) have no slice and emit a root
  * span instead.
  */
+/**
+ * The remediation the engine was serving for this slice when the operator acted
+ * (`march.remediation`, step 3): the bounded action enum, or `unescalated`. Read
+ * from the warm working state before the request is appended.
+ */
+function remediationAttr(profile: string, sliceId: string): { "march.remediation": string } {
+  const raw = runtimes.get(profile)?.workingState;
+  const slices = raw?.slices;
+  const slice = slices && Object.hasOwn(slices, sliceId) ? slices[sliceId] : undefined;
+  const remediation = remediationFor({ sliceId, slice, raw, nowMs: Date.now() });
+  return { "march.remediation": remediation?.action ?? "unescalated" };
+}
+
 function finishOperatorAction<R extends OperatorActionResult>(
   action: OperatorAction,
   input: OperatorFields & { profile?: string; sliceId?: string },
@@ -779,9 +799,10 @@ export async function resendReviewThreads(input: ResendThreadsInput): Promise<Re
 export async function requestRecovery(input: RecoverInput): Promise<OperatorActionResult> {
   const target = sliceTarget(input);
   if (!target.ok) return finishOperatorAction("recover", input, target.result);
+  const remediation = remediationAttr(input.profile, input.sliceId);
   const failed = await appendOperatorRequest(input, { type: "slice.recovery.requested", sliceId: input.sliceId }, "recovery");
-  if (failed) return finishOperatorAction("recover", input, failed);
-  return finishOperatorAction("recover", input, { ok: true, profile: input.profile, sliceId: input.sliceId, requested: true });
+  if (failed) return finishOperatorAction("recover", input, failed, remediation);
+  return finishOperatorAction("recover", input, { ok: true, profile: input.profile, sliceId: input.sliceId, requested: true }, remediation);
 }
 
 function now() {
@@ -1229,6 +1250,7 @@ async function tickProfile(rt: ProfileRuntime, history: ReviewRequestHistory, sp
       closePr: closePrGh,
       deleteRemoteBranch: deleteRemoteBranchGh,
       findWorktreeForBranch: (repoPath, branch) => findWorktreePathForBranch(repoPath, branch),
+      lostWork: (repoPath, branch) => lostWorkOnDelete(repoPath, branch),
     },
     mergeNow: {
       readPr: readLivePrGh,

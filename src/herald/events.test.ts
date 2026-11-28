@@ -367,6 +367,12 @@ describe("reduce / fold", () => {
     );
     expect(requested.slices.s1!.requeueRequested).toEqual({ seq: 4, closePr: true, operator: "jb", reason: "died" });
     expect(entityRefOf({ type: "slice.requeue.requested", sliceId: "s1" })).toEqual({ kind: "slice", id: "s1" });
+    // Step 3: the confirmed discard set rides on the pending request.
+    const confirmed = foldEvents(
+      [ev({ type: "slice.requeue.requested", sliceId: "s1", expectDiscard: { branch: "feature/b", headSha: null } })],
+      structuredClone(base),
+    );
+    expect(confirmed.slices.s1!.requeueRequested).toMatchObject({ closePr: false, expectDiscard: { branch: "feature/b", headSha: null } });
 
     const refused = foldEvents([ev({ type: "slice.requeue.refused", sliceId: "s1", reason: "open PR" })], structuredClone(requested));
     expect(refused.slices.s1!.requeueRequested).toBeUndefined();

@@ -427,3 +427,115 @@ describe("recovery: exhausted relaunch rung with a listed dead session (#587)", 
     expect(d.action).toBe("complete");
   });
 });
+
+describe("recovery rung 3 reclaims a no-PR workspace (launch-failure recovery step 3)", () => {
+  const SHA = "ada24ade" + "0".repeat(32);
+  const noPr = (over: Record<string, unknown> = {}) => loopState({
+    raw: { transient_retry_counts: {}, slices: { s1: { stage: "escalated", escalated_reason: "needs_human", branch: "smithy/forge/x", worker_session_id: null, ...over } } },
+    recoveryRequests: ["s1"],
+  });
+  const tearCtx = () => ctx({
+    broodTeardown: vi.fn().mockResolvedValue({ ok: true, notTracked: false, detail: "ok" }),
+    broodRegister: vi.fn().mockResolvedValue({ ok: true, detail: "ok" }),
+  });
+  const requeueDeps = (lostWork: any) => ({ closePr: vi.fn(), deleteRemoteBranch: vi.fn(), lostWork });
+
+  it("tears the workspace down through Brood, then tombstones", async () => {
+    const s = noPr();
+    const c = tearCtx();
+    const res = await apply(assess(s), c, s, requeueDeps(() => ({ exists: true, commitCount: 0, commits: [] })));
+    expect(c.broodRegister).toHaveBeenCalledWith(expect.objectContaining({ branch: "feature/smithy/forge/x" }));
+    expect(c.broodTeardown).toHaveBeenCalled();
+    expect(res.actions.map((a: any) => a.action)).toEqual(["recovery-reclaim", "recovery-nuke"]);
+    expect(emitted(c)).toContainEqual({ type: "slice.recovery.requested", sliceId: "s1", rung: 3 });
+  });
+
+  it("refuses over unpushed commits: nothing torn down, still escalated, commits recorded", async () => {
+    const s = noPr();
+    const c = tearCtx();
+    const res = await apply(assess(s), c, s, requeueDeps(() => ({ exists: true, commitCount: 1, commits: [SHA], touchedFileCount: 13 })));
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unpushed_work" }));
+    expect(emitted(c)).not.toContainEqual(expect.objectContaining({ type: "slice.recovery.requested" }));
+    expect(s.raw.slices.s1).toMatchObject({ stage: "escalated", unpushed_work: { commits: [SHA], commitCount: 1 } });
+    expect(s.raw.slices.s1.recovery_rung).toBeUndefined();
+  });
+
+  it("refuses when git cannot say what would be lost", async () => {
+    const s = noPr();
+    const c = tearCtx();
+    const res = await apply(assess(s), c, s, requeueDeps(() => undefined));
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unverified" }));
+  });
+
+  it("a failed teardown keeps the walk at rung 3 and gives up after the budget", async () => {
+    const s = noPr();
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({ ok: false, notTracked: false, detail: "brood down" }),
+      broodRegister: vi.fn().mockResolvedValue({ ok: true, detail: "ok" }),
+    });
+    const d = requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] }));
+    let res = await apply(assess(s), c, s, d);
+    expect(res.actions[0]).toMatchObject({ action: "recovery-reclaim-failed" });
+    expect(s.raw.slices.s1.recovery_rung).toBe(3);
+    s.recoveryRequests = [];
+    res = await apply(assess(s), c, s, d);
+    res = await apply(assess(s), c, s, d);
+    expect(res.actions[0]).toMatchObject({ action: "recovery-refused", refusal: "teardown_failed" });
+    expect(s.raw.slices.s1.recovery_rung).toBeUndefined();
+    expect(emitted(c)).not.toContainEqual(expect.objectContaining({ type: "slice.recovery.requested" }));
+  });
+
+  it("a PR-bearing slice keeps the plain tombstone (no workspace teardown)", async () => {
+    const s = noPr({ pr: { number: 7 } });
+    (s.raw.slices.s1 as any).recovery_rung = 2;
+    s.raw.transient_retry_counts[relaunchRetryKey("s1")] = 99;
+    s.recoveryRequests = [];
+    const c = tearCtx();
+    const lostWork = vi.fn();
+    await apply(assess(s), c, s, requeueDeps(lostWork));
+    expect(lostWork).not.toHaveBeenCalled();
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(emitted(c)).toContainEqual({ type: "slice.recovery.requested", sliceId: "s1", rung: 3 });
+  });
+
+  it("agent_declined hold → retry-now re-arms once and tears nothing down", async () => {
+    const s = noPr({
+      escalated_reason: "hatchery_dispatch_failed",
+      launch_failure: { class: "agent_declined", retry: "until_input_changes", reason: "agent_declined" },
+    });
+    const c = tearCtx();
+    const res = await apply(assess(s), c, s, requeueDeps(vi.fn()));
+    expect(res.actions[0]).toMatchObject({ action: "recovery-retry-now" });
+    expect(s.raw.slices.s1.operator_rearm).toBe(true);
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(emitted(c)).toEqual([]);
+  });
+
+  it("open-PR collision hold → touches nothing", async () => {
+    const s = noPr({
+      escalated_reason: "hatchery_dispatch_failed",
+      launch_failure: { class: "branch_collision", retry: "adopt", reason: "branch_collision" },
+    });
+    const c = tearCtx();
+    const res = await apply(assess(s), c, s, requeueDeps(vi.fn()));
+    expect(res.actions[0]).toMatchObject({ action: "recovery-hold-adopt" });
+    expect(s.raw.slices.s1.stage).toBe("escalated");
+    expect(emitted(c)).toEqual([]);
+  });
+
+  it("defers while a spawn is in flight, then continues the walk once it lands", async () => {
+    const s = noPr({ stage: "hatchery-pending" });
+    const c = tearCtx();
+    const res = await apply(assess(s), c, s, requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] })));
+    expect(res.actions[0]).toMatchObject({ action: "recovery-deferred" });
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(s.raw.slices.s1.recovery_rung).toBe(0);
+    // The spawn failed: next tick the walk continues to rung 3.
+    s.raw.slices.s1.stage = "escalated";
+    s.recoveryRequests = [];
+    const next = await apply(assess(s), c, s, requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] })));
+    expect(next.actions.map((a: any) => a.action)).toEqual(["recovery-reclaim", "recovery-nuke"]);
+  });
+});

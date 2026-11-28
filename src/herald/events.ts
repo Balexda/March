@@ -21,6 +21,16 @@ import { parseLaunchFailure, type LaunchFailure } from "../hatchery/launch-failu
 /** Operator slice levers that leave a durable request in the fold (#593). */
 export type OperatorSliceAction = "merge" | "relaunch";
 
+/**
+ * The discard set an operator confirmed for a requeue (launch-failure recovery
+ * step 3): the local branch and its newest unpushed commit, or `headSha: null`
+ * for "nothing to lose".
+ */
+export interface RequeueExpectDiscard {
+  branch: string;
+  headSha: string | null;
+}
+
 /** Who wrote an event: Herald observed it, or the legate transitioned it. */
 export type EventSource = "herald" | "legate";
 
@@ -173,7 +183,19 @@ export type EventBody =
    * on it; the legate's rung-3 tombstone (success) or `slice.requeue.refused`
    * (refusal / give-up) clears it.
    */
-  | { type: "slice.requeue.requested"; sliceId: string; closePr?: boolean; releaseMerged?: boolean; operator?: string; reason?: string }
+  | {
+      type: "slice.requeue.requested";
+      sliceId: string;
+      closePr?: boolean;
+      releaseMerged?: boolean;
+      operator?: string;
+      reason?: string;
+      /** The discard set the operator confirmed (launch-failure recovery step 3):
+       *  the branch and its newest unpushed commit (`headSha`, null = nothing to
+       *  lose). The legate refuses the requeue when the branch's unpushed head no
+       *  longer matches. Absent = an unconfirmed (legacy) requeue. */
+      expectDiscard?: RequeueExpectDiscard;
+    }
   /** The legate refused (open PR without `closePr`) or gave up on (teardown kept
    *  failing) a pending requeue; clears `requeueRequested`. */
   | { type: "slice.requeue.refused"; sliceId: string; reason?: string }
@@ -454,7 +476,14 @@ export interface SliceState extends SliceActionKey {
    * `seq` is the request event's seq, so the legate can tell a request it already
    * handled (its tombstone not yet drained back) from a new one.
    */
-  requeueRequested?: { seq: number; closePr: boolean; releaseMerged?: boolean; operator?: string; reason?: string };
+  requeueRequested?: {
+    seq: number;
+    closePr: boolean;
+    releaseMerged?: boolean;
+    operator?: string;
+    reason?: string;
+    expectDiscard?: RequeueExpectDiscard;
+  };
   /** Pending operator MERGE NOW (#593): the request seq and the PR it targets. */
   mergeRequested?: { seq: number; prNumber: number };
   /** Pending operator RELAUNCH (#593): the request seq. */
@@ -872,6 +901,7 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
         ...(event.releaseMerged === true ? { releaseMerged: true } : {}),
         ...(event.operator !== undefined ? { operator: event.operator } : {}),
         ...(event.reason !== undefined ? { reason: event.reason } : {}),
+        ...(event.expectDiscard !== undefined ? { expectDiscard: { ...event.expectDiscard } } : {}),
       };
       break;
     }

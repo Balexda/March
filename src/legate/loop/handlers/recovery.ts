@@ -4,7 +4,11 @@ import { dropRecoveredSlice } from "../state/mutations.js";
 import { MAX_RECOVER_ATTEMPTS } from "./castra-recover.js";
 import { RELAUNCH_LIMIT, relaunchRetryKey } from "./relaunch.js";
 import { deriveUnescalateStage, unescalate } from "../steps/unescalate.js";
-import { isDeadSessionStatus } from "../pure/session.js";
+import { isDeadSessionStatus, managerWorkspace } from "../pure/session.js";
+import { launchRetryPolicy } from "../pure/slice.js";
+import { dropSession } from "../state/mutations.js";
+import { recordUnpushedWork, teardownIncarnation, type RequeueDeps } from "./requeue.js";
+import { emitLoopSpan } from "../../../observability/loop-spans.js";
 
 export { deriveUnescalateStage } from "../steps/unescalate.js";
 
@@ -34,8 +38,29 @@ export { deriveUnescalateStage } from "../steps/unescalate.js";
  *                    session id is not in this tick's snapshot yet) before we give
  *                    up. Still gone next tick → descend to rung 3.
  *   3   nuke       — last resort: tombstone the slice (`dropRecoveredSlice`) and
- *                    append `slice.recovery.requested {rung:3}`, exactly today's
- *                    #238 behavior. Dispatch re-selects the still-ready item FRESH.
+ *                    append `slice.recovery.requested {rung:3}`. Dispatch
+ *                    re-selects the still-ready item FRESH.
+ *                    For a slice with NO PR (launch-failure recovery step 3,
+ *                    "Start over" folds into requeue) rung 3 first reclaims the
+ *                    workspace through the same Brood exact-path teardown as an
+ *                    operator requeue ({@link teardownIncarnation}), so the fresh
+ *                    dispatch cannot collide with the leftover `feature/` branch
+ *                    or worktree. It REFUSES when that would lose unpushed
+ *                    commits (or git cannot say): the slice stays escalated, the
+ *                    commits are recorded, and the remediation becomes "Discard
+ *                    and requeue". An operator-pressed recover never deletes
+ *                    commits. A slice WITH a PR keeps the plain tombstone: its
+ *                    worktree holds the PR's checkout, and the re-dispatch's
+ *                    branch collision is classed `adopt`, which re-adopts the PR
+ *                    onto that preserved worktree.
+ *
+ * Two launch-failure holds (step 2) short-circuit an operator request:
+ *   - `until_input_changes` (the agent declined) → RETRY NOW: re-arm the hold
+ *     once (`operator_rearm`), so dispatch re-dispatches it exactly once; a
+ *     second decline holds again. Nothing is torn down — there is nothing to
+ *     discard.
+ *   - `adopt` (an open PR owns the branch) → touch nothing; adopt-from-fold
+ *     adopts it on the next observation.
  *
  * Pipeline ordering is load-bearing (`coordinator.ts`): this handler runs AFTER
  * `castra-recover`/`relaunch`, so it PREPARES the slice (un-escalates) this tick
@@ -67,6 +92,9 @@ export type RecoveryActionKind =
   | "prepare-relaunch" // 1 — un-escalate so relaunch re-attaches a steward
   | "confirm-relaunch" // 1→2 — relaunch budget spent; hold one tick before the nuke
   | "nuke" // 2→3 (or descended into) — tombstone + fresh re-dispatch
+  | "retry-now" // agent_declined hold — re-arm once, dispatch re-dispatches it
+  | "hold-adopt" // open-PR collision hold — touch nothing, adopt-from-fold resolves it
+  | "defer-pending" // a spawn is in flight — act once it lands (never tear down under it)
   | "complete"; // un-escalated + live session (or nothing to do) — end the walk
 
 export interface RecoveryDecision {
@@ -160,6 +188,19 @@ function classify(state: LoopState, sliceId: string, requested: boolean): Recove
   // nothing; this wins even over an errored session (e.g. both at once).
   if (state.perSlice?.[sliceId]?.stewardReport?.status === "awaiting_input") {
     return { sliceId, action: "refuse-awaiting-input" };
+  }
+
+  // A spawn is in flight (hatchery-pending): tearing down or tombstoning now would
+  // race its completion. Keep the request as a walk at rung 0 and act once the
+  // spawn lands (success completes the walk; failure continues it).
+  if (slice.stage === "hatchery-pending") return { sliceId, action: "defer-pending" };
+
+  // Launch-failure holds (step 2/3): an operator request on a held launch is
+  // answered by the hold's own remedy, never by the ladder's teardown.
+  if (requested && slice.stage === "escalated" && slice.escalated_reason === "hatchery_dispatch_failed") {
+    const policy = launchRetryPolicy(slice);
+    if (policy === "until_input_changes") return { sliceId, action: "retry-now" };
+    if (policy === "adopt") return { sliceId, action: "hold-adopt" };
   }
 
   const sessId = typeof slice.worker_session_id === "string" ? slice.worker_session_id : "";
@@ -276,7 +317,104 @@ function clearWarmRetryBudgets(raw: any, sliceId: string): void {
   if (backoff && typeof backoff === "object") delete backoff[sliceId];
 }
 
-export async function apply(decisions: RecoveryDecision[], ctx: HandlerContext, state: LoopState): Promise<HandlerResult> {
+/** Give up reclaiming a no-PR slice's workspace (rung 3) after this many failed teardowns. */
+export const MAX_RECLAIM_ATTEMPTS = 3;
+
+/** True when neither the warm record nor Herald's observation carries an open PR. */
+function noOpenPr(state: LoopState, sliceId: string, slice: any): boolean {
+  if (hasOpenPr(slice)) return false;
+  const observed = state.perSlice?.[sliceId]?.pr as any;
+  const n = observed && !observed.skipped ? observed.number : undefined;
+  const st = typeof observed?.state === "string" ? observed.state.toUpperCase() : "";
+  return !(typeof n === "number" && n > 0 && st !== "MERGED" && st !== "CLOSED");
+}
+
+/** Rung 3 refused for a no-PR slice: keep it escalated, end the walk, say why. */
+function refuseReclaim(
+  state: LoopState,
+  ctx: HandlerContext,
+  res: HandlerResult,
+  sliceId: string,
+  slice: any,
+  sessionId: string | null,
+  refusal: "unpushed_work" | "unverified" | "teardown_failed",
+  detail: string,
+): void {
+  if (slice.stage !== "escalated") {
+    slice.stage = "escalated";
+    slice.escalated_reason = slice.escalated_reason || "needs_human";
+    ctx.emitTransition?.({ type: "slice.escalated", sliceId, reason: slice.escalated_reason });
+  }
+  delete slice.recovery_rung;
+  delete slice.recovery_reclaim_attempts;
+  slice.last_action = ctx.ts;
+  slice.last_action_note = "recovery refused: " + detail;
+  emitLoopSpan({
+    name: "legate.recovery.refused", traceKey: sliceId, root: false, error: true,
+    attributes: { "march.slice_id": sliceId, "march.recovery.rung": 3, "march.recovery.refusal": refusal },
+  });
+  ctx.log(`recovery ${sliceId}: rung 3 refused (${refusal}): ${detail}`);
+  res.mutated = true;
+  res.actions.push({ action: "recovery-refused", sliceId, sessionId, refusal, detail: "rung 3: " + detail });
+}
+
+/**
+ * Rung 3 for a no-PR slice: reclaim the workspace through Brood exactly like an
+ * operator requeue, unless that would lose unpushed commits. Returns true when
+ * the workspace is reclaimed (the caller tombstones), false when it refused or
+ * will retry next tick.
+ */
+async function reclaimNoPrWorkspace(
+  state: LoopState,
+  ctx: HandlerContext,
+  res: HandlerResult,
+  sliceId: string,
+  slice: any,
+  sessionId: string | null,
+  deps: RequeueDeps & { lostWork: NonNullable<RequeueDeps["lostWork"]> },
+): Promise<boolean> {
+  const { branch, worktreePath } = managerWorkspace(slice, state.repoPath ?? "");
+  if (branch) {
+    const loss = state.repoPath ? deps.lostWork(state.repoPath, branch) : undefined;
+    if (!loss) {
+      refuseReclaim(state, ctx, res, sliceId, slice, sessionId, "unverified",
+        `could not read whether branch ${branch} holds unpushed commits; nothing was deleted`);
+      return false;
+    }
+    if (loss.exists && loss.commitCount > 0) {
+      recordUnpushedWork(slice, branch, loss, ctx.ts, worktreePath);
+      refuseReclaim(state, ctx, res, sliceId, slice, sessionId, "unpushed_work",
+        `branch ${branch} holds ${loss.commitCount} unpushed commit(s); recover never deletes commits — use Discard and requeue`);
+      return false;
+    }
+  }
+  const t = await teardownIncarnation(sliceId, slice, state, ctx, deps);
+  if (t.ok) {
+    res.actions.push({ action: "recovery-reclaim", sliceId, sessionId, detail: "rung 3: " + t.detail });
+    return true;
+  }
+  const attempts = (slice.recovery_reclaim_attempts = Number(slice.recovery_reclaim_attempts || 0) + 1);
+  if (attempts >= MAX_RECLAIM_ATTEMPTS) {
+    refuseReclaim(state, ctx, res, sliceId, slice, sessionId, "teardown_failed",
+      `workspace teardown failed ${attempts} times (${t.detail}); requeue it instead`);
+    return false;
+  }
+  // Retry next tick: keep the walk at rung 3 so assess picks it up again.
+  slice.recovery_rung = 3;
+  res.mutated = true;
+  res.actions.push({
+    action: "recovery-reclaim-failed", sliceId, sessionId,
+    detail: `rung 3: workspace teardown attempt ${attempts}/${MAX_RECLAIM_ATTEMPTS} failed: ${t.detail}`,
+  });
+  return false;
+}
+
+export async function apply(
+  decisions: RecoveryDecision[],
+  ctx: HandlerContext,
+  state: LoopState,
+  deps?: RequeueDeps,
+): Promise<HandlerResult> {
   const res = emptyHandlerResult();
   if (!state.raw) return res;
   const ts = ctx.ts;
@@ -427,7 +565,60 @@ export async function apply(decisions: RecoveryDecision[], ctx: HandlerContext, 
         break;
       }
 
+      case "retry-now": {
+        if (!slice) break;
+        // Re-arm the agent_declined hold once: dispatch treats it as if the plan
+        // changed, re-dispatches it (rate permitting) and the fresh record drops
+        // the flag; a second decline holds again.
+        slice.operator_rearm = true;
+        delete slice.recovery_rung;
+        res.mutated = true;
+        emitLoopSpan({
+          name: "legate.recovery.retry_now", traceKey: d.sliceId, root: false,
+          attributes: { "march.slice_id": d.sliceId, "march.failure_class": "agent_declined" },
+        });
+        res.actions.push({
+          action: "recovery-retry-now",
+          sliceId: d.sliceId,
+          sessionId,
+          detail: "agent_declined hold re-armed once by the operator; dispatch re-dispatches it",
+        });
+        break;
+      }
+
+      case "defer-pending": {
+        if (!slice) break;
+        if (slice.recovery_rung === undefined) slice.recovery_rung = 0;
+        res.mutated = true;
+        res.actions.push({
+          action: "recovery-deferred",
+          sliceId: d.sliceId,
+          sessionId,
+          detail: "a spawn is in flight (hatchery-pending); recovery acts once it lands",
+        });
+        break;
+      }
+
+      case "hold-adopt": {
+        if (slice) delete slice.recovery_rung;
+        res.actions.push({
+          action: "recovery-hold-adopt",
+          sliceId: d.sliceId,
+          sessionId,
+          detail: "an open PR owns the branch; adopt-from-fold adopts it — recovery touched nothing",
+        });
+        break;
+      }
+
       case "nuke": {
+        // No PR: reclaim the workspace first (or refuse over unpushed work).
+        // Without the git seam (unit contexts) the legacy tombstone stands.
+        if (slice && deps?.lostWork && noOpenPr(state, d.sliceId, slice)) {
+          const reclaimed = await reclaimNoPrWorkspace(state, ctx, res, d.sliceId, slice, sessionId, deps as any);
+          if (!reclaimed) break;
+          if (state.perSlice) delete state.perSlice[d.sliceId];
+          if (sessionId) dropSession(state, sessionId);
+        }
         const cleared = dropRecoveredSlice(state.raw, d.sliceId);
         // Tombstone the fold (recovered:true) so a cold-start rebuild reconstructs
         // nothing blocking and a stale observation can't resurrect a ghost; the

@@ -3,6 +3,8 @@ import { emptyHandlerResult } from "../state/types.js";
 import { dropRecoveredSlice, dropSession } from "../state/mutations.js";
 import { releasableArchive } from "../pure/slice.js";
 import { managerWorkspace } from "../pure/session.js";
+import type { BranchLoss } from "../../../hatchery/launch-failure-evidence.js";
+import { emitLoopSpan } from "../../../observability/loop-spans.js";
 
 /**
  * Operator REQUEUE (#588/#593): "throw this slice's output away and put the smithy
@@ -32,6 +34,16 @@ import { managerWorkspace } from "../pure/session.js";
  * deletes the archive's leftover remote branch if any (step 3), and appends the
  * same rung-3 tombstone, after which the row dispatches fresh.
  *
+ * CONFIRMED DISCARD (launch-failure recovery step 3): a request carrying
+ * `expectDiscard {branch, headSha}` — the discard set the operator saw in the
+ * engine's remediation — is checked against git right before teardown. When the
+ * branch's newest unpushed commit is no longer `headSha` (it gained work, or the
+ * operator confirmed "nothing to lose" and there is some), the requeue is REFUSED
+ * (`slice.requeue.refused`, errored span) and nothing is deleted; the unpushed
+ * work is recorded on the slice (`unpushed_work`) so the remediation re-offers
+ * "Discard and requeue" naming the real commits. A request without
+ * `expectDiscard` keeps today's behavior and is recorded as unconfirmed.
+ *
  * A slice with an open PR is refused unless the request carries `closePr` (the
  * endpoint refuses up front; this re-check guards a PR that opened in between).
  * A failed step leaves the request pending and retries next tick (teardown is
@@ -56,6 +68,10 @@ export interface RequeueDeps {
   /** The checkout git records for exactly this local branch (`git worktree list`),
    *  or undefined when the branch has no worktree. */
   findWorktreeForBranch?: (repoPath: string, branch: string) => string | undefined;
+  /** What deleting the local branch would lose (unpushed commits), or undefined
+   *  when git cannot answer. Checks a confirmed requeue's `expectDiscard` and
+   *  guards the recovery ladder's rung 3. */
+  lostWork?: (repoPath: string, branch: string) => BranchLoss | undefined;
 }
 
 export type RequeueDecision =
@@ -136,8 +152,12 @@ interface StepOutcome {
   detail: string;
 }
 
-/** Step 1: tear the incarnation down through Brood (exact path, #155). */
-async function teardownIncarnation(
+/**
+ * Step 1: tear the incarnation down through Brood (exact path, #155). Exported
+ * for the recovery ladder's rung 3, which reclaims a no-PR slice's workspace the
+ * same way (launch-failure recovery step 3: "Start over" folds into requeue).
+ */
+export async function teardownIncarnation(
   sliceId: string,
   slice: any,
   state: LoopState,
@@ -203,6 +223,63 @@ async function teardownIncarnation(
     : { ok: false, detail: `brood teardown of reconciled ${id} failed: ${t.detail}` };
 }
 
+/** Does the unpushed head git reports match the SHA the operator confirmed? */
+function sameSha(actual: string, confirmed: string): boolean {
+  const a = actual.toLowerCase();
+  const c = confirmed.toLowerCase();
+  return a === c || (c.length >= 7 && a.startsWith(c));
+}
+
+/** The outcome of checking a confirmed requeue against git. */
+type DiscardCheck =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly refuse: true; readonly reason: string; readonly loss?: BranchLoss; readonly branch: string }
+  | { readonly ok: false; readonly refuse: false; readonly detail: string };
+
+/**
+ * Check a confirmed requeue (`expectDiscard`) against what deleting the branch
+ * would lose NOW. Refuses when the operator confirmed a different branch, or
+ * when there is an unpushed head they did not confirm. Fewer commits than
+ * confirmed (some were pushed, or the branch is gone) is fine: the requeue
+ * deletes less than it named, never more.
+ */
+export function checkConfirmedDiscard(
+  expect: { branch: string; headSha: string | null },
+  branch: string,
+  loss: BranchLoss | undefined,
+): DiscardCheck {
+  if (expect.branch !== branch) {
+    return { ok: false, refuse: true, branch, reason: `the confirmed branch ${expect.branch} is not the slice's branch ${branch}` };
+  }
+  if (!loss) return { ok: false, refuse: false, detail: `could not read what deleting ${branch} would lose` };
+  if (!loss.exists || loss.commitCount === 0) return { ok: true };
+  const head = loss.commits[0];
+  if (expect.headSha !== null && head && sameSha(head, expect.headSha)) return { ok: true };
+  const what = loss.commitCount + " unpushed commit" + (loss.commitCount === 1 ? "" : "s")
+    + (head ? " (head " + head.slice(0, 8) + ")" : "");
+  return {
+    ok: false,
+    refuse: true,
+    branch,
+    loss,
+    reason: expect.headSha === null
+      ? `branch ${branch} holds ${what}; the requeue was confirmed as discarding nothing`
+      : `branch ${branch} moved since it was confirmed: it now holds ${what}, not head ${expect.headSha.slice(0, 8)}`,
+  };
+}
+
+/** Record unpushed work a refusal found, for the remediation to name (warm-only). */
+export function recordUnpushedWork(slice: any, branch: string, loss: BranchLoss, ts: string, worktreePath?: string): void {
+  slice.unpushed_work = {
+    branch,
+    ...(worktreePath ? { worktreePath } : {}),
+    commits: [...loss.commits],
+    commitCount: loss.commitCount,
+    ...(typeof loss.touchedFileCount === "number" ? { touchedFileCount: loss.touchedFileCount } : {}),
+    at: ts,
+  };
+}
+
 function attribution(request: RequeueRequest): string {
   const who = request.operator ? ` by ${request.operator}` : "";
   const why = request.reason ? `: ${request.reason}` : "";
@@ -246,8 +323,34 @@ export async function apply(
     const notes: string[] = [];
     const archivedAttrs = releasing ? { archived: true, terminal: d.terminal } : {};
 
+    const confirmed = d.request.expectDiscard !== undefined;
     let failure: string | null = null;
-    if (releasing) {
+    if (!releasing && d.request.expectDiscard) {
+      const check = checkConfirmedDiscard(
+        d.request.expectDiscard,
+        branch,
+        deps?.lostWork && state.repoPath ? deps.lostWork(state.repoPath, branch) : undefined,
+      );
+      if (!check.ok && check.refuse) {
+        // The world moved since the operator looked: delete nothing.
+        if (check.loss) recordUnpushedWork(slice, check.branch, check.loss, ctx.ts, managerWorkspace(slice, state.repoPath ?? "").worktreePath);
+        slice.last_action = ctx.ts;
+        slice.last_action_note = "requeue refused: " + check.reason;
+        handledSeqs(state.raw)[d.sliceId] = d.request.seq;
+        res.mutated = true;
+        ctx.emitTransition?.({ type: "slice.requeue.refused", sliceId: d.sliceId, reason: check.reason });
+        emitLoopSpan({
+          name: "legate.requeue.refused", traceKey: d.sliceId, root: false, error: true,
+          attributes: { "march.slice_id": d.sliceId, "march.requeue.refusal": "discard_moved", "march.requeue.confirmed": true },
+        });
+        res.actions.push({ ...base, action: "requeue-refused", session_id: sessionId, detail: check.reason });
+        continue;
+      }
+      if (!check.ok) failure = check.detail;
+    }
+    if (failure) {
+      // Could not verify the confirmation: fall through to the retry/give-up path.
+    } else if (releasing) {
       // Nothing to tear down: the archive's session/worktree went with the cleanup
       // that archived it, and its PR is already terminal.
       notes.push(`released archived ${d.terminal} hold`);
@@ -319,7 +422,10 @@ export async function apply(
     // fresh slice.dispatched that follows re-creates it clean.
     ctx.emitTransition?.({ type: "slice.recovery.requested", sliceId: d.sliceId, rung: 3 });
     res.mutated = true;
-    res.actions.push({ ...base, ...archivedAttrs, action: "requeue-done", session_id: sessionId, detail: notes.join("; ") });
+    if (!releasing && !confirmed) notes.push("unconfirmed (no expectDiscard)");
+    res.actions.push({
+      ...base, ...archivedAttrs, action: "requeue-done", session_id: sessionId, confirmed, detail: notes.join("; "),
+    });
   }
   return res;
 }

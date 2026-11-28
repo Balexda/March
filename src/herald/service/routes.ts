@@ -335,6 +335,18 @@ export function validateEvent(rawBody: Record<string, unknown>): EventValidation
   if (type === "slice.requeue.requested" && body.releaseMerged !== undefined && typeof body.releaseMerged !== "boolean") {
     return { ok: false, error: `event "slice.requeue.requested" releaseMerged must be a boolean.` };
   }
+  // The confirmed discard set (launch-failure recovery step 3): a bounded branch
+  // name and a full or abbreviated commit SHA, or null for "nothing to lose".
+  if (type === "slice.requeue.requested" && body.expectDiscard !== undefined) {
+    const e = body.expectDiscard as any;
+    const okShape = !!e && typeof e === "object" && !Array.isArray(e) &&
+      typeof e.branch === "string" && e.branch.length > 0 && e.branch.length <= 256 &&
+      (e.headSha === null || (typeof e.headSha === "string" && /^[0-9a-f]{7,64}$/i.test(e.headSha))) &&
+      Object.keys(e).every((k) => k === "branch" || k === "headSha");
+    if (!okShape) {
+      return { ok: false, error: `event "slice.requeue.requested" expectDiscard must be {branch: string, headSha: sha | null}.` };
+    }
+  }
   if (type === "slice.requeue.requested" || type === "slice.requeue.refused") {
     for (const field of type === "slice.requeue.requested" ? ["operator", "reason"] : ["reason"]) {
       if (body[field] !== undefined && typeof body[field] !== "string") {

@@ -6,7 +6,7 @@ import type { RegisterSessionInput } from "../../../brood/service/types.js";
 import type { JudgementInput } from "../judgement.js";
 import type { TransitionEvent } from "../clients/herald.js";
 import type { MergePolicy } from "../../../herald/profiles/merge-policy.js";
-import type { RepoSyncStatus } from "../../../herald/events.js";
+import type { RepoSyncStatus, RequeueExpectDiscard } from "../../../herald/events.js";
 import type { DispatchDecisionRow, SpawnBudget } from "../pure/slice.js";
 
 /**
@@ -117,6 +117,9 @@ export interface RequeueRequest {
   releaseMerged?: boolean;
   operator?: string;
   reason?: string;
+  /** The discard set the operator confirmed (launch-failure recovery step 3).
+   *  Absent = an unconfirmed (legacy) requeue: today's behavior. */
+  expectDiscard?: RequeueExpectDiscard;
 }
 
 /** Side-effect dependencies handed to each handler's `apply`. */

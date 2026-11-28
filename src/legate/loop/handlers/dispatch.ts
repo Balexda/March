@@ -195,7 +195,6 @@ export async function apply(_decisions: DispatchDecision[], ctx: HandlerContext,
  */
 export async function rearmDeclinedHolds(state: LoopState, ctx: HandlerContext, deps: DispatchDeps): Promise<Set<string>> {
   const rearmed = new Set<string>();
-  if (!deps.artifactRevisions) return rearmed;
   const slices = state.raw?.slices && typeof state.raw.slices === "object" ? state.raw.slices : {};
   const held: { sliceId: string; slice: any; paths: string[] }[] = [];
   const ready = state.smithy.ready ?? [];
@@ -206,10 +205,21 @@ export async function rearmDeclinedHolds(state: LoopState, ctx: HandlerContext, 
     const slice = slices[sliceId];
     if (!slice || slice.stage !== "escalated" || slice.escalated_reason !== "hatchery_dispatch_failed") continue;
     if (launchRetryPolicy(slice) !== "until_input_changes") continue;
+    // Operator RETRY NOW (step 3, via the recovery ladder): re-armed once without
+    // a plan change. The flag lives on this incarnation's record, so the fresh
+    // record the re-dispatch writes drops it and a second decline holds again.
+    if (slice.operator_rearm === true) {
+      rearmed.add(sliceId);
+      emitLoopSpan({
+        name: "legate.dispatch.rearm", traceKey: sliceId, root: false,
+        attributes: { "march.failure_class": "agent_declined", "march.retry_policy": "until_input_changes", "march.rearm": "operator" },
+      });
+      continue;
+    }
     const paths = declinedArtifactPaths(slice, item);
     if (paths.length) held.push({ sliceId, slice, paths });
   }
-  if (held.length === 0) return rearmed;
+  if (held.length === 0 || !deps.artifactRevisions) return rearmed;
   let revisions: Record<string, string | null> | null = null;
   try {
     revisions = await deps.artifactRevisions([...new Set(held.flatMap((h) => h.paths))]);

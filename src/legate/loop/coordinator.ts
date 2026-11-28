@@ -212,7 +212,8 @@ export async function runTick(deps: CoordinatorDeps): Promise<CoordinatorOutput>
     coderabbitRereview: await coderabbitRereview.apply(ctx, state, deps.coderabbitRereview),
     // Operator recovery (#238) runs BEFORE dispatch so the dropped slice frees the
     // still-ready smithy item for a fresh re-dispatch on this same tick.
-    recovery: await recovery.apply(recovery.assess(state), ctx, state),
+    // Its rung 3 reclaims a no-PR slice's workspace through the requeue seams.
+    recovery: await recovery.apply(recovery.assess(state), ctx, state, deps.requeue),
     // #173: adopt-from-fold runs BEFORE dispatch so an escalated slice whose branch
     // Herald observed an open PR on is transitioned to pr-open here, and dispatch's
     // recoverableEscalations no longer re-dispatches it (no collision needed).
