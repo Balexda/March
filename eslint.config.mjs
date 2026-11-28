@@ -25,14 +25,18 @@ const ONE_SHOT_PATHS = [
 
 const TEST_FILES = ["**/*.test.ts", "**/*.test.mjs", "tests/**"];
 
+// The fetch rule looks only at the direct properties of the options argument:
+// a `signal` key or an options spread there passes; a `signal` or spread nested
+// deeper (inside `headers`, say) does not. A call that forwards its arguments
+// whole, `fetch(...args)`, is a pass-through wrapper and is left alone.
 const everywhere = [
   {
-    selector: "Property[key.name='rejectUnauthorized'][value.value=false]",
+    selector: "Property:matches([key.name='rejectUnauthorized'], [key.value='rejectUnauthorized'])[value.value=false]",
     message: "Do not disable TLS verification. Trust the CA explicitly instead.",
   },
   {
     selector:
-      "CallExpression:matches([callee.name=/^(fetch|fetchImpl|fetchFn)$/], [callee.property.name=/^(fetch|fetchImpl|fetchFn)$/]):not(:has(Property[key.name='signal'])):not(:has(SpreadElement))",
+      "CallExpression:matches([callee.name=/^(fetch|fetchImpl|fetchFn)$/], [callee.property.name=/^(fetch|fetchImpl|fetchFn)$/]):not(:has(> ObjectExpression:nth-child(2):has(> :matches(SpreadElement, Property:matches([key.name='signal'], [key.value='signal']))))):not(:has(> SpreadElement))",
     message:
       "fetch() without a signal can hang forever. Pass `signal: AbortSignal.timeout(ms)` (or a caller's signal).",
   },
