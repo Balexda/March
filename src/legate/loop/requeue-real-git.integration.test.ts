@@ -35,13 +35,19 @@ const ITEM = {
 };
 const SLICE = dispatchSliceId(ITEM);
 
+// Drop inherited repo-location variables so the fixture's git only ever touches
+// its own temp repo.
+const REPO_LOCATION_VARS = new Set([
+  "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+]);
 const env = {
-  ...process.env,
+  ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !REPO_LOCATION_VARS.has(k))),
   GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "test@example.com",
   GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "test@example.com",
 };
 const git = (cwd: string, ...args: string[]) =>
-  execFileSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd, env, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  execFileSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd, env, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, killSignal: "SIGKILL" }).trim();
 
 const tmp: string[] = [];
 afterEach(() => {

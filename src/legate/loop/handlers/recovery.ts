@@ -196,8 +196,10 @@ function classify(state: LoopState, sliceId: string, requested: boolean): Recove
   if (slice.stage === "hatchery-pending") return { sliceId, action: "defer-pending" };
 
   // Launch-failure holds (step 2/3): an operator request on a held launch is
-  // answered by the hold's own remedy, never by the ladder's teardown.
-  if (requested && slice.stage === "escalated" && slice.escalated_reason === "hatchery_dispatch_failed") {
+  // answered by the hold's own remedy, never by the ladder's teardown. That
+  // includes a request deferred while the spawn was in flight (defer-pending set
+  // `recovery_rung`) whose spawn then landed in a hold.
+  if ((requested || slice.recovery_rung !== undefined) && slice.stage === "escalated" && slice.escalated_reason === "hatchery_dispatch_failed") {
     const policy = launchRetryPolicy(slice);
     if (policy === "until_input_changes") return { sliceId, action: "retry-now" };
     if (policy === "adopt") return { sliceId, action: "hold-adopt" };

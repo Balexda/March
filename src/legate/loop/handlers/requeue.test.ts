@@ -360,6 +360,34 @@ describe("requeue: confirmed discard (launch-failure recovery step 3)", () => {
     expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-done", confirmed: true }));
   });
 
+  it("stops a live steward BEFORE reading what the delete would lose, so it cannot commit in between", async () => {
+    const s = failed();
+    s.raw.slices.s1.worker_session_id = "live-1";
+    s.sessionsById.set("live-1", { id: "live-1", status: "running" } as any);
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const order: string[] = [];
+    const c = ctx({
+      castra: { removeSession: vi.fn(async () => { order.push("stop"); return { removed: true }; }) } as any,
+    });
+    const res = await apply(assess(s), c, s, deps({ lostWork: () => { order.push("check"); return loss([SHA]); } }));
+    expect(order).toEqual(["stop", "check"]);
+    expect(c.castra.removeSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "live-1", pruneWorktree: false }));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-done", confirmed: true }));
+  });
+
+  it("a failed steward stop deletes nothing and retries", async () => {
+    const s = failed();
+    s.raw.slices.s1.worker_session_id = "live-1";
+    s.sessionsById.set("live-1", { id: "live-1", status: "running" } as any);
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const lostWork = vi.fn(() => loss([SHA]));
+    const c = ctx({ castra: { removeSession: vi.fn().mockRejectedValue(new Error("castra down")) } as any });
+    const res = await apply(assess(s), c, s, deps({ lostWork }));
+    expect(lostWork).not.toHaveBeenCalled();
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-failed", attempts: 1 }));
+  });
+
   it("an unreadable git leaves the request pending (retry path), deleting nothing", async () => {
     const s = failed();
     s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];

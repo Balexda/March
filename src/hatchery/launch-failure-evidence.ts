@@ -196,7 +196,9 @@ export function lostWorkOnDelete(
   if (exists.code === 1) return { exists: false, commitCount: 0, commits: [] };
   if (exists.code !== 0) return undefined;
   const ev = unpushedCommitEvidence(repoPath, branch, run);
-  if (typeof ev.commitCount !== "number" || !ev.commits) return undefined;
+  // The count and the list come from two git reads; a list longer than the
+  // count means a commit landed between them, so the snapshot can't be trusted.
+  if (typeof ev.commitCount !== "number" || !ev.commits || ev.commits.length > ev.commitCount) return undefined;
   return {
     exists: true,
     commitCount: ev.commitCount,

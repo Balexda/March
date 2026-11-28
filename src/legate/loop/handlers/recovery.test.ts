@@ -538,4 +538,22 @@ describe("recovery rung 3 reclaims a no-PR workspace (launch-failure recovery st
     const next = await apply(assess(s), c, s, requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] })));
     expect(next.actions.map((a: any) => a.action)).toEqual(["recovery-reclaim", "recovery-nuke"]);
   });
+
+  it("a request deferred under a spawn that then lands in a hold gets the hold's remedy, not the nuke", async () => {
+    const s = noPr({ stage: "hatchery-pending" });
+    const c = tearCtx();
+    await apply(assess(s), c, s, requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] })));
+    expect(s.raw.slices.s1.recovery_rung).toBe(0);
+    // The spawn landed as an agent_declined hold; the operator request was consumed.
+    Object.assign(s.raw.slices.s1, {
+      stage: "escalated",
+      escalated_reason: "hatchery_dispatch_failed",
+      launch_failure: { class: "agent_declined", retry: "until_input_changes", reason: "agent_declined" },
+    });
+    s.recoveryRequests = [];
+    const next = await apply(assess(s), c, s, requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] })));
+    expect(next.actions.map((a: any) => a.action)).toEqual(["recovery-retry-now"]);
+    expect(s.raw.slices.s1.operator_rearm).toBe(true);
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+  });
 });

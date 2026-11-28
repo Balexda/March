@@ -136,6 +136,18 @@ function discardAndRequeue(input: {
   };
 }
 
+/** The open-PR collision hold: the engine adopts the PR; nothing to press. */
+function adoptHold(e: LaunchFailureEvidence, branch: string): Remediation {
+  const prs = e.prNumbers?.length ? e.prNumbers.map((n) => "#" + n).join(", ") : "";
+  return {
+    action: "none",
+    destructive: false,
+    title: "Adopting the open PR",
+    explanation: "An open PR" + (prs ? " (" + prs + ")" : "") + " already owns branch `" + (e.branch ?? branch)
+      + "`; the engine adopts it on the next observation.",
+  };
+}
+
 /** Plain, non-destructive Requeue for a no-PR slice with nothing known to lose. */
 function plainRequeue(branch: string, lead: string): Remediation {
   return {
@@ -199,6 +211,13 @@ export function remediationFor(input: RemediationInput): Remediation | null {
     };
   }
 
+  // An open-PR collision hold: the engine adopts the PR, so nothing is offered,
+  // and never a discard over the branch the PR owns.
+  if (reason === "hatchery_dispatch_failed" && launchRetryPolicy(slice) === "adopt") {
+    const held = parseLaunchFailure(slice.launch_failure);
+    if (held) return adoptHold(held.evidence ?? {}, branch);
+  }
+
   // A refusal recorded unpushed work on the branch: whatever else is wrong, the
   // only way forward that does not keep it is to discard it, and that must say so.
   if (unpushed && openPrOf(slice, input.observedPr) === null) {
@@ -238,16 +257,6 @@ export function remediationFor(input: RemediationInput): Remediation | null {
           + " changes on the default branch; Retry now dispatches it once anyway.",
       };
     }
-    if (failure && policy === "adopt") {
-      const prs = e.prNumbers?.length ? e.prNumbers.map((n) => "#" + n).join(", ") : "";
-      return {
-        action: "none",
-        destructive: false,
-        title: "Adopting the open PR",
-        explanation: "An open PR" + (prs ? " (" + prs + ")" : "") + " already owns branch `" + (e.branch ?? branch)
-          + "`; the engine adopts it on the next observation.",
-      };
-    }
     if (failure?.class === "auth") {
       return { action: "none", destructive: false, title: "Fix the credential", explanation: credentialInstruction(failure) };
     }
@@ -277,6 +286,19 @@ export function remediationFor(input: RemediationInput): Remediation | null {
     };
   }
   if (!branch) {
+    const worktreePath = typeof slice.worktree_path === "string" ? slice.worktree_path : "";
+    if (worktreePath) {
+      // A workspace with no branch to check: the engine cannot say what it holds,
+      // so the requeue that removes it is destructive and says so.
+      return {
+        action: "requeue",
+        destructive: true,
+        title: "Discard and requeue",
+        explanation: "This work has no PR and no branch the engine can check. Discard and requeue deletes the workspace `"
+          + worktreePath + "`, with anything in it that was never pushed, then starts the plan item again.",
+        discards: { worktreePath },
+      };
+    }
     return {
       action: "requeue",
       destructive: false,

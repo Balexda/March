@@ -325,7 +325,18 @@ export async function apply(
 
     const confirmed = d.request.expectDiscard !== undefined;
     let failure: string | null = null;
-    if (!releasing && d.request.expectDiscard) {
+    if (!releasing && d.request.expectDiscard && sessionId && state.sessionsById?.get(sessionId)) {
+      // Stop the live steward BEFORE reading what the delete would lose, so it
+      // cannot commit between the check and Brood's teardown. The worktree and
+      // branch stay; Brood removes them by exact path once the check passes.
+      try {
+        await ctx.castra.removeSession({ profile: ctx.meta.profile, sessionId, pruneWorktree: false, traceKey: d.sliceId });
+        notes.push(`stopped steward ${sessionId} before the discard check`);
+      } catch (err: any) {
+        failure = `stopping steward ${sessionId} before the discard check failed: ${err?.message ?? String(err)}`;
+      }
+    }
+    if (!failure && !releasing && d.request.expectDiscard) {
       const check = checkConfirmedDiscard(
         d.request.expectDiscard,
         branch,

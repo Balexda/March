@@ -12,7 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { agentDeclinedFailure, artifactBlobs, collisionFailure, unpushedCommitEvidence } from "./launch-failure-evidence.js";
+import { agentDeclinedFailure, artifactBlobs, collisionFailure, lostWorkOnDelete, unpushedCommitEvidence } from "./launch-failure-evidence.js";
 import { NO_COMMIT_MARKER } from "./launch-failure.js";
 import { parkedManifestDir, pruneParkedSpawns, writeParkedSpawnManifest } from "./spawn-handoff.js";
 
@@ -166,5 +166,19 @@ describe("parked spawn cap", () => {
     // Idempotent: a second sweep has nothing left to remove.
     expect(pruneParkedSpawns({ repoPath: dir, homeDir: home, profile: "march", sliceId, failureClass: "agent_declined" },
       { removeContainer: () => {}, removeImage: () => {} })).toEqual([]);
+  });
+});
+
+describe("lostWorkOnDelete", () => {
+  it("treats a commit list longer than the count (a commit landed between the reads) as unreadable", () => {
+    const sha = (c: string) => c.repeat(40);
+    const run = (_cmd: string, args: string[]) => {
+      if (args[0] === "show-ref") return { code: 0, stdout: "", stderr: "" };
+      if (args[0] === "symbolic-ref") return { code: 1, stdout: "", stderr: "" };
+      if (args[0] === "rev-list" && args[1] === "--count") return { code: 0, stdout: "1\n", stderr: "" };
+      if (args[0] === "rev-list") return { code: 0, stdout: sha("b") + "\n" + sha("a") + "\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    expect(lostWorkOnDelete("/repo", "feature/x", run as any)).toBeUndefined();
   });
 });

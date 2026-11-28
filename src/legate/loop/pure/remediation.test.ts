@@ -73,6 +73,18 @@ describe("remediationFor", () => {
     expect(r.explanation).toContain("adopts it");
   });
 
+  it("an adopt hold wins over recorded unpushed work: no discard while the PR is adopted", () => {
+    const r = at(escalated({
+      launch_failure: {
+        class: "branch_collision", retry: "adopt", reason: "branch_collision",
+        evidence: { branch: "feature/smithy/forge/x-us1-s1", prNumbers: [512] },
+      },
+      unpushed_work: { branch: "feature/smithy/forge/x-us1-s1", commits: [SHA], commitCount: 1, at: "t" },
+    }))!;
+    expect(r).toMatchObject({ action: "none", destructive: false, title: "Adopting the open PR" });
+    expect(r.discards).toBeUndefined();
+  });
+
   it("auto class → none with the next attempt from the backoff window", () => {
     const until = Date.parse("2026-11-28T01:00:00Z");
     const slice = escalated({ launch_failure: { class: "castra_error", retry: "auto", reason: "castra_error" } });
@@ -119,6 +131,13 @@ describe("remediationFor", () => {
       expectDiscard: { branch: "feature/smithy/forge/x-us1-s1", headSha: null },
     });
     expect(r.discards).toBeUndefined();
+  });
+
+  it("a recorded workspace with no branch to check → destructive, never 'nothing is known to be lost'", () => {
+    const r = at(escalated({ escalated_reason: "steward_stuck", branch: undefined, actual_branch: null, worktree_path: "/wt/orphan" }))!;
+    expect(r).toMatchObject({ action: "requeue", destructive: true, title: "Discard and requeue", discards: { worktreePath: "/wt/orphan" } });
+    expect(r.explanation).not.toContain("nothing is known to be lost");
+    expect(r.expectDiscard).toBeUndefined();
   });
 
   it("no-PR slice with unpushed work a refusal recorded → Discard and requeue with those commits", () => {
