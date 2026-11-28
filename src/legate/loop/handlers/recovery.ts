@@ -7,7 +7,7 @@ import { deriveUnescalateStage, unescalate } from "../steps/unescalate.js";
 import { isDeadSessionStatus, managerWorkspace } from "../pure/session.js";
 import { launchRetryPolicy } from "../pure/slice.js";
 import { dropSession } from "../state/mutations.js";
-import { recordUnpushedWork, stopWorkspaceWriters, teardownIncarnation, type RequeueDeps } from "./requeue.js";
+import { recordUnpushedWork, refusalEvidence, stopWorkspaceWriters, teardownIncarnation, type RequeueDeps } from "./requeue.js";
 import { emitLoopSpan } from "../../../observability/loop-spans.js";
 
 export { deriveUnescalateStage } from "../steps/unescalate.js";
@@ -377,9 +377,12 @@ async function reclaimNoPrWorkspace(
 ): Promise<boolean> {
   const { branch, worktreePath } = managerWorkspace(slice, state.repoPath ?? "");
   const recordedPath = typeof slice.worktree_path === "string" ? slice.worktree_path : "";
-  if (!branch && recordedPath) {
+  // No branch means nothing to check, and Brood's guard needs a branch: a
+  // recorded workspace, or a session whose Brood row may carry one, would be
+  // torn down unguarded. Only a slice with neither has nothing to lose.
+  if (!branch && (recordedPath || sessionId)) {
     refuseReclaim(state, ctx, res, sliceId, slice, sessionId, "unverified",
-      `workspace ${recordedPath} has no branch to check for unpushed work; nothing was deleted`);
+      `${recordedPath ? "workspace " + recordedPath : "session " + sessionId} has no branch to check for unpushed work; nothing was deleted`);
     return false;
   }
   // No writer may commit between the check and the teardown.
@@ -410,15 +413,21 @@ async function reclaimNoPrWorkspace(
     return true;
   }
   if (t.refusal) {
-    if (t.refusal.reason === "discard_moved") {
-      const loss = state.repoPath ? deps.lostWork(state.repoPath, branch) : undefined;
-      if (loss?.exists && loss.commitCount > 0) recordUnpushedWork(slice, branch, loss, ctx.ts, worktreePath);
+    const loss = t.refusal.reason === "discard_moved"
+      ? refusalEvidence(state.repoPath ? deps.lostWork(state.repoPath, branch) : undefined, t.refusal)
+      : undefined;
+    if (loss) {
+      recordUnpushedWork(slice, branch, loss, ctx.ts, worktreePath);
       refuseReclaim(state, ctx, res, sliceId, slice, sessionId, "unpushed_work",
         `${t.refusal.detail}; recover never deletes commits — use Discard and requeue`);
-    } else {
-      refuseReclaim(state, ctx, res, sliceId, slice, sessionId, "unverified", t.refusal.detail + "; nothing was deleted");
+      return false;
     }
-    return false;
+    if (t.refusal.reason === "unverified") {
+      refuseReclaim(state, ctx, res, sliceId, slice, sessionId, "unverified", t.refusal.detail + "; nothing was deleted");
+      return false;
+    }
+    // discard_moved with no commit to name yet: fall through to the retry budget,
+    // so the refusal that lands carries evidence for the remediation.
   }
   const attempts = (slice.recovery_reclaim_attempts = Number(slice.recovery_reclaim_attempts || 0) + 1);
   if (attempts >= MAX_RECLAIM_ATTEMPTS) {

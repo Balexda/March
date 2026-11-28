@@ -50,6 +50,23 @@ describe("checkConfirmedDiscard", () => {
       .toMatchObject({ ok: false, refuse: true, refusal: "discard_moved" });
   });
 
+  it("with commitCount, refuses the same head carrying more unpushed commits than confirmed", () => {
+    // A remote ref that covered a parent was pruned: same tip, bigger loss.
+    const grown = checkConfirmedDiscard({ branch: "feature/x", headSha: HEAD, commitCount: 1 }, "feature/x",
+      loss({ commitCount: 3, commits: [HEAD, OTHER, "c".repeat(40)] }));
+    expect(grown).toMatchObject({ ok: false, refuse: true, refusal: "discard_moved" });
+    expect(!grown.ok && grown.refuse && grown.reason).toContain("more than the 1 confirmed");
+    expect(checkConfirmedDiscard({ branch: "feature/x", headSha: HEAD, commitCount: 3 }, "feature/x",
+      loss({ commitCount: 2, commits: [HEAD, OTHER] }))).toEqual({ ok: true });
+    expect(checkConfirmedDiscard({ branch: "feature/x", headSha: HEAD, commitCount: 2 }, "feature/x",
+      loss({ commitCount: 2, commits: [HEAD, OTHER] }))).toEqual({ ok: true });
+  });
+
+  it("refuses a different head even when fewer commits remain (a reset)", () => {
+    expect(checkConfirmedDiscard({ branch: "feature/x", headSha: OTHER, commitCount: 2 }, "feature/x", loss()))
+      .toMatchObject({ ok: false, refuse: true, refusal: "discard_moved" });
+  });
+
   it("does not accept a prefix shorter than 7 characters", () => {
     // The wire validator already rejects these; the decision must not rely on it.
     expect(checkConfirmedDiscard(expect_(HEAD.slice(0, 6)), "feature/x", loss()))
@@ -73,6 +90,11 @@ describe("isExpectDiscard", () => {
     [{ branch: "feature/x", headSha: "z".repeat(40) }, false],
     [{ branch: "feature/x" }, false],
     [{ branch: "feature/x", headSha: null, extra: 1 }, false],
+    [{ branch: "feature/x", headSha: "abcdef0", commitCount: 2 }, true],
+    [{ branch: "feature/x", headSha: "abcdef0", commitCount: 0 }, true],
+    [{ branch: "feature/x", headSha: "abcdef0", commitCount: -1 }, false],
+    [{ branch: "feature/x", headSha: "abcdef0", commitCount: 1.5 }, false],
+    [{ branch: "feature/x", headSha: "abcdef0", commitCount: "2" }, false],
     [[], false],
     [null, false],
     ["feature/x", false],

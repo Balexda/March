@@ -384,6 +384,36 @@ describe("requeue: confirmed discard (launch-failure recovery step 3)", () => {
     expect(s.raw.slices.s1).toBeDefined();
   });
 
+  it("keeps Brood's observed head as evidence when the fresh read fails", async () => {
+    const s = failed();
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({
+        ok: false, notTracked: false, deferred: true, detail: "teardown x: tearing-down",
+        refusal: { reason: "discard_moved", branch: BRANCH, observedHead: NEW, commitCount: 2, detail: "discard refused" },
+      }),
+    });
+    const lostWork = vi.fn().mockReturnValueOnce(loss([SHA])).mockReturnValueOnce(undefined);
+    const res = await apply(assess(s), c, s, deps({ lostWork }));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-refused" }));
+    expect(s.raw.slices.s1.unpushed_work).toMatchObject({ branch: BRANCH, commits: [NEW], commitCount: 2 });
+  });
+
+  it("retries a discard_moved refusal that names no commit, instead of completing it without evidence", async () => {
+    const s = failed();
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({
+        ok: false, notTracked: false, deferred: true, detail: "teardown x: tearing-down",
+        refusal: { reason: "discard_moved", branch: BRANCH, detail: "discard refused" },
+      }),
+    });
+    const lostWork = vi.fn().mockReturnValueOnce(loss([SHA])).mockReturnValueOnce(undefined);
+    const res = await apply(assess(s), c, s, deps({ lostWork }));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-failed", attempts: 1 }));
+    expect(emitted(c)).not.toContainEqual(expect.objectContaining({ type: "slice.requeue.refused" }));
+  });
+
   it("an unverified Brood refusal retries like any failed teardown", async () => {
     const s = failed();
     s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];

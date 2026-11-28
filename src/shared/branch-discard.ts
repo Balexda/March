@@ -116,12 +116,25 @@ export function* branchLossWalk(branch: string): GitWalk<BranchLoss | undefined>
 }
 
 /**
- * The discard set an operator confirmed: the branch, and the newest unpushed
- * commit they agreed to lose (`null` = "nothing unpushed").
+ * The discard set an operator confirmed: the branch, the newest unpushed
+ * commit they agreed to lose (`null` = "nothing unpushed"), and optionally how
+ * many unpushed commits that was. With `commitCount`, the check also refuses
+ * when the same head now carries more unpushed commits (a remote ref that
+ * covered a parent moved or was pruned). Without it, only the head is bounded.
  */
 export interface ExpectDiscard {
   readonly branch: string;
   readonly headSha: string | null;
+  readonly commitCount?: number;
+}
+
+/** Copy only the wire fields of a confirmed discard (drops unknown keys). */
+export function toExpectDiscard(e: ExpectDiscard): ExpectDiscard {
+  return {
+    branch: e.branch,
+    headSha: e.headSha,
+    ...(typeof e.commitCount === "number" ? { commitCount: e.commitCount } : {}),
+  };
 }
 
 /** Wire validation shared by Herald's event validator and Brood's teardown route. */
@@ -130,7 +143,9 @@ export function isExpectDiscard(value: unknown): value is ExpectDiscard {
   const e = value as Record<string, unknown>;
   return typeof e.branch === "string" && e.branch.length > 0 && e.branch.length <= 256 &&
     (e.headSha === null || (typeof e.headSha === "string" && /^[0-9a-f]{7,64}$/i.test(e.headSha))) &&
-    Object.keys(e).every((k) => k === "branch" || k === "headSha");
+    (e.commitCount === undefined ||
+      (typeof e.commitCount === "number" && Number.isInteger(e.commitCount) && e.commitCount >= 0 && e.commitCount <= 1_000_000)) &&
+    Object.keys(e).every((k) => k === "branch" || k === "headSha" || k === "commitCount");
 }
 
 /** Why a confirmed discard was refused. Low-cardinality: used as a span attribute. */
@@ -159,10 +174,12 @@ function sameSha(actual: string, confirmed: string): boolean {
 
 /**
  * Check a confirmed discard against what deleting `branch` would lose NOW.
- * Refuses when the confirmation names a different branch, when git cannot
- * answer, or when there is an unpushed head nobody confirmed (any unpushed
- * commit when `headSha` is null). Fewer commits than confirmed, or none, is
- * fine: the delete loses less than it named, never more.
+ * Passes when the branch is gone, holds no unpushed commits, or its unpushed
+ * head is `headSha` with no more unpushed commits than `commitCount` (when
+ * given). Refuses when the confirmation names a different branch, when git
+ * cannot answer, when the head differs (even if fewer commits remain, e.g. after
+ * a reset), when `headSha` is null and anything is unpushed, or when the same
+ * head now carries more unpushed commits than were confirmed.
  */
 export function checkConfirmedDiscard(
   expect: ExpectDiscard,
@@ -181,7 +198,9 @@ export function checkConfirmedDiscard(
   if (!loss.exists || loss.commitCount === 0) return { ok: true };
   // With unpushed commits the tip itself is unpushed, so it is the newest one.
   const head = loss.head ?? loss.commits[0];
-  if (expect.headSha !== null && head && sameSha(head, expect.headSha)) return { ok: true };
+  const sameHead = expect.headSha !== null && !!head && sameSha(head, expect.headSha);
+  const withinCount = typeof expect.commitCount !== "number" || loss.commitCount <= expect.commitCount;
+  if (sameHead && withinCount) return { ok: true };
   const what = loss.commitCount + " unpushed commit" + (loss.commitCount === 1 ? "" : "s")
     + (head ? " (head " + head.slice(0, 8) + ")" : "");
   return {
@@ -192,6 +211,8 @@ export function checkConfirmedDiscard(
     loss,
     reason: expect.headSha === null
       ? `branch ${branch} holds ${what}; the discard was confirmed as nothing`
-      : `branch ${branch} moved since it was confirmed: it now holds ${what}, not head ${expect.headSha.slice(0, 8)}`,
+      : sameHead
+        ? `branch ${branch} holds ${what}, more than the ${expect.commitCount} confirmed`
+        : `branch ${branch} moved since it was confirmed: it now holds ${what}, not head ${expect.headSha.slice(0, 8)}`,
   };
 }

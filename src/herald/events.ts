@@ -29,6 +29,8 @@ export type OperatorSliceAction = "merge" | "relaunch";
 export interface RequeueExpectDiscard {
   branch: string;
   headSha: string | null;
+  /** How many unpushed commits were confirmed; bounds the discard when present. */
+  commitCount?: number;
 }
 
 /** Who wrote an event: Herald observed it, or the legate transitioned it. */

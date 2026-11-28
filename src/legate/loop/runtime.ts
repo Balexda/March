@@ -29,6 +29,7 @@ import {
 import { probeServices, type ServicesHealth } from "./service-health.js";
 import { findWorktreePathForBranch } from "../../hatchery/orphan-branch.js";
 import { lostWorkOnDelete } from "../../hatchery/launch-failure-evidence.js";
+import { toExpectDiscard } from "../../shared/branch-discard.js";
 import { remediationFor } from "./pure/remediation.js";
 import { stampDwell } from "./pure/dwell.js";
 import { createServiceLogger, resolveServiceLogFilePath } from "../../observability/logger.js";
@@ -460,7 +461,7 @@ export async function requeueSlice(input: RequeueInput): Promise<RequeueResult> 
       ...(input.releaseMerged === true ? { releaseMerged: true } : {}),
       ...(input.operator ? { operator: input.operator } : {}),
       ...(input.reason ? { reason: input.reason } : {}),
-      ...(input.expectDiscard ? { expectDiscard: { branch: input.expectDiscard.branch, headSha: input.expectDiscard.headSha } } : {}),
+      ...(input.expectDiscard ? { expectDiscard: toExpectDiscard(input.expectDiscard) } : {}),
     }, attributionOf(input));
   } catch (err: any) {
     return finish({

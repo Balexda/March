@@ -47,6 +47,8 @@ export interface RemediationDiscards {
 export interface ExpectDiscard {
   readonly branch: string;
   readonly headSha: string | null;
+  /** How many unpushed commits the operator agreed to lose, when known. */
+  readonly commitCount?: number;
 }
 
 export interface Remediation {
@@ -132,7 +134,11 @@ function discardAndRequeue(input: {
     discards,
     // An unknown commit list confirms "nothing": the handler then refuses and
     // records the real list, so the remediation corrects itself.
-    expectDiscard: { branch: input.branch, headSha: input.commits[0] ?? null },
+    expectDiscard: {
+      branch: input.branch,
+      headSha: input.commits[0] ?? null,
+      ...(input.commits.length && typeof input.commitCount === "number" ? { commitCount: input.commitCount } : {}),
+    },
   };
 }
 

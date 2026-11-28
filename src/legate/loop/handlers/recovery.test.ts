@@ -585,6 +585,31 @@ describe("recovery rung 3 reclaims a no-PR workspace (launch-failure recovery st
     expect(c.broodTeardown).not.toHaveBeenCalled();
   });
 
+  it("rung 3 refuses a branchless slice that still holds a session: Brood would tear it down unguarded", async () => {
+    const s = noPr({ branch: undefined, actual_branch: null, worker_session_id: "w1", recovery_rung: 3 });
+    s.recoveryRequests = [];
+    const c = tearCtx();
+    const res = await apply([{ sliceId: "s1", action: "nuke" } as any], c, s, requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] })));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unverified" }));
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(c.castra.removeSession).not.toHaveBeenCalled();
+  });
+
+  it("a Brood discard_moved that names no commit retries rather than refusing without evidence", async () => {
+    const s = noPr();
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({
+        ok: false, notTracked: false, deferred: true, detail: "teardown x: tearing-down",
+        refusal: { reason: "discard_moved", branch: "feature/smithy/forge/x", detail: "discard refused" },
+      }),
+      broodRegister: vi.fn().mockResolvedValue({ ok: true, detail: "ok" }),
+    });
+    const lostWork = vi.fn().mockReturnValueOnce({ exists: true, commitCount: 0, commits: [] }).mockReturnValueOnce(undefined);
+    const res = await apply(assess(s), c, s, requeueDeps(lostWork));
+    expect(res.actions[0]).toMatchObject({ action: "recovery-reclaim-failed" });
+    expect(s.raw.slices.s1.recovery_rung).toBe(3);
+  });
+
   it("rung 3 stops a steward still on the workspace before its check, and refuses if that fails", async () => {
     const s = noPr({ worktree_path: "/wt/x" });
     s.sessions = [{ id: "lingering", worktree_path: "/wt/x", status: "error" }] as any;

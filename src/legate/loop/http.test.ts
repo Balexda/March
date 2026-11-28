@@ -503,11 +503,11 @@ describe("POST /slices/:sliceId/requeue (#588)", () => {
       const sha = "ada24ade" + "0".repeat(32);
       const ok = await app.inject({
         method: "POST", url: "/slices/s1/requeue",
-        payload: { profile: "march", expectDiscard: { branch: "feature/b", headSha: sha } },
+        payload: { profile: "march", expectDiscard: { branch: "feature/b", headSha: sha, commitCount: 2 } },
       });
       expect(ok.statusCode).toBe(202);
-      expect(seen).toMatchObject({ expectDiscard: { branch: "feature/b", headSha: sha } });
-      for (const expectDiscard of [{ branch: "" }, { branch: "b", headSha: "zz" }, ["b"], "b"]) {
+      expect(seen).toMatchObject({ expectDiscard: { branch: "feature/b", headSha: sha, commitCount: 2 } });
+      for (const expectDiscard of [{ branch: "" }, { branch: "b", headSha: "zz" }, { branch: "b", headSha: sha, commitCount: 1.5 }, ["b"], "b"]) {
         const bad = await app.inject({ method: "POST", url: "/slices/s1/requeue", payload: { profile: "march", expectDiscard } });
         expect(bad.statusCode).toBe(400);
       }

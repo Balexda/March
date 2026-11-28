@@ -186,10 +186,12 @@ teardown errors.
 
 #### Guarded teardown (`expectDiscard`)
 
-The request may also carry `expectDiscard: { branch, headSha }`, the discard
-set a caller confirmed (launch-failure recovery step 3). `branch` is 1–256
-characters; `headSha` is 7–64 hex characters, or `null` for "nothing
-unpushed". No other keys are allowed; any other shape returns 400. A request
+The request may also carry `expectDiscard: { branch, headSha, commitCount? }`,
+the discard set a caller confirmed (launch-failure recovery step 3). `branch`
+is 1–256 characters; `headSha` is 7–64 hex characters, or `null` for "nothing
+unpushed"; the optional `commitCount` is a non-negative integer, the number of
+unpushed commits confirmed. No other keys are allowed; any other shape returns
+400. A request
 without it behaves as before.
 
 When it is present and the group's primary record has a branch and a repo
@@ -206,9 +208,14 @@ the one tip SHA it read. The same module holds the refusal decision
   step's window), or the substrate cannot read branch history (`unverified`);
 - there are unpushed commits and the tip is not `headSha` (a prefix of at
   least 7 characters matches), or there are any when `headSha` is `null`
-  (`discard_moved`).
+  (`discard_moved`);
+- the tip is `headSha` but carries more unpushed commits than `commitCount`,
+  when given (a remote ref that covered a parent moved or was pruned;
+  `discard_moved`).
 
-Fewer commits than confirmed, or none, passes. A pass fixes the tip Brood
+An absent branch, no unpushed commits, or the confirmed tip with no more
+unpushed commits than confirmed passes. A different tip refuses even when
+fewer commits remain, for example after a reset. A pass fixes the tip Brood
 read, and the branch step then deletes by compare-and-delete
 (`git update-ref -d refs/heads/<branch> <tip>`) instead of `git branch -D`.
 A commit that lands after the check makes the delete fail and the branch is

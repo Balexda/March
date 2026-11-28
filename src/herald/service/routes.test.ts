@@ -124,6 +124,8 @@ describe("validateEvent", () => {
     const sha = "ada24ade" + "0".repeat(32);
     expect(validateEvent({ type: "slice.requeue.requested", sliceId: "s1", expectDiscard: { branch: "feature/b", headSha: sha } })).toMatchObject({ ok: true });
     expect(validateEvent({ type: "slice.requeue.requested", sliceId: "s1", expectDiscard: { branch: "feature/b", headSha: null } })).toMatchObject({ ok: true });
+    expect(validateEvent({ type: "slice.requeue.requested", sliceId: "s1", expectDiscard: { branch: "feature/b", headSha: sha, commitCount: 2 } })).toMatchObject({ ok: true });
+    expect(validateEvent({ type: "slice.requeue.requested", sliceId: "s1", expectDiscard: { branch: "feature/b", headSha: sha, commitCount: -1 } })).toMatchObject({ ok: false });
     for (const bad of [{ branch: "", headSha: null }, { branch: "b", headSha: "not-a-sha" }, { branch: "b" }, { branch: "b", headSha: null, x: 1 }, "b"]) {
       expect(validateEvent({ type: "slice.requeue.requested", sliceId: "s1", expectDiscard: bad })).toMatchObject({ ok: false });
     }

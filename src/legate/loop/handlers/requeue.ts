@@ -274,6 +274,21 @@ export async function stopWorkspaceWriters(
   return { stopped, error: null };
 }
 
+/**
+ * The unpushed work behind a Brood `discard_moved` refusal: a fresh read when
+ * git answers, else what Brood observed (its tip and count). Undefined when
+ * neither names a commit, so the caller retries instead of completing the
+ * refusal without evidence for the remediation.
+ */
+export function refusalEvidence(fresh: BranchLoss | undefined, refusal: TeardownRefusal): BranchLoss | undefined {
+  if (fresh?.exists && fresh.commitCount > 0) return fresh;
+  const head = refusal.observedHead;
+  if (head && typeof refusal.commitCount === "number" && refusal.commitCount > 0) {
+    return { exists: true, head, commitCount: refusal.commitCount, commits: [head] };
+  }
+  return undefined;
+}
+
 /** Record unpushed work a refusal found, for the remediation to name (warm-only). */
 export function recordUnpushedWork(slice: any, branch: string, loss: BranchLoss, ts: string, worktreePath?: string): void {
   slice.unpushed_work = {
@@ -377,9 +392,14 @@ export async function apply(
         // Brood found a commit our check could not see (a writer only Brood knew
         // of, or one that landed after our read). It kept the branch; refuse the
         // same way, naming what is there now.
-        const loss = deps?.lostWork && state.repoPath ? deps.lostWork(state.repoPath, branch) : undefined;
-        refuseConfirmed(d, slice, sessionId, teardown.refusal.detail, loss?.exists ? loss : undefined, branch);
-        continue;
+        const fresh = deps?.lostWork && state.repoPath ? deps.lostWork(state.repoPath, branch) : undefined;
+        const loss = refusalEvidence(fresh, teardown.refusal);
+        if (loss) {
+          refuseConfirmed(d, slice, sessionId, teardown.refusal.detail, loss, branch);
+          continue;
+        }
+        // No commit to name yet: keep the request and retry, so the refusal
+        // that finally lands carries evidence for the remediation.
       }
       // An `unverified` refusal (Brood could not read git) retries like any failure.
       notes.push(teardown.detail);

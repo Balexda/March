@@ -229,13 +229,18 @@ export function readOperatorFields(body: Record<string, unknown>): { ok: true; f
 /** Parse the optional requeue `expectDiscard: {branch, headSha}` (step 3). */
 export function readExpectDiscard(raw: unknown): { ok: true; value?: ExpectDiscard } | { ok: false; error: string } {
   if (raw === undefined || raw === null) return { ok: true };
-  const bad = { ok: false as const, error: "expectDiscard must be {branch: string, headSha: commit sha | null}." };
+  const bad = { ok: false as const, error: "expectDiscard must be {branch: string, headSha: commit sha | null, commitCount?: integer}." };
   if (typeof raw !== "object" || Array.isArray(raw)) return bad;
   const r = raw as Record<string, unknown>;
   if (typeof r.branch !== "string" || r.branch.length === 0 || r.branch.length > 256) return bad;
   const headSha = r.headSha === undefined ? null : r.headSha;
   if (headSha !== null && (typeof headSha !== "string" || !/^[0-9a-f]{7,64}$/i.test(headSha))) return bad;
-  return { ok: true, value: { branch: r.branch, headSha: headSha as string | null } };
+  const count = r.commitCount;
+  if (count !== undefined && (typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > 1_000_000)) return bad;
+  return {
+    ok: true,
+    value: { branch: r.branch, headSha: headSha as string | null, ...(typeof count === "number" ? { commitCount: count } : {}) },
+  };
 }
 
 /** HTTP status for a lever result: 202 on success, else its hint (404 for unknowns). */

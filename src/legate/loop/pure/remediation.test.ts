@@ -40,7 +40,7 @@ describe("remediationFor", () => {
       destructive: true,
       title: "Discard and requeue",
       discards: { branch: "feature/smithy/forge/x-us1-s1", worktreePath: "/wt/x", commits: [SHA, SHA2], commitCount: 2, filesTouched: 13 },
-      expectDiscard: { branch: "feature/smithy/forge/x-us1-s1", headSha: SHA },
+      expectDiscard: { branch: "feature/smithy/forge/x-us1-s1", headSha: SHA, commitCount: 2 },
     });
     expect(r.explanation).toContain("`ada24ade`");
     expect(r.explanation).toContain("2 unpushed commits");
@@ -150,7 +150,7 @@ describe("remediationFor", () => {
       destructive: true,
       title: "Discard and requeue",
       discards: { commits: [SHA], commitCount: 1, filesTouched: 2 },
-      expectDiscard: { branch: "feature/smithy/forge/x-us1-s1", headSha: SHA },
+      expectDiscard: { branch: "feature/smithy/forge/x-us1-s1", headSha: SHA, commitCount: 1 },
     });
     expect(r.explanation).toContain("1 unpushed commit (");
   });
