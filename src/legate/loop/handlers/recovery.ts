@@ -7,7 +7,7 @@ import { deriveUnescalateStage, unescalate } from "../steps/unescalate.js";
 import { isDeadSessionStatus, managerWorkspace } from "../pure/session.js";
 import { launchRetryPolicy } from "../pure/slice.js";
 import { dropSession } from "../state/mutations.js";
-import { recordUnpushedWork, teardownIncarnation, type RequeueDeps } from "./requeue.js";
+import { recordUnpushedWork, stopWorkspaceWriters, teardownIncarnation, type RequeueDeps } from "./requeue.js";
 import { emitLoopSpan } from "../../../observability/loop-spans.js";
 
 export { deriveUnescalateStage } from "../steps/unescalate.js";
@@ -376,6 +376,18 @@ async function reclaimNoPrWorkspace(
   deps: RequeueDeps & { lostWork: NonNullable<RequeueDeps["lostWork"]> },
 ): Promise<boolean> {
   const { branch, worktreePath } = managerWorkspace(slice, state.repoPath ?? "");
+  const recordedPath = typeof slice.worktree_path === "string" ? slice.worktree_path : "";
+  if (!branch && recordedPath) {
+    refuseReclaim(state, ctx, res, sliceId, slice, sessionId, "unverified",
+      `workspace ${recordedPath} has no branch to check for unpushed work; nothing was deleted`);
+    return false;
+  }
+  // No writer may commit between the check and the teardown.
+  const stop = await stopWorkspaceWriters(sliceId, slice, state, ctx, deps);
+  if (stop.error) {
+    refuseReclaim(state, ctx, res, sliceId, slice, sessionId, "unverified", stop.error + "; nothing was deleted");
+    return false;
+  }
   if (branch) {
     const loss = state.repoPath ? deps.lostWork(state.repoPath, branch) : undefined;
     if (!loss) {

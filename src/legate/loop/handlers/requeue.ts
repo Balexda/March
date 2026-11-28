@@ -223,6 +223,45 @@ export async function teardownIncarnation(
     : { ok: false, detail: `brood teardown of reconciled ${id} failed: ${t.detail}` };
 }
 
+/**
+ * Stop every live steward that can write the slice's workspace BEFORE reading
+ * what deleting it would lose, so none can commit between that check and
+ * Brood's teardown. That is the recorded session plus any live session on the
+ * same worktree path (a relaunch can re-key the id). Worktree and branch stay;
+ * Brood removes them by exact path once the check passes. Exported for rung 3.
+ */
+export async function stopWorkspaceWriters(
+  sliceId: string,
+  slice: any,
+  state: LoopState,
+  ctx: HandlerContext,
+  deps?: RequeueDeps,
+): Promise<{ stopped: string[]; error: string | null }> {
+  const recordedId = typeof slice.worker_session_id === "string" ? slice.worker_session_id : "";
+  const { branch } = managerWorkspace(slice, state.repoPath ?? "");
+  const recordedPath = typeof slice.worktree_path === "string" ? slice.worktree_path : "";
+  const worktreePath =
+    recordedPath || (branch && state.repoPath ? deps?.findWorktreeForBranch?.(state.repoPath, branch) ?? "" : "");
+  const ids = new Set<string>();
+  if (recordedId && state.sessionsById?.get(recordedId)) ids.add(recordedId);
+  if (worktreePath) {
+    for (const s of state.sessions ?? []) {
+      const id = typeof s?.id === "string" ? s.id : "";
+      if (id && s?.worktree_path === worktreePath) ids.add(id);
+    }
+  }
+  const stopped: string[] = [];
+  for (const sessionId of ids) {
+    try {
+      await ctx.castra.removeSession({ profile: ctx.meta.profile, sessionId, pruneWorktree: false, traceKey: sliceId });
+      stopped.push(sessionId);
+    } catch (err: any) {
+      return { stopped, error: `stopping steward ${sessionId} before the discard check failed: ${err?.message ?? String(err)}` };
+    }
+  }
+  return { stopped, error: null };
+}
+
 /** Does the unpushed head git reports match the SHA the operator confirmed? */
 function sameSha(actual: string, confirmed: string): boolean {
   const a = actual.toLowerCase();
@@ -325,16 +364,10 @@ export async function apply(
 
     const confirmed = d.request.expectDiscard !== undefined;
     let failure: string | null = null;
-    if (!releasing && d.request.expectDiscard && sessionId && state.sessionsById?.get(sessionId)) {
-      // Stop the live steward BEFORE reading what the delete would lose, so it
-      // cannot commit between the check and Brood's teardown. The worktree and
-      // branch stay; Brood removes them by exact path once the check passes.
-      try {
-        await ctx.castra.removeSession({ profile: ctx.meta.profile, sessionId, pruneWorktree: false, traceKey: d.sliceId });
-        notes.push(`stopped steward ${sessionId} before the discard check`);
-      } catch (err: any) {
-        failure = `stopping steward ${sessionId} before the discard check failed: ${err?.message ?? String(err)}`;
-      }
+    if (!releasing && d.request.expectDiscard) {
+      const stop = await stopWorkspaceWriters(d.sliceId, slice, state, ctx, deps);
+      if (stop.stopped.length) notes.push(`stopped ${stop.stopped.join(", ")} before the discard check`);
+      if (stop.error) failure = stop.error;
     }
     if (!failure && !releasing && d.request.expectDiscard) {
       const check = checkConfirmedDiscard(

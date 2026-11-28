@@ -375,6 +375,19 @@ describe("requeue: confirmed discard (launch-failure recovery step 3)", () => {
     expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-done", confirmed: true }));
   });
 
+  it("also stops a live steward re-keyed onto the same worktree (different session id)", async () => {
+    const s = failed();
+    s.raw.slices.s1.worktree_path = "/wt/x";
+    s.sessions = [{ id: "relaunched-2", worktree_path: "/wt/x", status: "running" }, { id: "other", worktree_path: "/wt/y" }] as any;
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const order: string[] = [];
+    const c = ctx({
+      castra: { removeSession: vi.fn(async (a: any) => { order.push("stop:" + a.sessionId); return { removed: true }; }) } as any,
+    });
+    await apply(assess(s), c, s, deps({ lostWork: () => { order.push("check"); return loss([SHA]); } }));
+    expect(order).toEqual(["stop:relaunched-2", "check"]);
+  });
+
   it("a failed steward stop deletes nothing and retries", async () => {
     const s = failed();
     s.raw.slices.s1.worker_session_id = "live-1";

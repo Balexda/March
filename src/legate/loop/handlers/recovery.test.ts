@@ -539,6 +539,27 @@ describe("recovery rung 3 reclaims a no-PR workspace (launch-failure recovery st
     expect(next.actions.map((a: any) => a.action)).toEqual(["recovery-reclaim", "recovery-nuke"]);
   });
 
+  it("rung 3 refuses a recorded workspace with no branch to check: nothing deleted", async () => {
+    const s = noPr({ branch: undefined, actual_branch: null, worktree_path: "/wt/orphan", recovery_rung: 3 });
+    s.recoveryRequests = [];
+    const c = tearCtx();
+    const res = await apply([{ sliceId: "s1", action: "nuke" } as any], c, s, requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] })));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unverified" }));
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+  });
+
+  it("rung 3 stops a steward still on the workspace before its check, and refuses if that fails", async () => {
+    const s = noPr({ worktree_path: "/wt/x" });
+    s.sessions = [{ id: "lingering", worktree_path: "/wt/x", status: "error" }] as any;
+    const c = tearCtx();
+    c.castra = { removeSession: vi.fn().mockRejectedValue(new Error("castra down")) } as any;
+    const lostWork = vi.fn(() => ({ exists: false, commitCount: 0, commits: [] }));
+    const res = await apply([{ sliceId: "s1", action: "nuke" } as any], c, s, requeueDeps(lostWork));
+    expect(lostWork).not.toHaveBeenCalled();
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unverified" }));
+  });
+
   it("a request deferred under a spawn that then lands in a hold gets the hold's remedy, not the nuke", async () => {
     const s = noPr({ stage: "hatchery-pending" });
     const c = tearCtx();
