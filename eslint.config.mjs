@@ -28,7 +28,13 @@ const TEST_FILES = ["**/*.test.ts", "**/*.test.mjs", "tests/**"];
 // The fetch rule looks only at the direct properties of the options argument:
 // a `signal` key or an options spread there passes; a `signal` or spread nested
 // deeper (inside `headers`, say) does not. A call that forwards its arguments
-// whole, `fetch(...args)`, is a pass-through wrapper and is left alone.
+// whole, `fetch(...args)`, is a pass-through wrapper and is left alone. A type
+// wrapper around the options (`as`, `satisfies`, `!`) is looked through.
+
+// An options object literal that carries a signal directly, or spreads one in.
+const OPTIONS_WITH_SIGNAL =
+  "ObjectExpression:has(> :matches(SpreadElement, Property:matches([key.name='signal'], [key.value='signal'])))";
+
 const everywhere = [
   {
     selector: "Property:matches([key.name='rejectUnauthorized'], [key.value='rejectUnauthorized'])[value.value=false]",
@@ -36,7 +42,7 @@ const everywhere = [
   },
   {
     selector:
-      "CallExpression:matches([callee.name=/^(fetch|fetchImpl|fetchFn)$/], [callee.property.name=/^(fetch|fetchImpl|fetchFn)$/]):not(:has(> ObjectExpression:nth-child(2):has(> :matches(SpreadElement, Property:matches([key.name='signal'], [key.value='signal']))))):not(:has(> SpreadElement))",
+      `CallExpression:matches([callee.name=/^(fetch|fetchImpl|fetchFn)$/], [callee.property.name=/^(fetch|fetchImpl|fetchFn)$/]):not(:has(> :nth-child(2):matches(${OPTIONS_WITH_SIGNAL}, :matches(TSAsExpression, TSSatisfiesExpression, TSNonNullExpression, TSTypeAssertion):has(> ${OPTIONS_WITH_SIGNAL})))):not(:has(> SpreadElement))`,
     message:
       "fetch() without a signal can hang forever. Pass `signal: AbortSignal.timeout(ms)` (or a caller's signal).",
   },
