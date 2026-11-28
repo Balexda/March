@@ -13,6 +13,9 @@ import { MAX_EVIDENCE_COMMITS } from "../hatchery/launch-failure.js";
  * (Hatchery, the legate) and the async one (Brood) cannot drift apart.
  */
 
+/** A full commit id: 40 hex characters (SHA-1) or 64 (SHA-256 repositories). */
+export const FULL_COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+
 /** One git invocation's exit code and stdout. A non-zero exit is data. */
 export interface GitResult {
   readonly code: number;
@@ -64,7 +67,7 @@ export function* unpushedEvidenceWalk(rev: string): GitWalk<UnpushedEvidence> {
   if (total.code === 0 && /^\d+$/.test(total.stdout.trim())) out.commitCount = Number(total.stdout.trim());
   const list = yield ["rev-list", "--max-count=" + MAX_EVIDENCE_COMMITS, ...range];
   if (list.code === 0) {
-    out.commits = list.stdout.split("\n").map((s) => s.trim()).filter((s) => /^[0-9a-f]{40}$/i.test(s));
+    out.commits = list.stdout.split("\n").map((s) => s.trim()).filter((s) => FULL_COMMIT_ID.test(s));
   }
   const files = yield ["log", "--format=", "--name-only", ...range];
   if (files.code === 0) {
@@ -99,7 +102,7 @@ export function* branchLossWalk(branch: string): GitWalk<BranchLoss | undefined>
   const tip = yield ["rev-parse", "--verify", "--quiet", "refs/heads/" + branch];
   if (tip.code === 1 && tip.stdout.trim() === "") return { exists: false, commitCount: 0, commits: [] };
   const head = tip.stdout.trim();
-  if (tip.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(head)) return undefined;
+  if (tip.code !== 0 || !FULL_COMMIT_ID.test(head)) return undefined;
   const ev = yield* unpushedEvidenceWalk(head);
   if (typeof ev.commitCount !== "number" || !ev.commits || ev.commits.length > ev.commitCount) return undefined;
   if (ev.commitCount > 0 && ev.commits.length === 0) return undefined;

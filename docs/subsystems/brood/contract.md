@@ -215,7 +215,9 @@ A commit that lands after the check makes the delete fail and the branch is
 kept. When the check saw no branch, one that exists at the branch step is
 kept. Because `update-ref` does not refuse a checked-out branch, the host
 substrate first checks `git worktree list` and keeps a branch that is still
-checked out. Exact-path removal and the never-prune rule (#155) are unchanged.
+checked out. It also keeps a branch that is a symbolic ref, and deletes with
+`--no-deref`, so the delete never reaches the branch a ref points at.
+Exact-path removal and the never-prune rule (#155) are unchanged.
 
 A refusal returns 200 with a `tearing-down` result, like any retryable step
 failure, plus a `refusal` field:
@@ -231,8 +233,9 @@ refusal?: {
 ```
 
 The `branch` step is `failed` with a detail that starts `discard refused:`
-followed by the reason. A refusal at the check deletes nothing: the
-`worktree` step is `skipped` with `deferred: discard check refused`. A
+followed by the reason. A refusal at the check keeps the worktree and the
+branch: the `worktree` step is `skipped` with `deferred: discard check
+refused`. The compute and stewards removed before the check stay removed. A
 refusal at the compare-and-delete comes after the worktree was removed. The
 branch and its commits are kept. The session stays retryable, and a later
 request with a matching confirmation can complete it. `BroodClient.teardown`

@@ -2434,7 +2434,9 @@ brood
         "../brood/service/client.js"
       );
       if (opts.expectHead !== undefined && opts.expectBranch === undefined) {
-        process.stderr.write("--expect-head requires --expect-branch\n");
+        const message = "--expect-head requires --expect-branch";
+        if (opts.json) console.log(JSON.stringify({ error: message }));
+        process.stderr.write(message + "\n");
         process.exitCode = ERROR;
         return;
       }

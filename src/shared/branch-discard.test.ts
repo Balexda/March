@@ -1,5 +1,5 @@
 /**
- * @l1 @deterministic @ci
+ * @l0 @deterministic @ci
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -110,6 +110,18 @@ describe("branchLossWalk", () => {
       expect(args).not.toContain("refs/heads/feature/x");
       expect(args).toContain("refs/heads/main");
     }
+  });
+
+  it("keeps 64-character commit ids (SHA-256 repositories)", () => {
+    const tip = "e".repeat(64);
+    expect(walkSync(branchLossWalk("feature/x"), fakeGit({
+      "rev-parse": { code: 0, stdout: tip + "\n" },
+      "rev-list count": { code: 0, stdout: "1\n" },
+      "rev-list list": { code: 0, stdout: tip + "\n" + "f".repeat(50) + "\n" },
+    }))).toMatchObject({ exists: true, head: tip, commitCount: 1, commits: [tip] });
+    // A 41-63 character "id" is not a commit id.
+    expect(walkSync(branchLossWalk("feature/x"), fakeGit({ "rev-parse": { code: 0, stdout: "a".repeat(50) } })))
+      .toBeUndefined();
   });
 
   it("reports an absent branch as nothing to lose", () => {

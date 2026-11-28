@@ -419,6 +419,18 @@ describe("worktree", () => {
       expect(fs.existsSync(target.worktreePath)).toBe(true);
     });
 
+    it("never deletes through a symbolic branch ref, nor the branch it points at", async () => {
+      const repoRoot = makeRepo();
+      git(repoRoot, "branch", "other");
+      git(repoRoot, "symbolic-ref", "refs/heads/feature/alias", "refs/heads/other");
+      const head = git(repoRoot, "rev-parse", "refs/heads/other");
+
+      await expect(removeSpawnWorktreeExactAsync(repoRoot, { branch: "feature/alias", expectedHead: head }))
+        .resolves.toEqual({ worktreeRemoved: true, branchDeleted: false });
+      expect(git(repoRoot, "rev-parse", "refs/heads/other")).toBe(head);
+      expect(git(repoRoot, "symbolic-ref", "refs/heads/feature/alias")).toBe("refs/heads/other");
+    });
+
     it("reads what deleting the branch would lose relative to its tip", async () => {
       const repoRoot = makeRepo();
       const target = createSpawnWorktree(repoRoot);

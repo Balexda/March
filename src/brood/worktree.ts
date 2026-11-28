@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import {
   branchLossWalk,
+  FULL_COMMIT_ID,
   walkAsync,
   type BranchLoss,
   type GitResult,
@@ -418,7 +419,8 @@ export async function removeSpawnWorktreeExactAsync(
  * Delete `branch` only while it points at `expectedHead`. `git update-ref -d`
  * with an old value is atomic: a commit that lands between any earlier read and
  * this call makes it fail. Unlike `git branch -D`, update-ref does not refuse a
- * branch checked out in a worktree, so that is checked here first.
+ * branch checked out in a worktree, and follows a symbolic ref unless told not
+ * to, so both are checked here first.
  */
 async function compareAndDeleteBranch(
   repoRoot: string,
@@ -432,7 +434,7 @@ async function compareAndDeleteBranch(
     const res = await git(["rev-parse", "--verify", "--quiet", ref]);
     if (res.code === 1 && res.stdout.trim() === "") return null;
     const sha = res.stdout.trim();
-    if (res.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(sha)) {
+    if (res.code !== 0 || !FULL_COMMIT_ID.test(sha)) {
       throw new Error(`could not read the head of branch "${branch}"`);
     }
     return sha;
@@ -442,12 +444,18 @@ async function compareAndDeleteBranch(
   if (expectedHead === null || before.toLowerCase() !== expectedHead.toLowerCase()) {
     return { branchDeleted: false, branchMoved: { observedHead: before } };
   }
+  // A symbolic ref under refs/heads resolves to another branch's tip above.
+  // Never act on it: deleting through it would remove the branch it names.
+  const symbolic = await git(["symbolic-ref", "--quiet", ref]);
+  if (symbolic.code === 0) return { branchDeleted: false };
+  if (symbolic.code !== 1) throw new Error(`could not tell whether branch "${branch}" is a symbolic ref`);
   const worktrees = await git(["worktree", "list", "--porcelain", "-z"]);
   if (worktrees.code !== 0) throw new Error("could not list worktrees before deleting the branch");
   if (worktrees.stdout.split("\0").includes(`branch ${ref}`)) {
     return { branchDeleted: false };
   }
-  await git(["update-ref", "-d", ref, before]);
+  // --no-deref: the old-value check and the delete act on this ref only.
+  await git(["update-ref", "--no-deref", "-d", ref, before]);
   const after = await tip();
   if (after === null) return { branchDeleted: true };
   return after === before
