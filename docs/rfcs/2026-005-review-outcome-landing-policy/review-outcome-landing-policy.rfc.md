@@ -1,0 +1,17 @@
+# RFC: Review Outcome Tracking and Configurable Landing Policy
+
+**Created**: 2026-11-28  |  **Status**: Draft
+
+## Summary
+<!-- audience: stakeholder; mode: explanation; length: 2-3 sentences; diagram: optional; examples: discouraged -->
+
+This RFC has March record what review found on every PR it lands: each finding's severity, the round it came in, and how it was resolved. It also lets a profile choose what an approved PR does with a few leftover Minor findings: file them as one follow-up issue and merge, or fix them in a single batch. Landing works exactly as it does today until a profile opts in, and a per-PR cap on change-requesting rounds hands runaway PRs to the operator instead of auto-merging them.
+
+## Motivation / Problem Statement
+<!-- audience: stakeholder; mode: explanation; length: 2-3 paragraphs; diagram: optional; examples: discouraged -->
+
+The maintainer runs March across several profiles, and the legate lands each PR through a pass/fail gate. Any CHANGES_REQUESTED from an eligible reviewer blocks the merge, and CodeRabbit returns CHANGES_REQUESTED on every review that has an inline finding, whatever its severity. The steward is told only to address the findings and push. Stewards fixed 94% of inline findings, Major and Minor alike, and each push makes the approval stale and starts another round. In an analysis of every CodeRabbit review across 156 PRs, 92 of 183 change-requesting rounds had no Major finding. A small hand audit of 60 findings judged only about 29% of Minor findings worth fixing, a directional figure rather than a precise one. The rounds also pile up: 24 PRs with three or more finding rounds hold 84% of later-round findings, and about 40% of sampled later-round findings were a sibling or leftover of the previous one. In March's own repository, 42 of 91 PRs with inline findings never received a Major and still took 61 fix rounds. The only limit is a three-round cap per thread. There is no cap per PR, so a run of rounds made of new threads never reaches it. The per-thread cap is also kept only in the legate's working state, so it resets on a cold start and a thread that was capped can be fixed again.
+
+None of this shows up in telemetry. Today's review metrics count requests, rate limits and remaining review budget. Nothing records how many findings a PR received, how severe they were, how many rounds it took or how each finding was resolved. The observers don't read a finding's severity, and they keep only the first 140 characters of each thread, so severity can't be recovered later. The figures above came from a one-off manual analysis on 2026-11-28. The operator can't see whether a policy change shortens review or just lets defects through. This matters now because two related changes are on the way. A CodeRabbit setting that stops Minor findings from blocking is coming, and March has to behave sensibly with it on or off. A redesigned `smithy.fix` will also return a result for each finding, and it needs to be told each finding's severity and the outcome the policy chose.
+
+The goal: every PR's review history (rounds, findings by severity and how each was resolved) is visible as data, and a profile can decide from that data how sub-Major findings on an approved head are handled. No PR goes past its round cap without the operator seeing it, capped threads stay capped after a restart, and nothing changes for a profile that doesn't opt in. Fewer rounds must not come at the cost of more defects after merge, so the landing policy stays opt-in until that can be measured.
