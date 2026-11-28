@@ -402,10 +402,23 @@ async function reclaimNoPrWorkspace(
       return false;
     }
   }
-  const t = await teardownIncarnation(sliceId, slice, state, ctx, deps);
+  // Brood re-checks after stopping every writer it can find, so a commit that
+  // lands after our read (or from a steward only Brood knows of) is kept.
+  const t = await teardownIncarnation(sliceId, slice, state, ctx, deps, branch ? { branch, headSha: null } : undefined);
   if (t.ok) {
     res.actions.push({ action: "recovery-reclaim", sliceId, sessionId, detail: "rung 3: " + t.detail });
     return true;
+  }
+  if (t.refusal) {
+    if (t.refusal.reason === "discard_moved") {
+      const loss = state.repoPath ? deps.lostWork(state.repoPath, branch) : undefined;
+      if (loss?.exists && loss.commitCount > 0) recordUnpushedWork(slice, branch, loss, ctx.ts, worktreePath);
+      refuseReclaim(state, ctx, res, sliceId, slice, sessionId, "unpushed_work",
+        `${t.refusal.detail}; recover never deletes commits — use Discard and requeue`);
+    } else {
+      refuseReclaim(state, ctx, res, sliceId, slice, sessionId, "unverified", t.refusal.detail + "; nothing was deleted");
+    }
+    return false;
   }
   const attempts = (slice.recovery_reclaim_attempts = Number(slice.recovery_reclaim_attempts || 0) + 1);
   if (attempts >= MAX_RECLAIM_ATTEMPTS) {

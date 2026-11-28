@@ -448,6 +448,43 @@ describe("recovery rung 3 reclaims a no-PR workspace (launch-failure recovery st
     expect(c.broodTeardown).toHaveBeenCalled();
     expect(res.actions.map((a: any) => a.action)).toEqual(["recovery-reclaim", "recovery-nuke"]);
     expect(emitted(c)).toContainEqual({ type: "slice.recovery.requested", sliceId: "s1", rung: 3 });
+    // Brood re-checks "nothing unpushed" itself after stopping every writer.
+    expect(c.broodTeardown).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      expectDiscard: { branch: "feature/smithy/forge/x", headSha: null },
+    }));
+  });
+
+  it("refuses when Brood's re-check finds a commit ours missed: still escalated, commits recorded, no tombstone", async () => {
+    const s = noPr();
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({
+        ok: false, notTracked: false, deferred: true, detail: "teardown x: tearing-down",
+        refusal: { reason: "discard_moved", branch: "feature/smithy/forge/x", commitCount: 1, detail: "discard refused: 1 unpushed commit" },
+      }),
+      broodRegister: vi.fn().mockResolvedValue({ ok: true, detail: "ok" }),
+    });
+    const lostWork = vi.fn()
+      .mockReturnValueOnce({ exists: true, commitCount: 0, commits: [] })
+      .mockReturnValueOnce({ exists: true, commitCount: 1, commits: [SHA] });
+    const res = await apply(assess(s), c, s, requeueDeps(lostWork));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unpushed_work" }));
+    expect(emitted(c)).not.toContainEqual(expect.objectContaining({ type: "slice.recovery.requested" }));
+    expect(s.raw.slices.s1).toMatchObject({ stage: "escalated", unpushed_work: { commits: [SHA], commitCount: 1 } });
+    expect(s.raw.slices.s1.recovery_rung).toBeUndefined();
+  });
+
+  it("refuses as unverified when Brood cannot read git", async () => {
+    const s = noPr();
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({
+        ok: false, notTracked: false, deferred: true, detail: "teardown x: tearing-down",
+        refusal: { reason: "unverified", branch: "feature/smithy/forge/x", detail: "discard refused: git timed out" },
+      }),
+      broodRegister: vi.fn().mockResolvedValue({ ok: true, detail: "ok" }),
+    });
+    const res = await apply(assess(s), c, s, requeueDeps(() => ({ exists: true, commitCount: 0, commits: [] })));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unverified" }));
+    expect(emitted(c)).not.toContainEqual(expect.objectContaining({ type: "slice.recovery.requested" }));
   });
 
   it("refuses over unpushed commits: nothing torn down, still escalated, commits recorded", async () => {

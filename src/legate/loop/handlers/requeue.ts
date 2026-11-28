@@ -3,8 +3,11 @@ import { emptyHandlerResult } from "../state/types.js";
 import { dropRecoveredSlice, dropSession } from "../state/mutations.js";
 import { releasableArchive } from "../pure/slice.js";
 import { managerWorkspace } from "../pure/session.js";
-import type { BranchLoss } from "../../../hatchery/launch-failure-evidence.js";
+import { checkConfirmedDiscard, type BranchLoss, type ExpectDiscard } from "../../../shared/branch-discard.js";
+import type { TeardownRefusal } from "../../../brood/service/types.js";
 import { emitLoopSpan } from "../../../observability/loop-spans.js";
+
+export { checkConfirmedDiscard } from "../../../shared/branch-discard.js";
 
 /**
  * Operator REQUEUE (#588/#593): "throw this slice's output away and put the smithy
@@ -150,12 +153,19 @@ export function assess(state: LoopState): RequeueDecision[] {
 interface StepOutcome {
   ok: boolean;
   detail: string;
+  /** Brood kept the workspace because `expectDiscard` no longer held (#754). */
+  refusal?: TeardownRefusal;
 }
 
 /**
  * Step 1: tear the incarnation down through Brood (exact path, #155). Exported
  * for the recovery ladder's rung 3, which reclaims a no-PR slice's workspace the
  * same way (launch-failure recovery step 3: "Start over" folds into requeue).
+ *
+ * `expectDiscard` goes to Brood, which re-checks it after it has stopped every
+ * writer it can find (including stewards Herald has not observed yet) and
+ * deletes the branch only by compare-and-delete. That closes the window between
+ * the legate's own check and the delete. A refusal comes back as `refusal`.
  */
 export async function teardownIncarnation(
   sliceId: string,
@@ -163,6 +173,7 @@ export async function teardownIncarnation(
   state: LoopState,
   ctx: HandlerContext,
   deps?: RequeueDeps,
+  expectDiscard?: ExpectDiscard,
 ): Promise<StepOutcome> {
   const sessionId = typeof slice.worker_session_id === "string" ? slice.worker_session_id : "";
   // The REAL on-disk names, not the symbolic dispatch branch: a spawn that failed
@@ -179,11 +190,12 @@ export async function teardownIncarnation(
   const recorded = typeof slice.worktree_path === "string" ? slice.worktree_path : "";
   const worktreePath =
     recorded || (branch && state.repoPath ? deps?.findWorktreeForBranch?.(state.repoPath, branch) ?? "" : "");
-  const opts = { force: true, reason: "operator-requeue", traceKey: sliceId };
+  const opts = { force: true, reason: "operator-requeue", traceKey: sliceId, ...(expectDiscard ? { expectDiscard } : {}) };
 
   if (sessionId) {
     const t = await ctx.broodTeardown(sessionId, opts);
     if (t.ok) return { ok: true, detail: `brood teardown of ${sessionId}` };
+    if (t.refusal) return { ok: false, refusal: t.refusal, detail: `brood refused the teardown of ${sessionId}: ${t.refusal.detail}` };
     if (!t.notTracked) return { ok: false, detail: `brood teardown of ${sessionId} failed: ${t.detail}` };
   }
 
@@ -218,9 +230,9 @@ export async function teardownIncarnation(
   });
   if (!reg.ok) return { ok: false, detail: `brood register of ${id} failed: ${reg.detail}` };
   const t = await ctx.broodTeardown(id, opts);
-  return t.ok
-    ? { ok: true, detail: `reconciled + brood teardown of ${id}` }
-    : { ok: false, detail: `brood teardown of reconciled ${id} failed: ${t.detail}` };
+  if (t.ok) return { ok: true, detail: `reconciled + brood teardown of ${id}` };
+  if (t.refusal) return { ok: false, refusal: t.refusal, detail: `brood refused the teardown of reconciled ${id}: ${t.refusal.detail}` };
+  return { ok: false, detail: `brood teardown of reconciled ${id} failed: ${t.detail}` };
 }
 
 /**
@@ -262,51 +274,6 @@ export async function stopWorkspaceWriters(
   return { stopped, error: null };
 }
 
-/** Does the unpushed head git reports match the SHA the operator confirmed? */
-function sameSha(actual: string, confirmed: string): boolean {
-  const a = actual.toLowerCase();
-  const c = confirmed.toLowerCase();
-  return a === c || (c.length >= 7 && a.startsWith(c));
-}
-
-/** The outcome of checking a confirmed requeue against git. */
-type DiscardCheck =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly refuse: true; readonly reason: string; readonly loss?: BranchLoss; readonly branch: string }
-  | { readonly ok: false; readonly refuse: false; readonly detail: string };
-
-/**
- * Check a confirmed requeue (`expectDiscard`) against what deleting the branch
- * would lose NOW. Refuses when the operator confirmed a different branch, or
- * when there is an unpushed head they did not confirm. Fewer commits than
- * confirmed (some were pushed, or the branch is gone) is fine: the requeue
- * deletes less than it named, never more.
- */
-export function checkConfirmedDiscard(
-  expect: { branch: string; headSha: string | null },
-  branch: string,
-  loss: BranchLoss | undefined,
-): DiscardCheck {
-  if (expect.branch !== branch) {
-    return { ok: false, refuse: true, branch, reason: `the confirmed branch ${expect.branch} is not the slice's branch ${branch}` };
-  }
-  if (!loss) return { ok: false, refuse: false, detail: `could not read what deleting ${branch} would lose` };
-  if (!loss.exists || loss.commitCount === 0) return { ok: true };
-  const head = loss.commits[0];
-  if (expect.headSha !== null && head && sameSha(head, expect.headSha)) return { ok: true };
-  const what = loss.commitCount + " unpushed commit" + (loss.commitCount === 1 ? "" : "s")
-    + (head ? " (head " + head.slice(0, 8) + ")" : "");
-  return {
-    ok: false,
-    refuse: true,
-    branch,
-    loss,
-    reason: expect.headSha === null
-      ? `branch ${branch} holds ${what}; the requeue was confirmed as discarding nothing`
-      : `branch ${branch} moved since it was confirmed: it now holds ${what}, not head ${expect.headSha.slice(0, 8)}`,
-  };
-}
-
 /** Record unpushed work a refusal found, for the remediation to name (warm-only). */
 export function recordUnpushedWork(slice: any, branch: string, loss: BranchLoss, ts: string, worktreePath?: string): void {
   slice.unpushed_work = {
@@ -344,6 +311,22 @@ export async function apply(
       ...(d.request.operator ? { operator: d.request.operator } : {}),
       ...(d.request.reason ? { reason: d.request.reason } : {}),
     };
+    /** Refuse a confirmed requeue whose discard set moved: record it, delete nothing more. */
+    const refuseConfirmed = (
+      dd: RequeueDecision, slice: any, sessionId: string | null, reason: string, loss: BranchLoss | undefined, branch: string,
+    ): void => {
+      if (loss) recordUnpushedWork(slice, branch, loss, ctx.ts, managerWorkspace(slice, state.repoPath ?? "").worktreePath);
+      slice.last_action = ctx.ts;
+      slice.last_action_note = "requeue refused: " + reason;
+      handledSeqs(state.raw)[dd.sliceId] = dd.request.seq;
+      res.mutated = true;
+      ctx.emitTransition?.({ type: "slice.requeue.refused", sliceId: dd.sliceId, reason });
+      emitLoopSpan({
+        name: "legate.requeue.refused", traceKey: dd.sliceId, root: false, error: true,
+        attributes: { "march.slice_id": dd.sliceId, "march.requeue.refusal": "discard_moved", "march.requeue.confirmed": true },
+      });
+      res.actions.push({ ...base, action: "requeue-refused", session_id: sessionId, detail: reason });
+    };
 
     if (d.action === "refuse") {
       handledSeqs(state.raw)[d.sliceId] = d.request.seq;
@@ -377,17 +360,7 @@ export async function apply(
       );
       if (!check.ok && check.refuse) {
         // The world moved since the operator looked: delete nothing.
-        if (check.loss) recordUnpushedWork(slice, check.branch, check.loss, ctx.ts, managerWorkspace(slice, state.repoPath ?? "").worktreePath);
-        slice.last_action = ctx.ts;
-        slice.last_action_note = "requeue refused: " + check.reason;
-        handledSeqs(state.raw)[d.sliceId] = d.request.seq;
-        res.mutated = true;
-        ctx.emitTransition?.({ type: "slice.requeue.refused", sliceId: d.sliceId, reason: check.reason });
-        emitLoopSpan({
-          name: "legate.requeue.refused", traceKey: d.sliceId, root: false, error: true,
-          attributes: { "march.slice_id": d.sliceId, "march.requeue.refusal": "discard_moved", "march.requeue.confirmed": true },
-        });
-        res.actions.push({ ...base, action: "requeue-refused", session_id: sessionId, detail: check.reason });
+        refuseConfirmed(d, slice, sessionId, check.reason, check.loss, check.branch);
         continue;
       }
       if (!check.ok) failure = check.detail;
@@ -399,7 +372,16 @@ export async function apply(
       // that archived it, and its PR is already terminal.
       notes.push(`released archived ${d.terminal} hold`);
     } else {
-      const teardown = await teardownIncarnation(d.sliceId, slice, state, ctx, deps);
+      const teardown = await teardownIncarnation(d.sliceId, slice, state, ctx, deps, d.request.expectDiscard);
+      if (teardown.refusal?.reason === "discard_moved") {
+        // Brood found a commit our check could not see (a writer only Brood knew
+        // of, or one that landed after our read). It kept the branch; refuse the
+        // same way, naming what is there now.
+        const loss = deps?.lostWork && state.repoPath ? deps.lostWork(state.repoPath, branch) : undefined;
+        refuseConfirmed(d, slice, sessionId, teardown.refusal.detail, loss?.exists ? loss : undefined, branch);
+        continue;
+      }
+      // An `unverified` refusal (Brood could not read git) retries like any failure.
       notes.push(teardown.detail);
       if (!teardown.ok) failure = teardown.detail;
     }
