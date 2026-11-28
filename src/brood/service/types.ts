@@ -8,6 +8,8 @@
  * reads to remove artifacts by *exact tracked path* (never a blanket prune).
  */
 
+import type { DiscardRefusal, ExpectDiscard } from "../../shared/branch-discard.js";
+
 /**
  * The kind of managed session. A `spawn` is the headless container executor; a
  * `steward` is the agent-deck session that turns spawn output into a PR (one per
@@ -200,6 +202,30 @@ export interface TeardownRequest {
   kill?: boolean;
   /** Operator-supplied reason, recorded as `teardownReason`. */
   reason?: string;
+  /**
+   * The discard set the caller confirmed (launch-failure recovery step 3): the
+   * branch, and the newest unpushed commit it agreed to lose (`null` = none).
+   * Brood re-checks it after stopping every writer and before any Git step, and
+   * deletes the branch only by compare-and-delete against the head it read.
+   * A mismatch is a refusal ({@link TeardownResult.refusal}); nothing is
+   * deleted. Absent = today's unconditional teardown.
+   */
+  expectDiscard?: ExpectDiscard;
+}
+
+/**
+ * Why a guarded teardown kept the workspace. `discard_moved`: the branch holds
+ * unpushed work nobody confirmed (or is not the confirmed branch, or moved
+ * after the check). `unverified`: git could not say what deleting it would lose.
+ */
+export interface TeardownRefusal {
+  reason: DiscardRefusal;
+  branch: string;
+  /** The branch tip Brood observed, when it could read one. */
+  observedHead?: string;
+  /** Unpushed commits Brood observed on it, when it could count them. */
+  commitCount?: number;
+  detail: string;
 }
 
 /** Outcome of a single teardown step. */
@@ -215,6 +241,12 @@ export interface TeardownResult {
   status: SessionStatus;
   steps: TeardownStep[];
   warnings: string[];
+  /**
+   * Present only when an `expectDiscard` teardown refused to delete the
+   * workspace. The session stays `tearing-down` and retryable, and the
+   * `branch` step is `failed` with a detail starting `discard refused:`.
+   */
+  refusal?: TeardownRefusal;
 }
 
 export type LogReadSourceKind = "live-container" | "castra-session" | "archive";

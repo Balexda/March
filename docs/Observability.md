@@ -109,6 +109,7 @@ grouping.
 | `steward.apply` | orchestrator | Steward patch application with `march.patch.*` diff stats and a bounded failure code |
 | `spawn.self_heal` | orchestrator | orphan-branch cleanup after a `manager.launch` "branch already exists" collision — carries `march.self_heal.verdict` (#243) |
 | `spawn.exec` | **inside the sandbox** | wrapped backend entrypoint |
+| `brood.teardown.discard_check` | Brood | child of `brood.teardown` on a guarded teardown (`expectDiscard`): Brood re-reads what deleting the branch would lose after every writer is stopped and before any Git step. Carries `march.teardown.refusal` = `none`, `discard_moved` (unpushed work nobody confirmed, or a different branch) or `unverified` (git could not answer); errored on a refusal, and nothing is deleted. A compare-and-delete that finds the branch moved after the check sets `march.teardown.refusal=discard_moved` on `brood.teardown.branch`. `brood.teardown` carries the same attribute whenever it refused. No SHAs as attributes; they appear only in `march.teardown.detail` and the response |
 
 The human `march spawn dispatch` path emits `spawn.dispatch` → `spawn.start` /
 `spawn.end`.

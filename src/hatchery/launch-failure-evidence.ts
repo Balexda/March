@@ -4,13 +4,20 @@ import {
   boundAgentMessage,
   lastAgentMessage,
   lsTreeArgs,
-  MAX_EVIDENCE_COMMITS,
   parseLsTreeBlobs,
   type DeclinedArtifact,
   type LaunchFailure,
   type LaunchFailureEvidence,
 } from "./launch-failure.js";
 import { verdictLabel, type BranchSafetyVerdict, type CommandRunner } from "./orphan-branch.js";
+import {
+  branchLossWalk,
+  unpushedEvidenceWalk,
+  walkSync,
+  type BranchLoss,
+} from "../shared/branch-discard.js";
+
+export type { BranchLoss } from "../shared/branch-discard.js";
 
 /**
  * Git-derived evidence for a {@link LaunchFailure} (step 2 of the launch-failure
@@ -38,43 +45,33 @@ const defaultRunner: CommandRunner = (file, args, cwd) => {
   }
 };
 
-/** The local default branch (`origin/HEAD` target), or undefined. */
-function defaultBranch(repoPath: string, run: CommandRunner): string | undefined {
-  const head = run("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], repoPath);
-  const name = head.code === 0 ? head.stdout.trim().replace(/^origin\//, "") : "";
-  return name || undefined;
-}
-
 /**
  * The commits on `branch` that exist nowhere else: not on any remote ref and not
  * on the local default branch. These are what a deletion would discard. Returns
- * the first {@link MAX_EVIDENCE_COMMITS} SHAs, the total, and the distinct files
- * they touch.
+ * the first `MAX_EVIDENCE_COMMITS` SHAs, the total, and the distinct files
+ * they touch. The rule lives in `shared/branch-discard.ts` so Brood's guarded
+ * teardown reads the same thing.
  */
 export function unpushedCommitEvidence(
   repoPath: string,
   branch: string,
   run: CommandRunner = defaultRunner,
 ): Pick<LaunchFailureEvidence, "commits" | "commitCount" | "touchedFileCount"> {
-  const exclude = ["--not", "--remotes"];
-  const base = defaultBranch(repoPath, run) ?? "main";
-  if (run("git", ["show-ref", "--verify", "--quiet", "refs/heads/" + base], repoPath).code === 0) {
-    exclude.push("refs/heads/" + base);
-  }
-  const range = ["refs/heads/" + branch, ...exclude];
-  const out: { commits?: string[]; commitCount?: number; touchedFileCount?: number } = {};
-  const total = run("git", ["rev-list", "--count", ...range], repoPath);
-  if (total.code === 0 && /^\d+$/.test(total.stdout.trim())) out.commitCount = Number(total.stdout.trim());
-  const list = run("git", ["rev-list", "--max-count=" + MAX_EVIDENCE_COMMITS, ...range], repoPath);
-  if (list.code === 0) {
-    const commits = list.stdout.split("\n").map((s) => s.trim()).filter((s) => /^[0-9a-f]{40}$/i.test(s));
-    out.commits = commits;
-  }
-  const files = run("git", ["log", "--format=", "--name-only", ...range], repoPath);
-  if (files.code === 0) {
-    out.touchedFileCount = new Set(files.stdout.split("\n").map((s) => s.trim()).filter(Boolean)).size;
-  }
-  return out;
+  return walkSync(unpushedEvidenceWalk("refs/heads/" + branch), (args) => run("git", args, repoPath));
+}
+
+/**
+ * The commits a deletion of `branch` would discard, as one snapshot relative to
+ * the tip it read ({@link branchLossWalk}). Used by the legate's requeue
+ * confirmation and the recovery ladder's rung 3 so neither can delete more than
+ * it showed. Returns undefined when git cannot answer (the caller must not delete).
+ */
+export function lostWorkOnDelete(
+  repoPath: string,
+  branch: string,
+  run: CommandRunner = defaultRunner,
+): BranchLoss | undefined {
+  return walkSync(branchLossWalk(branch), (args) => run("git", args, repoPath));
 }
 
 /**

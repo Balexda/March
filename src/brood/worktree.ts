@@ -3,6 +3,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import {
+  branchLossWalk,
+  walkAsync,
+  type BranchLoss,
+  type GitResult,
+} from "../shared/branch-discard.js";
 
 /**
  * Error thrown by worktree operations. Carries a human-readable message
@@ -259,35 +265,89 @@ function isGitLinkedWorktree(dir: string): boolean {
 export interface RemoveWorktreeResult {
   readonly worktreeRemoved: boolean;
   readonly branchDeleted: boolean;
+  /**
+   * Set only by a compare-and-delete (`expectedHead`): the branch no longer
+   * points at the expected head, so it was kept. Carries the head seen.
+   */
+  readonly branchMoved?: { readonly observedHead: string | null };
+}
+
+/** The exact workspace one call reclaims. */
+export interface WorkspaceTarget {
+  readonly worktreePath?: string;
+  readonly branch?: string;
+  /**
+   * Compare-and-delete the branch instead of `git branch -D`: delete it only
+   * while it still points at this commit (`git update-ref -d <ref> <old>`), so a
+   * commit that lands after a discard check makes the delete fail rather than
+   * lose it. `null` = the check saw no branch; one that exists now is kept.
+   * Omitted = today's unconditional delete.
+   */
+  readonly expectedHead?: string | null;
 }
 
 const execFileAsync = promisify(execFile);
 
-/** Reclaim and verify the exact workspace under one cancellable deadline. */
-export async function removeSpawnWorktreeExactAsync(
-  repoRoot: string,
-  target: { readonly worktreePath?: string; readonly branch?: string },
-  signal = AbortSignal.timeout(10_000),
-): Promise<RemoveWorktreeResult> {
-  const git = async (args: string[]): Promise<string> => {
+/**
+ * Git in `repoRoot` under `signal`. execFile reports abort as soon as it sends
+ * the signal; keep the call pending until Git exits so a retry cannot race it.
+ */
+function abortableGit(repoRoot: string, signal: AbortSignal): (args: readonly string[]) => Promise<string> {
+  return async (args) => {
     signal.throwIfAborted();
-    const command = execFileAsync("git", args, {
+    const command = execFileAsync("git", args as string[], {
       cwd: repoRoot,
       killSignal: "SIGKILL",
+      maxBuffer: 4 * 1024 * 1024,
       signal,
     });
     try {
       return (await command).stdout;
     } catch (error) {
       const { child } = command;
-      // execFile reports abort as soon as it sends the signal. Keep the
-      // operation pending until Git exits so a retry cannot race that process.
       if (signal.aborted && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
         await new Promise<void>((resolve) => child.once("exit", () => resolve()));
       }
       throw error;
     }
   };
+}
+
+/** Like {@link abortableGit}, but a non-zero exit is data, not an error. */
+function abortableGitResult(repoRoot: string, signal: AbortSignal): (args: readonly string[]) => Promise<GitResult> {
+  const git = abortableGit(repoRoot, signal);
+  return async (args) => {
+    try {
+      return { code: 0, stdout: await git(args) };
+    } catch (error) {
+      signal.throwIfAborted();
+      const e = error as { code?: unknown; stdout?: unknown };
+      if (typeof e.code !== "number") throw error;
+      return { code: e.code, stdout: typeof e.stdout === "string" ? e.stdout : "" };
+    }
+  };
+}
+
+/**
+ * What deleting `branch` would discard ({@link branchLossWalk}, the rule shared
+ * with Hatchery and the legate), read with abortable git. Undefined when git
+ * cannot answer. Throws only when `signal` aborts or git cannot be spawned.
+ */
+export async function readBranchLossAsync(
+  repoRoot: string,
+  branch: string,
+  signal = AbortSignal.timeout(10_000),
+): Promise<BranchLoss | undefined> {
+  return walkAsync(branchLossWalk(branch), abortableGitResult(repoRoot, signal));
+}
+
+/** Reclaim and verify the exact workspace under one cancellable deadline. */
+export async function removeSpawnWorktreeExactAsync(
+  repoRoot: string,
+  target: WorkspaceTarget,
+  signal = AbortSignal.timeout(10_000),
+): Promise<RemoveWorktreeResult> {
+  const git = abortableGit(repoRoot, signal);
   const tryRemove = async (args: string[]): Promise<boolean> => {
     try {
       await git(args);
@@ -340,6 +400,11 @@ export async function removeSpawnWorktreeExactAsync(
         throw error;
       }
     };
+    if (target.expectedHead !== undefined) {
+      const result = await compareAndDeleteBranch(repoRoot, branch, target.expectedHead, signal);
+      signal.throwIfAborted();
+      return { worktreeRemoved, ...result };
+    }
     if (await branchExists()) {
       await tryRemove(["branch", "-D", "--", branch]);
       branchDeleted = !await branchExists();
@@ -347,6 +412,47 @@ export async function removeSpawnWorktreeExactAsync(
   }
   signal.throwIfAborted();
   return { worktreeRemoved, branchDeleted };
+}
+
+/**
+ * Delete `branch` only while it points at `expectedHead`. `git update-ref -d`
+ * with an old value is atomic: a commit that lands between any earlier read and
+ * this call makes it fail. Unlike `git branch -D`, update-ref does not refuse a
+ * branch checked out in a worktree, so that is checked here first.
+ */
+async function compareAndDeleteBranch(
+  repoRoot: string,
+  branch: string,
+  expectedHead: string | null,
+  signal: AbortSignal,
+): Promise<Pick<RemoveWorktreeResult, "branchDeleted" | "branchMoved">> {
+  const git = abortableGitResult(repoRoot, signal);
+  const ref = `refs/heads/${branch}`;
+  const tip = async (): Promise<string | null> => {
+    const res = await git(["rev-parse", "--verify", "--quiet", ref]);
+    if (res.code === 1 && res.stdout.trim() === "") return null;
+    const sha = res.stdout.trim();
+    if (res.code !== 0 || !/^[0-9a-f]{40,64}$/i.test(sha)) {
+      throw new Error(`could not read the head of branch "${branch}"`);
+    }
+    return sha;
+  };
+  const before = await tip();
+  if (before === null) return { branchDeleted: true };
+  if (expectedHead === null || before.toLowerCase() !== expectedHead.toLowerCase()) {
+    return { branchDeleted: false, branchMoved: { observedHead: before } };
+  }
+  const worktrees = await git(["worktree", "list", "--porcelain", "-z"]);
+  if (worktrees.code !== 0) throw new Error("could not list worktrees before deleting the branch");
+  if (worktrees.stdout.split("\0").includes(`branch ${ref}`)) {
+    return { branchDeleted: false };
+  }
+  await git(["update-ref", "-d", ref, before]);
+  const after = await tip();
+  if (after === null) return { branchDeleted: true };
+  return after === before
+    ? { branchDeleted: false }
+    : { branchDeleted: false, branchMoved: { observedHead: after } };
 }
 
 /** Resolve symlinked ancestors, keeping the unresolved tail of a missing path. */

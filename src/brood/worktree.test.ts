@@ -9,6 +9,7 @@ import path from "node:path";
 import {
   createSpawnWorktree,
   generateSpawnId,
+  readBranchLossAsync,
   removeSpawnWorktree,
   removeSpawnWorktreeExactAsync,
   spawnBranchName,
@@ -349,6 +350,86 @@ describe("worktree", () => {
       await expect(removeSpawnWorktreeExactAsync(repoRoot, target, AbortSignal.abort(reason)))
         .rejects.toBe(reason);
       expect(fs.existsSync(target.worktreePath)).toBe(true);
+    });
+  });
+
+  describe("compare-and-delete (expectedHead)", () => {
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd, env: gitEnv, encoding: "utf8" }).trim();
+    const commitOn = (worktreePath: string, file: string) => {
+      fs.writeFileSync(path.join(worktreePath, file), file + "\n");
+      git(worktreePath, "add", file);
+      git(worktreePath, "commit", "-q", "-m", file);
+      return git(worktreePath, "rev-parse", "HEAD");
+    };
+
+    it("deletes the branch only while it still points at the expected head", async () => {
+      const repoRoot = makeRepo();
+      const target = createSpawnWorktree(repoRoot);
+      const head = commitOn(target.worktreePath, "a.txt");
+      await removeSpawnWorktreeExactAsync(repoRoot, { worktreePath: target.worktreePath });
+
+      await expect(removeSpawnWorktreeExactAsync(repoRoot, { branch: target.branch, expectedHead: head }))
+        .resolves.toEqual({ worktreeRemoved: true, branchDeleted: true });
+      expect(() => git(repoRoot, "show-ref", "--verify", "--quiet", `refs/heads/${target.branch}`)).toThrow();
+    });
+
+    it("keeps a branch that moved past a stale expected head, with the new commit intact", async () => {
+      const repoRoot = makeRepo();
+      const target = createSpawnWorktree(repoRoot);
+      const stale = commitOn(target.worktreePath, "a.txt");
+      const newer = commitOn(target.worktreePath, "b.txt");
+      await removeSpawnWorktreeExactAsync(repoRoot, { worktreePath: target.worktreePath });
+
+      await expect(removeSpawnWorktreeExactAsync(repoRoot, { branch: target.branch, expectedHead: stale }))
+        .resolves.toEqual({ worktreeRemoved: true, branchDeleted: false, branchMoved: { observedHead: newer } });
+      expect(git(repoRoot, "rev-parse", target.branch)).toBe(newer);
+    });
+
+    it("keeps a branch that exists when the check expected none", async () => {
+      const repoRoot = makeRepo();
+      const target = createSpawnWorktree(repoRoot);
+      const tip = git(repoRoot, "rev-parse", target.branch);
+      await removeSpawnWorktreeExactAsync(repoRoot, { worktreePath: target.worktreePath });
+
+      await expect(removeSpawnWorktreeExactAsync(repoRoot, { branch: target.branch, expectedHead: null }))
+        .resolves.toEqual({ worktreeRemoved: true, branchDeleted: false, branchMoved: { observedHead: tip } });
+      expect(git(repoRoot, "rev-parse", target.branch)).toBe(tip);
+    });
+
+    it("treats an absent branch as already deleted", async () => {
+      const repoRoot = makeRepo();
+      await expect(removeSpawnWorktreeExactAsync(repoRoot, { branch: "march/spawn/none", expectedHead: null }))
+        .resolves.toEqual({ worktreeRemoved: true, branchDeleted: true });
+    });
+
+    it("never deletes a branch still checked out in a worktree (update-ref would not refuse)", async () => {
+      const repoRoot = makeRepo();
+      const target = createSpawnWorktree(repoRoot);
+      const head = git(repoRoot, "rev-parse", target.branch);
+
+      await expect(removeSpawnWorktreeExactAsync(repoRoot, { branch: target.branch, expectedHead: head }))
+        .resolves.toEqual({ worktreeRemoved: true, branchDeleted: false });
+      expect(git(repoRoot, "rev-parse", target.branch)).toBe(head);
+      expect(fs.existsSync(target.worktreePath)).toBe(true);
+    });
+
+    it("reads what deleting the branch would lose relative to its tip", async () => {
+      const repoRoot = makeRepo();
+      const target = createSpawnWorktree(repoRoot);
+      expect(await readBranchLossAsync(repoRoot, target.branch))
+        .toMatchObject({ exists: true, commitCount: 0, commits: [] });
+      const head = commitOn(target.worktreePath, "a.txt");
+      expect(await readBranchLossAsync(repoRoot, target.branch))
+        .toEqual({ exists: true, head, commitCount: 1, commits: [head], touchedFileCount: 1 });
+      expect(await readBranchLossAsync(repoRoot, "march/spawn/none"))
+        .toEqual({ exists: false, commitCount: 0, commits: [] });
+      expect(await readBranchLossAsync(path.dirname(repoRoot), target.branch)).toBeUndefined();
     });
   });
 });

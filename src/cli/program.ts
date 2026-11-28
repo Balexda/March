@@ -2408,21 +2408,44 @@ brood
   .option("--force", "Permit teardown of a created or running spawn and protected retries, with graceful stop by default")
   .option("--kill", "Skip graceful stop and force container removal after archiving (force admission still applies)")
   .option("--reason <reason>", "Record a cleanup reason on the session")
+  .option(
+    "--expect-branch <branch>",
+    "Guard the delete: refuse unless this is the branch and its unpushed commits match --expect-head",
+  )
+  .option(
+    "--expect-head <sha>",
+    "With --expect-branch: the newest unpushed commit you agree to lose (omit = nothing unpushed)",
+  )
   .option("--json", "Print the service result as JSON")
   .action(
     async (
       id: string,
-      opts: { force?: boolean; kill?: boolean; reason?: string; json?: boolean },
+      opts: {
+        force?: boolean;
+        kill?: boolean;
+        reason?: string;
+        expectBranch?: string;
+        expectHead?: string;
+        json?: boolean;
+      },
     ) => {
       commandHandled = true;
       const { BroodClient, BroodClientError, BroodNotFoundError } = await import(
         "../brood/service/client.js"
       );
+      if (opts.expectHead !== undefined && opts.expectBranch === undefined) {
+        process.stderr.write("--expect-head requires --expect-branch\n");
+        process.exitCode = ERROR;
+        return;
+      }
       try {
         const result = await new BroodClient().teardown(id, {
           force: opts.force,
           kill: opts.kill,
           reason: opts.reason,
+          ...(opts.expectBranch !== undefined
+            ? { expectDiscard: { branch: opts.expectBranch, headSha: opts.expectHead ?? null } }
+            : {}),
         });
         if (opts.json) {
           console.log(JSON.stringify(result));
@@ -2435,6 +2458,9 @@ brood
           }
           for (const warning of result.warnings) {
             process.stderr.write(`warning: ${warning}\n`);
+          }
+          if (result.refusal) {
+            process.stderr.write(`refused (${result.refusal.reason}): ${result.refusal.detail}\n`);
           }
         }
         process.exitCode = result.status === "torndown" ? SUCCESS : ERROR;

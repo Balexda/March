@@ -14,6 +14,7 @@ import { broodArchiveDir, SessionStore } from "./store.js";
 import {
   BroodConflictError,
   BroodNotFoundError,
+  DISCARD_REFUSED_PREFIX,
   teardownSession,
   type TeardownDeps,
 } from "./teardown.js";
@@ -1454,6 +1455,192 @@ describe.skipIf(!sqliteAvailable)("teardownSession tracing", () => {
     expect(byName.get("brood.teardown.branch")!.attributes["march.teardown.outcome"]).toBe(
       "deferred",
     );
+    store.close();
+  });
+});
+
+describe.skipIf(!sqliteAvailable)("teardownSession guarded discard (expectDiscard)", () => {
+  const HEAD = "c".repeat(40);
+  const NEWER = "d".repeat(40);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    initOtel({});
+  });
+
+  /** Recording deps whose substrate also reads branch loss. */
+  function guardedDeps(
+    home: string,
+    worktreePath: string,
+    loss: Awaited<ReturnType<NonNullable<TeardownSubstrate["readBranchLoss"]>>> | (() => never),
+    removal: { branchMoved?: { observedHead: string | null } } = {},
+  ) {
+    const rec = recordingDeps(home);
+    rec.deps.pathExists = (p) => p === worktreePath;
+    const substrate = rec.deps.substrate!;
+    const reads: string[] = [];
+    rec.deps.substrate = {
+      ...substrate,
+      readBranchLoss: async (_repo, branch) => {
+        reads.push(branch);
+        rec.calls.push(`discard-check:${branch}`);
+        if (typeof loss === "function") loss();
+        return loss as Exclude<typeof loss, () => never>;
+      },
+      removeWorkspace: async (repo, target, signal) => {
+        const res = await substrate.removeWorkspace(repo, target, signal);
+        return target.branch && removal.branchMoved
+          ? { ...res, branchDeleted: false, branchMoved: removal.branchMoved }
+          : res;
+      },
+    };
+    return { rec, reads };
+  }
+
+  it("behaves exactly as today without expectDiscard: no check, unconditional branch delete", async () => {
+    const store = new SessionStore({ dbPath: ":memory:" });
+    const group = seedSpawnGroup(store);
+    const { rec, reads } = guardedDeps(makeHome(), group.worktreePath, { exists: true, head: HEAD, commitCount: 3, commits: [HEAD] });
+
+    const result = await teardownSession(store, group.spawnId, { force: true }, rec.deps);
+
+    expect(reads).toEqual([]);
+    expect(result.status).toBe("torndown");
+    expect(result.refusal).toBeUndefined();
+    expect(rec.worktreeTargets).toEqual([{ worktreePath: group.worktreePath }, { branch: group.branch }]);
+    store.close();
+  });
+
+  it("checks after every writer is stopped and compare-and-deletes against the head it read", async () => {
+    const store = new SessionStore({ dbPath: ":memory:" });
+    const group = seedSpawnGroup(store);
+    const { rec } = guardedDeps(makeHome(), group.worktreePath, { exists: true, head: HEAD, commitCount: 1, commits: [HEAD] });
+
+    const result = await teardownSession(store, group.spawnId, {
+      force: true, expectDiscard: { branch: group.branch, headSha: HEAD.slice(0, 7) },
+    }, rec.deps);
+
+    expect(result.status).toBe("torndown");
+    expect(rec.calls.map((c) => c.split(":")[0])).toEqual(["logs", "container", "steward", "discard-check", "worktree", "branch"]);
+    expect(rec.worktreeTargets.at(-1)).toEqual({ branch: group.branch, expectedHead: HEAD });
+    store.close();
+  });
+
+  it("passes an expected-absent head when the check saw no branch", async () => {
+    const store = new SessionStore({ dbPath: ":memory:" });
+    const group = seedSpawnGroup(store);
+    const { rec } = guardedDeps(makeHome(), group.worktreePath, { exists: false, commitCount: 0, commits: [] });
+
+    const result = await teardownSession(store, group.spawnId, {
+      force: true, expectDiscard: { branch: group.branch, headSha: null },
+    }, rec.deps);
+
+    expect(result.status).toBe("torndown");
+    expect(rec.worktreeTargets.at(-1)).toEqual({ branch: group.branch, expectedHead: null });
+    store.close();
+  });
+
+  it("refuses unconfirmed unpushed work: deletes nothing, stays retryable, reports discard_moved", async () => {
+    initOtel({ MARCH_OTEL: "1", MARCH_OTEL_ENDPOINT: "http://localhost:4318" });
+    const created = captureSpans();
+    const store = new SessionStore({ dbPath: ":memory:" });
+    const group = seedSpawnGroup(store);
+    const { rec } = guardedDeps(makeHome(), group.worktreePath, {
+      exists: true, head: NEWER, commitCount: 2, commits: [NEWER, HEAD],
+    });
+
+    const result = await teardownSession(store, group.spawnId, {
+      force: true, expectDiscard: { branch: group.branch, headSha: HEAD },
+    }, rec.deps);
+
+    expect(result.status).toBe("tearing-down");
+    expect(rec.worktreeTargets).toEqual([]);
+    expect(result.refusal).toMatchObject({
+      reason: "discard_moved", branch: group.branch, observedHead: NEWER, commitCount: 2,
+    });
+    expect(result.steps.find((s) => s.step === "worktree")).toMatchObject({
+      outcome: "skipped", detail: "deferred: discard check refused",
+    });
+    const branchStep = result.steps.find((s) => s.step === "branch")!;
+    expect(branchStep.outcome).toBe("failed");
+    expect(branchStep.detail?.startsWith(`${DISCARD_REFUSED_PREFIX} discard_moved:`)).toBe(true);
+    expect(store.get(group.spawnId)?.status).toBe("tearing-down");
+
+    const check = created.find((s) => s.name === "brood.teardown.discard_check")!;
+    expect(check.attributes["march.teardown.refusal"]).toBe("discard_moved");
+    expect(check.status.code).toBe(SpanStatusCode.ERROR);
+    const root = created.find((s) => s.name === "brood.teardown")!;
+    expect(root.attributes["march.teardown.refusal"]).toBe("discard_moved");
+    // No SHA lands in a span attribute other than free-text detail.
+    for (const span of created) {
+      for (const [key, value] of Object.entries(span.attributes)) {
+        if (key !== "march.teardown.detail") expect(String(value), key).not.toContain(NEWER);
+      }
+    }
+
+    // The session stays retryable: a later confirmation of the real head proceeds.
+    const retry = guardedDeps(makeHome(), group.worktreePath, {
+      exists: true, head: NEWER, commitCount: 2, commits: [NEWER, HEAD],
+    });
+    retry.rec.deps.homeDir = rec.deps.homeDir;
+    const second = await teardownSession(store, group.spawnId, {
+      force: true, expectDiscard: { branch: group.branch, headSha: NEWER },
+    }, retry.rec.deps);
+    expect(second.status).toBe("torndown");
+    expect(second.refusal).toBeUndefined();
+    store.close();
+  });
+
+  it("refuses a different branch and an unreadable or unsupported read as unverified", async () => {
+    const cases: Array<{ name: string; reason: string; setup: (worktreePath: string) => ReturnType<typeof guardedDeps>["rec"]; branch?: string }> = [
+      {
+        name: "other branch", reason: "discard_moved", branch: "feature/other",
+        setup: (wt) => guardedDeps(makeHome(), wt, { exists: true, head: HEAD, commitCount: 0, commits: [] }).rec,
+      },
+      { name: "git unknown", reason: "unverified", setup: (wt) => guardedDeps(makeHome(), wt, undefined).rec },
+      {
+        name: "read throws", reason: "unverified",
+        setup: (wt) => guardedDeps(makeHome(), wt, () => { throw new Error("git exploded"); }).rec,
+      },
+      {
+        name: "substrate cannot read", reason: "unverified",
+        setup: (wt) => {
+          const rec = recordingDeps(makeHome());
+          rec.deps.pathExists = (p) => p === wt;
+          return rec;
+        },
+      },
+    ];
+    for (const c of cases) {
+      const store = new SessionStore({ dbPath: ":memory:" });
+      const group = seedSpawnGroup(store);
+      const rec = c.setup(group.worktreePath);
+      const result = await teardownSession(store, group.spawnId, {
+        force: true, expectDiscard: { branch: c.branch ?? group.branch, headSha: null },
+      }, rec.deps);
+      expect(result.refusal?.reason, c.name).toBe(c.reason);
+      expect(result.status, c.name).toBe("tearing-down");
+      expect(rec.worktreeTargets, c.name).toEqual([]);
+      store.close();
+    }
+  });
+
+  it("reports a compare-and-delete that found the branch moved as a discard_moved refusal", async () => {
+    const store = new SessionStore({ dbPath: ":memory:" });
+    const group = seedSpawnGroup(store);
+    const { rec } = guardedDeps(
+      makeHome(), group.worktreePath,
+      { exists: true, head: HEAD, commitCount: 1, commits: [HEAD] },
+      { branchMoved: { observedHead: NEWER } },
+    );
+
+    const result = await teardownSession(store, group.spawnId, {
+      force: true, expectDiscard: { branch: group.branch, headSha: HEAD },
+    }, rec.deps);
+
+    expect(result.status).toBe("tearing-down");
+    expect(result.refusal).toMatchObject({ reason: "discard_moved", branch: group.branch, observedHead: NEWER });
+    expect(result.steps.find((s) => s.step === "branch")?.detail?.startsWith(DISCARD_REFUSED_PREFIX)).toBe(true);
     store.close();
   });
 });

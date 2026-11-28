@@ -31,6 +31,15 @@ describe("loop brood client (async BroodClient seam)", () => {
     });
   });
 
+  it("forwards a confirmed discard and surfaces Brood's refusal apart from a generic deferral", async () => {
+    const refusal = { reason: "discard_moved" as const, branch: "feature/x", commitCount: 2, detail: "moved" };
+    const client = seam({ teardown: vi.fn(async (id) => ({ id, status: "tearing-down", warnings: [], refusal })) });
+    const expectDiscard = { branch: "feature/x", headSha: "abcdef1" };
+    const res = await broodTeardown("sess-1", { force: true, expectDiscard }, client);
+    expect(client.teardown).toHaveBeenCalledWith("sess-1", { force: true, kill: undefined, reason: undefined, expectDiscard });
+    expect(res).toEqual({ ok: false, notTracked: false, deferred: true, refusal, detail: "teardown sess-1: tearing-down" });
+  });
+
   it("teardown flags a 404 not-found as notTracked (defer, not success)", async () => {
     const client = seam({
       teardown: vi.fn(async () => {
