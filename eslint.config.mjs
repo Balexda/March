@@ -27,13 +27,17 @@ const TEST_FILES = ["**/*.test.ts", "**/*.test.mjs", "tests/**"];
 
 // The fetch rule looks only at the direct properties of the options argument:
 // a `signal` key or an options spread there passes; a `signal` or spread nested
-// deeper (inside `headers`, say) does not. A call that forwards its arguments
-// whole, `fetch(...args)`, is a pass-through wrapper and is left alone. A type
+// deeper (inside `headers`, say) does not, and neither does a literal
+// `signal: null` or `signal: undefined`. A call whose only argument is a
+// spread, `fetch(...args)`, is a pass-through wrapper and is left alone. A type
 // wrapper around the options (`as`, `satisfies`, `!`) is looked through.
+//
+// This is a syntactic check, not a proof: it cannot see whether a variable
+// passed as the options, or a spread, really carries a signal.
 
 // An options object literal that carries a signal directly, or spreads one in.
 const OPTIONS_WITH_SIGNAL =
-  "ObjectExpression:has(> :matches(SpreadElement, Property:matches([key.name='signal'], [key.value='signal'])))";
+  "ObjectExpression:has(> :matches(SpreadElement, Property:matches([key.name='signal'], [key.value='signal']):not([value.raw='null']):not(:has(> Identifier.value[name=/^undefined$/]))))";
 
 const everywhere = [
   {
@@ -42,7 +46,7 @@ const everywhere = [
   },
   {
     selector:
-      `CallExpression:matches([callee.name=/^(fetch|fetchImpl|fetchFn)$/], [callee.property.name=/^(fetch|fetchImpl|fetchFn)$/]):not(:has(> :nth-child(2):matches(${OPTIONS_WITH_SIGNAL}, :matches(TSAsExpression, TSSatisfiesExpression, TSNonNullExpression, TSTypeAssertion):has(> ${OPTIONS_WITH_SIGNAL})))):not(:has(> SpreadElement))`,
+      `CallExpression:matches([callee.name=/^(fetch|fetchImpl|fetchFn)$/], [callee.property.name=/^(fetch|fetchImpl|fetchFn)$/]):not(:has(> :nth-child(2):matches(${OPTIONS_WITH_SIGNAL}, :matches(TSAsExpression, TSSatisfiesExpression, TSNonNullExpression, TSTypeAssertion):has(> ${OPTIONS_WITH_SIGNAL})))):not([arguments.length=1]:has(> SpreadElement))`,
     message:
       "fetch() without a signal can hang forever. Pass `signal: AbortSignal.timeout(ms)` (or a caller's signal).",
   },
