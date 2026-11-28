@@ -537,6 +537,28 @@ describe("recovery rung 3 reclaims a no-PR workspace (launch-failure recovery st
     expect(emitted(c)).toContainEqual({ type: "slice.recovery.requested", sliceId: "s1", rung: 3 });
   });
 
+  it("a retained PR number whose PR has closed still reclaims the workspace", async () => {
+    const s = noPr({ pr: { number: 7 }, recovery_rung: 2 });
+    s.perSlice = { s1: { pr: { number: 7, state: "CLOSED" } } } as any;
+    s.recoveryRequests = [];
+    const c = tearCtx();
+    const lostWork = vi.fn(() => ({ exists: true, commitCount: 0, commits: [] }));
+    const res = await apply([{ sliceId: "s1", action: "nuke" } as any], c, s, requeueDeps(lostWork));
+    expect(lostWork).toHaveBeenCalled();
+    expect(res.actions.map((a: any) => a.action)).toEqual(["recovery-reclaim", "recovery-nuke"]);
+  });
+
+  it("an open observed PR keeps the plain tombstone even when the warm record lost it", async () => {
+    const s = noPr({ recovery_rung: 2 });
+    s.perSlice = { s1: { pr: { number: 7, state: "OPEN" } } } as any;
+    s.recoveryRequests = [];
+    const c = tearCtx();
+    const lostWork = vi.fn();
+    await apply([{ sliceId: "s1", action: "nuke" } as any], c, s, requeueDeps(lostWork));
+    expect(lostWork).not.toHaveBeenCalled();
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+  });
+
   it("agent_declined hold → retry-now re-arms once and tears nothing down", async () => {
     const s = noPr({
       escalated_reason: "hatchery_dispatch_failed",

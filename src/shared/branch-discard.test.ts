@@ -108,7 +108,7 @@ describe("branchLossWalk", () => {
   function fakeGit(map: Record<string, GitResult>, seen: string[][] = []) {
     return (args: readonly string[]): GitResult => {
       seen.push([...args]);
-      const key = args[0] === "rev-list" ? `rev-list ${args[1]?.startsWith("--count") ? "count" : "list"}` : args[0]!;
+      const key = args[0]!;
       return map[key] ?? { code: 0, stdout: "" };
     };
   }
@@ -119,8 +119,7 @@ describe("branchLossWalk", () => {
       "rev-parse": { code: 0, stdout: HEAD + "\n" },
       "symbolic-ref": { code: 0, stdout: "origin/main\n" },
       "show-ref": { code: 0, stdout: "" },
-      "rev-list count": { code: 0, stdout: "1\n" },
-      "rev-list list": { code: 0, stdout: HEAD + "\n" },
+      "rev-list": { code: 0, stdout: HEAD + "\n" },
       log: { code: 0, stdout: "a.txt\n\nb.txt\n" },
     }, seen);
     const sync = walkSync(branchLossWalk("feature/x"), git);
@@ -138,9 +137,13 @@ describe("branchLossWalk", () => {
     const tip = "e".repeat(64);
     expect(walkSync(branchLossWalk("feature/x"), fakeGit({
       "rev-parse": { code: 0, stdout: tip + "\n" },
-      "rev-list count": { code: 0, stdout: "1\n" },
-      "rev-list list": { code: 0, stdout: tip + "\n" + "f".repeat(50) + "\n" },
+      "rev-list": { code: 0, stdout: tip + "\n" },
     }))).toMatchObject({ exists: true, head: tip, commitCount: 1, commits: [tip] });
+    // A line that is not a commit id makes the whole read untrusted.
+    expect(walkSync(branchLossWalk("feature/x"), fakeGit({
+      "rev-parse": { code: 0, stdout: tip + "\n" },
+      "rev-list": { code: 0, stdout: tip + "\n" + "f".repeat(50) + "\n" },
+    }))).toBeUndefined();
     // A 41-63 character "id" is not a commit id.
     expect(walkSync(branchLossWalk("feature/x"), fakeGit({ "rev-parse": { code: 0, stdout: "a".repeat(50) } })))
       .toBeUndefined();
@@ -155,13 +158,18 @@ describe("branchLossWalk", () => {
     expect(walkSync(branchLossWalk("feature/x"), fakeGit({ "rev-parse": { code: 128, stdout: "" } }))).toBeUndefined();
     expect(walkSync(branchLossWalk("feature/x"), fakeGit({
       "rev-parse": { code: 0, stdout: HEAD },
-      "rev-list count": { code: 128, stdout: "" },
+      "rev-list": { code: 128, stdout: "" },
     }))).toBeUndefined();
-    // A count that disagrees with the list is not trusted.
-    expect(walkSync(branchLossWalk("feature/x"), fakeGit({
-      "rev-parse": { code: 0, stdout: HEAD },
-      "rev-list count": { code: 0, stdout: "2" },
-      "rev-list list": { code: 0, stdout: "" },
-    }))).toBeUndefined();
+  });
+
+  it("takes the count and the capped list from one rev-list, so they cannot disagree", () => {
+    const seen: string[][] = [];
+    const all = Array.from({ length: 12 }, (_, i) => i.toString(16).repeat(40).slice(0, 40));
+    const out = walkSync(branchLossWalk("feature/x"), fakeGit({
+      "rev-parse": { code: 0, stdout: all[0] + "\n" },
+      "rev-list": { code: 0, stdout: all.join("\n") + "\n" },
+    }, seen));
+    expect(out).toMatchObject({ commitCount: 12, commits: all.slice(0, 10) });
+    expect(seen.filter((a) => a[0] === "rev-list")).toHaveLength(1);
   });
 });

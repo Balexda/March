@@ -170,14 +170,27 @@ describe("parked spawn cap", () => {
 });
 
 describe("lostWorkOnDelete", () => {
-  it("treats a commit list longer than the count (a commit landed between the reads) as unreadable", () => {
+  it("reads the tip, then counts and lists the unpushed commits in one rev-list", () => {
     const sha = (c: string) => c.repeat(40);
+    const calls: string[][] = [];
     const run = (_cmd: string, args: string[]) => {
-      if (args[0] === "show-ref") return { code: 0, stdout: "", stderr: "" };
+      calls.push(args);
+      if (args[0] === "rev-parse") return { code: 0, stdout: sha("b") + "\n", stderr: "" };
       if (args[0] === "symbolic-ref") return { code: 1, stdout: "", stderr: "" };
-      if (args[0] === "rev-list" && args[1] === "--count") return { code: 0, stdout: "1\n", stderr: "" };
+      if (args[0] === "show-ref") return { code: 1, stdout: "", stderr: "" };
       if (args[0] === "rev-list") return { code: 0, stdout: sha("b") + "\n" + sha("a") + "\n", stderr: "" };
       return { code: 0, stdout: "", stderr: "" };
+    };
+    expect(lostWorkOnDelete("/repo", "feature/x", run as any))
+      .toMatchObject({ exists: true, head: sha("b"), commitCount: 2, commits: [sha("b"), sha("a")] });
+    expect(calls.filter((a) => a[0] === "rev-list")).toHaveLength(1);
+  });
+
+  it("returns undefined when the rev-list fails", () => {
+    const run = (_cmd: string, args: string[]) => {
+      if (args[0] === "rev-parse") return { code: 0, stdout: "b".repeat(40) + "\n", stderr: "" };
+      if (args[0] === "rev-list") return { code: 128, stdout: "", stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
     };
     expect(lostWorkOnDelete("/repo", "feature/x", run as any)).toBeUndefined();
   });

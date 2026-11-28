@@ -322,13 +322,19 @@ function clearWarmRetryBudgets(raw: any, sliceId: string): void {
 /** Give up reclaiming a no-PR slice's workspace (rung 3) after this many failed teardowns. */
 export const MAX_RECLAIM_ATTEMPTS = 3;
 
-/** True when neither the warm record nor Herald's observation carries an open PR. */
+/**
+ * True when the slice has no open PR. The freshest non-skipped Herald
+ * observation decides; the warm record is the fallback. A retained PR number
+ * whose PR has since closed or merged is not open, so rung 3 still reclaims
+ * the workspace instead of leaving it behind with the plain tombstone.
+ */
 function noOpenPr(state: LoopState, sliceId: string, slice: any): boolean {
-  if (hasOpenPr(slice)) return false;
+  const terminal = (st: unknown) => typeof st === "string" && /^(MERGED|CLOSED)$/i.test(st);
   const observed = state.perSlice?.[sliceId]?.pr as any;
-  const n = observed && !observed.skipped ? observed.number : undefined;
-  const st = typeof observed?.state === "string" ? observed.state.toUpperCase() : "";
-  return !(typeof n === "number" && n > 0 && st !== "MERGED" && st !== "CLOSED");
+  if (observed && !observed.skipped && typeof observed.number === "number" && observed.number > 0) {
+    return terminal(observed.state);
+  }
+  return !hasOpenPr(slice) || terminal(slice?.pr?.state);
 }
 
 /** Rung 3 refused for a no-PR slice: keep it escalated, end the walk, say why. */

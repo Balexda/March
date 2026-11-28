@@ -63,11 +63,15 @@ export function* unpushedEvidenceWalk(rev: string): GitWalk<UnpushedEvidence> {
   }
   const range = [rev, ...exclude];
   const out: UnpushedEvidence = {};
-  const total = yield ["rev-list", "--count", ...range];
-  if (total.code === 0 && /^\d+$/.test(total.stdout.trim())) out.commitCount = Number(total.stdout.trim());
-  const list = yield ["rev-list", "--max-count=" + MAX_EVIDENCE_COMMITS, ...range];
+  // One rev-list gives both the count and the list, so they describe the same
+  // remote-ref state; two reads could disagree if a remote ref moved between them.
+  const list = yield ["rev-list", ...range];
   if (list.code === 0) {
-    out.commits = list.stdout.split("\n").map((s) => s.trim()).filter((s) => FULL_COMMIT_ID.test(s));
+    const lines = list.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+    if (lines.every((s) => FULL_COMMIT_ID.test(s))) {
+      out.commitCount = lines.length;
+      out.commits = lines.slice(0, MAX_EVIDENCE_COMMITS);
+    }
   }
   const files = yield ["log", "--format=", "--name-only", ...range];
   if (files.code === 0) {
@@ -94,9 +98,13 @@ export interface BranchLoss {
 
 /**
  * Read what deleting `branch` would discard, with the {@link unpushedEvidenceWalk}
- * rule, as one consistent snapshot: the tip is read once and every later read
- * is relative to that SHA, not to the moving ref. Returns undefined when git
- * cannot answer; a caller must then not delete.
+ * rule. The tip is read once and every later read is relative to that SHA, not
+ * to the moving ref, and the unpushed count and list come from one `rev-list`,
+ * so they agree. What is pinned is the tip, not the remote refs: a remote ref
+ * that moves or is pruned after this read can change what counts as unpushed,
+ * and a compare-and-delete against the tip does not see that. The window is the
+ * time between this read and the delete. Returns undefined when git cannot
+ * answer; a caller must then not delete.
  */
 export function* branchLossWalk(branch: string): GitWalk<BranchLoss | undefined> {
   const tip = yield ["rev-parse", "--verify", "--quiet", "refs/heads/" + branch];
