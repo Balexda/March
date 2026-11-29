@@ -51,6 +51,12 @@ tracks origin/main, so push with `git push -u origin feature/brood-guarded-teard
    - There are unpushed commits and the newest isn't `headSha` (prefix match allowed,
      at least 7 chars) → refuse. Any unpushed commit when `headSha` is null → refuse.
    - Fewer commits than confirmed, or none → fine.
+   - As shipped (#753/#754), `expectDiscard` also carries the confirmed
+     `commitCount`. If the unpushed set grows past it, the re-check refuses even
+     when the head still matches, for example when a remote ref that held an
+     older commit was deleted after confirmation. The rule is
+     `checkConfirmedDiscard` in `src/shared/branch-discard.ts`, and the test is
+     "more than the 1 confirmed" in `src/shared/branch-discard.test.ts`.
 
    Keep the code that decides refusal in one place, shared by Brood and the legate.
    Move it out of `src/legate/loop/handlers/requeue.ts`, where #753 has it as

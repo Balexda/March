@@ -251,8 +251,9 @@ Recover or Retry was pressed on either job.
 - Telemetry: `hatchery.spawn` errored with `march.failure_class=branch_collision`
   and `march.retry_policy=operator`. `legate.dispatch.held` has the same
   attributes. `march_legate_dispatch_items{decision="held_operator"}` is 1.
-- Not verified live: a legate restart. Herald's fold holds the failure, but the
-  restart was not run in this session.
+- It survives a restart. After `docker restart march-legate` (05:27Z), the
+  first tick still has it `held_operator`, with the same remediation and
+  `expectDiscard` head `ada24ade`, and it does not re-dispatch.
 
 ### tessera us3-s1: gap; still retries
 
@@ -281,10 +282,37 @@ Recover or Retry was pressed on either job.
   dispatches again" was not observed. The last non-target dispatch was
   2026-11-27 21:50Z.
 
-### Console and parked worktrees
+### Console
 
-The March-Private #47 release and the parked-worktree cleanup are recorded in
-this PR's description as they complete.
+March-Private v0.0.2 (`0e1fe48`, which includes #47) runs on the host,
+console only, installed 05:15Z. Checked through the console's `/api/now` and
+`/api/job`, nothing pressed:
+
+- attach-helper: one offer, **Discard and requeue**, primary and destructive.
+  Its note names the branch and `ada24ade` (13 files). No Start over.
+- tessera: no offer, only "The launch failed (worker exit); the engine retries
+  by itself" with the next attempt time. That is correct for the class the
+  engine gave it. "The agent declined" with **Retry now** can't appear until
+  the classification gap above is fixed.
+
+### Parked worktrees
+
+- Inventory: 473 manifests (242 march, 221 smithy, 10 gatecli). Two point at a
+  worktree and branch that are already gone, and no parked worktree or branch
+  lacks a manifest. No parked branch has commits outside `origin`.
+- The cap rule (first and latest per slice and failure) selects 264 for removal,
+  each with `git status --porcelain` empty, plus 36 containers and 36 images.
+- 42 more parks hold uncommitted, applied worker patches. They are listed
+  separately and left out.
+- The operator approved the 264. Execution is recorded in this PR's description.
+
+### Restart releases auto-retry backoff
+
+The legate's dispatch-recovery backoff is in memory by design (#460). The
+05:27Z restart therefore released tessera's 09:21Z backoff, and the slice
+re-dispatched on the first tick. Holds (`held_*`) come from the fold and
+survive a restart. A backoff does not, so each deploy re-fires every
+auto-retry escalation once.
 
 ### Follow-ups found
 

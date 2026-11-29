@@ -99,6 +99,12 @@ the operator's decision, and the `ada24ade` commit is theirs to keep or discard.
   and **ask the operator to approve it with a `NEED:` line** before deleting
   anything. Flag any parked branch that has commits not on `origin`, since that
   could be real work, and leave it out of the default list.
+- **Check the worktree contents too.** The exact-path helper runs
+  `git worktree remove --force`, which deletes uncommitted and untracked files.
+  Run `git -C <path> status --porcelain` on every removal candidate. List each
+  worktree that has changes separately, with its changed files, and keep it out
+  of the default list. Remove one only after its patch is preserved, or after
+  the operator accepts in so many words that the patch will be lost.
 - **Execution, once approved:** by exact path and branch only, through the
   existing helpers where they apply. Never `git worktree prune` or a glob
   delete (#155). Re-run the inventory afterwards and report before and after.
