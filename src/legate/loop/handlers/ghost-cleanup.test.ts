@@ -56,6 +56,29 @@ describe("ghost-cleanup handler", () => {
     expect(assess(state).map((d) => d.sessionId)).toEqual(["ghost"]);
   });
 
+  it("keeps the Steward of a slice held on a Steward escalation before its pull request exists", () => {
+    const session = (id: string, dir: string) => ({ id, group: "legate-workers", worktree_path: "/wt/" + dir, created_at: OLD });
+    const state = loopState({
+      slices: {
+        // The checkout holds the only copy of the applied change: the hold is released from this session.
+        failed: { stage: "escalated", escalated_reason: "steward_review_failed", branch: "feature/failed", worker_session_id: "s-failed", pr: null },
+        asking: { stage: "escalated", escalated_reason: "steward_awaiting_input", branch: "feature/asking", worker_session_id: "s-asking", pr: null },
+        // Not a Steward hold: the launch failed, and recovery needs the worktree cleared.
+        launch: { stage: "escalated", escalated_reason: "hatchery_dispatch_failed", branch: "feature/launch", worker_session_id: "s-launch", pr: null },
+        // With a pull request the work is on the remote; this path is unchanged.
+        opened: { stage: "escalated", escalated_reason: "steward_awaiting_input", branch: "feature/opened", worker_session_id: "s-opened", pr: { number: 7, state: "OPEN" } },
+      },
+      sessions: [
+        session("s-failed", "feature-failed"),
+        session("s-asking", "feature-asking"),
+        session("s-launch", "feature-launch"),
+        session("s-opened", "feature-opened"),
+        session("s-twin", "feature-failed"), // a second session in the held slice's worktree
+      ],
+    });
+    expect(assess(state).map((d) => d.sessionId)).toEqual(["s-launch", "s-opened"]);
+  });
+
   it("apply tears down ghosts via Brood and drops them from the snapshot", async () => {
     const state = loopState({
       sessions: [{ id: "ghost", group: "legate-workers", worktree_path: "/wt/feature-orphan", created_at: OLD }],

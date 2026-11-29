@@ -38,6 +38,26 @@ describe("emitActionEventSpan", () => {
     expect(emit).toHaveBeenNthCalledWith(2, expect.objectContaining({ name: "legate.cleanup", root: false }));
   });
 
+  it("marks a failed Steward review and an undelivered publish prompt as errored babysit spans", () => {
+    const emit = vi.fn();
+    emitActionEventSpan({ kind: "babysit_action", slice_id: "s", action: "steward-publish", verdict: "steering" }, emit);
+    emitActionEventSpan({ kind: "babysit_action", slice_id: "s", action: "steward-publish-failed", verdict: "passed" }, emit);
+    emitActionEventSpan({ kind: "babysit_action", slice_id: "s", action: "steward-review-failed", verdict: "failed" }, emit);
+    emitActionEventSpan({ kind: "babysit_action", slice_id: "s", action: "review-fix", verdict: "made-up" }, emit);
+
+    const [publish, undelivered, failed, other] = emit.mock.calls.map(([span]) => span);
+    expect(publish).toMatchObject({
+      name: "legate.babysit", traceKey: "s", root: false,
+      attributes: { "march.action": "steward-publish", "march.steward.verdict": "steering" },
+    });
+    expect(publish.error).toBeUndefined();
+    expect(undelivered).toMatchObject({ error: true, attributes: { "march.action": "steward-publish-failed", "march.steward.verdict": "passed" } });
+    expect(failed).toMatchObject({ error: true, attributes: { "march.action": "steward-review-failed", "march.steward.verdict": "failed" } });
+    // The verdict attribute is the bounded vocabulary or absent.
+    expect(other.error).toBeUndefined();
+    expect(other.attributes).not.toHaveProperty("march.steward.verdict");
+  });
+
   it("emits a non-root legate.relaunch span keyed by the slice id", () => {
     const emit = vi.fn();
     emitActionEventSpan({ kind: "steward_relaunch", slice_id: "s", session_id: "w", action: "relaunch-steward" }, emit);
@@ -50,6 +70,17 @@ describe("emitActionEventSpan", () => {
     const emit = vi.fn();
     emitActionEventSpan({ kind: "steward_relaunch", slice_id: "s", action: "relaunch-failed" }, emit);
     expect(emit).toHaveBeenCalledWith(expect.objectContaining({ name: "legate.relaunch", root: false, error: true }));
+  });
+
+  it("puts the relaunch phase on the span, from its bounded vocabulary only", () => {
+    const emit = vi.fn();
+    emitActionEventSpan({ kind: "steward_relaunch", slice_id: "s", session_id: "w", action: "relaunch-steward", phase: "review" }, emit);
+    emitActionEventSpan({ kind: "steward_relaunch", slice_id: "s", action: "relaunch-failed", phase: "publish" }, emit);
+    emitActionEventSpan({ kind: "steward_relaunch", slice_id: "s", action: "relaunch-steward", phase: "anything-else" }, emit);
+    const [review, publish, unknown] = emit.mock.calls.map((call) => call[0]);
+    expect(review.attributes).toMatchObject({ "march.action": "relaunch-steward", "march.relaunch.phase": "review" });
+    expect(publish).toMatchObject({ error: true, attributes: { "march.relaunch.phase": "publish" } });
+    expect(unknown.attributes).not.toHaveProperty("march.relaunch.phase");
   });
 
   it("emits a legate.requeue span on the slice trace, errored unless the requeue completed (#588)", () => {

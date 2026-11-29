@@ -11,11 +11,9 @@ import type { SpawnBackend } from "../spawn/backends.js";
 import { getActiveOtel, initOtel } from "../observability/otel.js";
 import { traceIdForDispatch } from "../observability/trace-ids.js";
 import { removeSpawnWorktree } from "../brood/worktree.js";
-import { loadSpawnRecord } from "../brood/spawn-record.js";
 import { BroodClient } from "../brood/service/client.js";
 import type { IntegrationAttemptState } from "../brood/service/types.js";
-import { TesseraClient } from "../tessera/client.js";
-import * as branchPublisher from "./integration-publisher.js";
+import { jobFailure } from "./service/jobs.js";
 
 // Issue #244 acceptance: a steward.apply failure must produce a span carrying the
 // slice/spawn/worktree/patch diagnostics AND a trace-correlated log. This drives
@@ -24,12 +22,11 @@ import * as branchPublisher from "./integration-publisher.js";
 // resolve it) with telemetry on, then inspects the steward.apply span + the
 // emitted log record.
 
-const { worktreePath, sendPrompt, sessionOutput, workerPatch, recordedState, launchCollision, removeSession, liveSessions } = vi.hoisted(() => ({
-  launchCollision: { value: false },
-  liveSessions: { value: ["ad-xyz"] as string[] },
+const { worktreePath, sendPrompt, sessionOutput, workerPatch, recordedState, removeSession } = vi.hoisted(() => ({
   worktreePath: { value: "" },
-  sendPrompt: vi.fn(async () => {}),
+  sendPrompt: vi.fn<(request: { sessionId: string; prompt: string }) => Promise<void>>(async () => {}),
   removeSession: vi.fn(async () => ({ removed: true })),
+  // Hatchery must never read the session output: the Steward reports through Herald.
   sessionOutput: vi.fn<() => Promise<string>>(),
   workerPatch: { value: "" },
   recordedState: { paths: undefined as string[] | undefined, unavailable: false },
@@ -61,23 +58,15 @@ vi.mock("../castra/client.js", () => {
   class CastraClient {}
   const createCastraClientFromEnv = () => ({
     launchSession: vi.fn(
-      async (req: { title: string; group?: string; branch: string; createBranch?: boolean }) => {
-        if (req.createBranch === false) {
-          return { sessionId: "ad-relaunched", title: req.title, group: req.group ?? "g", branch: req.branch, worktreePath: worktreePath.value };
-        }
-        if (launchCollision.value) {
-          throw new Error(`agent-deck launch failed: Error: branch 'feature/${req.branch}' already exists`);
-        }
-        return {
+      async (req: { title: string; group?: string; branch: string }) => ({
         sessionId: "ad-xyz",
         title: req.title,
         group: req.group ?? "g",
         branch: req.branch,
         worktreePath: worktreePath.value,
-        };
-      },
+      }),
     ),
-    listSessions: vi.fn(async () => liveSessions.value.map((sessionId) => ({ sessionId }))),
+    listSessions: vi.fn(async () => [{ sessionId: "ad-xyz" }]),
     removeSession,
     sendPrompt,
     sessionOutput,
@@ -177,11 +166,10 @@ function captureSpans(): Span[] {
 beforeEach(() => {
   worktreePath.value = makeWorktree();
   workerPatch.value = CONFLICTING_PATCH;
-  sendPrompt.mockClear();
+  sendPrompt.mockReset();
+  sendPrompt.mockImplementation(async () => {});
   removeSession.mockClear();
   sessionOutput.mockReset();
-  launchCollision.value = false;
-  liveSessions.value = ["ad-xyz"];
   recordedState.paths = undefined;
   recordedState.unavailable = false;
   vi.stubEnv("MARCH_BROOD_URL", "");
@@ -307,67 +295,34 @@ it("reports exactly the staged paths and preserves the operator's file and index
     spawnId: result.spawnId, status: "applied", touchedPaths: ["new file.txt"],
     appliedAt: expect.any(String),
   });
-  expect(gitAt(worktreePath.value, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD")).toBe("new file.txt\n");
+  // The patch is staged for the Steward and nothing is committed.
+  expect(gitAt(worktreePath.value, "diff", "--cached", "--name-only")).toBe("new file.txt\n");
+  expect(gitAt(worktreePath.value, "rev-list", "--count", "HEAD").trim()).toBe("1");
   expect(fs.readFileSync(path.join(repoPath, "f"), "utf8")).toBe("operator staged edit\n");
   expect(fs.readFileSync(path.join(repoPath, ".git", "index"))).toEqual(indexBefore);
   expect(fs.existsSync(path.join(repoPath, "new file.txt"))).toBe(false);
   expect(sendPrompt).toHaveBeenCalledTimes(1);
 });
 
-it.each(["success", "ack lost", "persistence unavailable", "late review"] as const)("handles %s after publishing the exact reviewed commit", async (mode) => {
+it.each(["success", "persistence unavailable", "late send"] as const)("ends at the handoff: %s", async (mode) => {
   workerPatch.value = ADD_PATCH;
   const homeDir = makeHome();
-  const sliceId = "pr-publication-slice";
+  const sliceId = "handoff-slice";
   const brood = integrationFixture();
-  if (mode === "ack lost") {
-    const write = brood.write.getMockImplementation()!;
-    brood.write.mockImplementation(async (...args) => {
-      await write(...args);
-      throw new Error("lost acknowledgement");
-    });
-  }
   if (mode === "persistence unavailable") {
     brood.write.mockRejectedValue(new Error("unavailable"));
     brood.read.mockRejectedValue(new Error("unavailable"));
   }
-  const repo = "team/project";
-  const pushedBranch = "feature/" + branch;
+  if (mode === "late send") {
+    // The deadline passes while Castra delivers the prompt.
+    sendPrompt.mockImplementation(async () => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.parse(brood.request.stewardDeadline) + 1);
+    });
+  }
+  const target = worktreePath.value;
   const remote = gitAt(repoPath, "remote", "get-url", "origin").trim();
-  const pushLocally = branchPublisher.pushIntegrationCommit;
-  vi.spyOn(branchPublisher, "pushIntegrationCommit").mockImplementation(async (target, handoff, commit, options) => {
-    const result = await pushLocally(target, handoff, commit, options);
-    options?.onPushed?.(repo);
-    return result;
-  });
-  fs.mkdirSync(path.join(homeDir, ".march", "steward"), { recursive: true });
-  fs.writeFileSync(path.join(homeDir, ".march", "steward", "tessera-client-key"), "fake-client-key");
-  vi.stubEnv("MARCH_TESSERA_URL", "http://tessera.test");
-  vi.spyOn(TesseraClient.prototype, "issueGitHubToken").mockResolvedValue({ token: "fake-token" } as
-    Awaited<ReturnType<TesseraClient["issueGitHubToken"]>>);
-  sessionOutput.mockImplementation(async () => {
-    const [{ prompt }] = sendPrompt.mock.lastCall as unknown as [{ prompt: string }];
-    const id = /Review receipt ID: ([\w-]+)/.exec(prompt)?.[1];
-    if (mode === "late review") vi.spyOn(Date, "now").mockReturnValue(Date.parse(brood.request.stewardDeadline) + 1);
-    return `Review complete.\nREVIEW ${id} passed\n`;
-  });
-  let publishedCommit: string | undefined;
-  const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
-    const url = new URL(String(input));
-    if (url.pathname.endsWith("/branches/release")) return Response.json({ name: "release" });
-    expect(url.pathname).toBe(`/repos/${repo}/pulls`);
-    if (init?.method === "GET") return Response.json([]);
-    expect(sessionOutput).toHaveBeenCalledTimes(1);
-    publishedCommit = gitAt(remote, "rev-parse", "refs/heads/" + pushedBranch).trim();
-    const payload = JSON.parse(String(init?.body));
-    expect(payload).toMatchObject({ base: "release", head: "team:" + pushedBranch });
-    expect(payload.body).toContain("Steward verification passed.");
-    expect(payload.body).toContain("new file.txt");
-    return Response.json({
-      state: "open", number: 42, html_url: `https://github.com/${repo}/pull/42`,
-      head: { ref: pushedBranch, sha: publishedCommit, repo: { full_name: repo } },
-      base: { ref: "release", repo: { full_name: repo } },
-    }, { status: 201 });
-  });
+  // Hatchery opens no pull request, so it has no reason to reach GitHub.
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => { throw new Error("unexpected GitHub request"); });
   vi.stubGlobal("fetch", fetch);
   const spans = captureSpans();
 
@@ -376,122 +331,123 @@ it.each(["success", "ack lost", "persistence unavailable", "late review"] as con
   });
   if (mode === "persistence unavailable") {
     await expect(completion).rejects.toMatchObject({
-      outcome: { status: "failed", failureReason: "persistence", pullRequest: { number: 42 } },
+      outcome: { status: "failed", failureReason: "persistence", application: { status: "applied" } },
     });
-    expect(publishedCommit).toMatch(/^[a-f0-9]{40}$/);
+    // No recorded handoff means a re-dispatch, so the prompted Steward is removed.
+    expect(sendPrompt).toHaveBeenCalledTimes(1);
+    expect(removeSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "ad-xyz", pruneWorktree: true }));
     return;
   }
-  if (mode === "late review") {
+  if (mode === "late send") {
     await expect(completion).rejects.toMatchObject({
-      outcome: { status: "failed", failureReason: "timeout", commit: { commitSha: expect.any(String) } },
+      outcome: { status: "failed", failureReason: "timeout", application: { status: "applied" } },
     });
-    expect(publishedCommit).toBeUndefined();
     expect(removeSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "ad-xyz", pruneWorktree: false }));
     return;
   }
   const result = await completion;
 
-  expect(result.commit.commitSha).toBe(publishedCommit);
-  expect(result.integrationOutcome).toMatchObject({
-    status: "succeeded", spawnId: result.spawnId, commit: { commitSha: publishedCommit },
-    pullRequest: { number: 42 }, stewardSessionId: "ad-xyz",
+  expect(result.integrationOutcome).toEqual({
+    status: "succeeded", spawnId: result.spawnId, completedAt: expect.any(String),
+    branch: "feature/" + branch, stewardSessionId: "ad-xyz", worktreePath: target,
+    artifactsDir: result.artifacts.dir,
+    application: { spawnId: result.spawnId, status: "applied", touchedPaths: ["new file.txt"], appliedAt: expect.any(String) },
   });
-  expect(brood.write).toHaveBeenCalledWith(brood.request.attemptId, result.integrationOutcome);
-  expect(result.pullRequestPublication).toMatchObject({
-    status: "succeeded", pullRequest: { number: 42, headBranch: pushedBranch, baseBranch: "release" },
-  });
-  for (const name of ["steward.pr.publish", "steward.pr.lookup", "steward.pr.create"]) {
-    expect(spans.find((span) => span.name === name)?.spanContext().traceId).toBe(traceIdForDispatch(sliceId));
-  }
-});
+  expect(brood.write).toHaveBeenCalledExactlyOnceWith(brood.request.attemptId, result.integrationOutcome);
+  expect(result).not.toHaveProperty("commit");
+  expect(result).not.toHaveProperty("pullRequestPublication");
 
-it("gates Steward handoff on publication and preserves the retryable local commit", async () => {
-  workerPatch.value = ADD_PATCH;
-  const target = worktreePath.value;
-  gitAt(target, "remote", "set-url", "origin", path.join(makeHome(), "missing.git"));
-  const spans = captureSpans();
-  const sliceId = "publication-failure-slice";
-
-  await expect(runHatcherySpawn({
-    repoPath, branch, prompt: "do the thing", backend, homeDir: makeHome(), sliceId,
-  })).rejects.toMatchObject({
-    message: "Steward publication failed (push_failed)",
-    publication: {
-      failureReason: "push_failed",
-      branch: "feature/" + branch,
-      commit: { commitSha: expect.any(String) },
-    },
-  });
-  expect(gitAt(target, "show", "HEAD:new file.txt")).toBe("totally different content\n");
-  expect(sendPrompt).not.toHaveBeenCalled();
-  const span = spans.find((candidate) => candidate.name === "steward.push");
-  expect(span?.status.code).toBe(2);
-  expect(span?.spanContext().traceId).toBe(traceIdForDispatch(sliceId));
-});
-
-it("resumes a preserved publication when a retry collides at manager launch", async () => {
-  workerPatch.value = ADD_PATCH;
-  const target = worktreePath.value;
-  const remote = gitAt(target, "remote", "get-url", "origin").trim();
-  gitAt(target, "remote", "set-url", "origin", path.join(makeHome(), "missing.git"));
-  const homeDir = makeHome();
-  const sliceId = "publication-resume-slice";
-  const failure = await runHatcherySpawn({
-    repoPath, branch, prompt: "do the thing", backend, homeDir, sliceId,
-  }).catch((error: { publication: { spawnId: string; commit: { commitSha: string } } }) => error.publication);
-  const preserved = (failure as { commit: { commitSha: string } }).commit.commitSha;
-
-  gitAt(target, "remote", "set-url", "origin", remote);
-  launchCollision.value = true;
-  const spans = captureSpans();
-  // A different request naming the same branch must not inherit the publication.
-  await expect(runHatcherySpawn({ repoPath, branch, prompt: "other work", backend, homeDir, sliceId }))
-    .rejects.toThrow(/already exists|diverged|manager/i);
-  await expect(runHatcherySpawn({ repoPath, branch, prompt: "do the thing", backend, homeDir, sliceId: "other-slice" }))
-    .rejects.toThrow(/already exists|diverged|manager/i);
-  expect(gitAt(remote, "for-each-ref", "refs/heads/feature/" + branch).trim()).toBe("");
-  sendPrompt.mockClear();
-  const result = await runHatcherySpawn({ repoPath, branch, prompt: "do the thing", backend, homeDir, sliceId });
-
-  expect(result.spawnId).toBe((failure as { spawnId: string }).spawnId);
-  expect(result.commit.commitSha).toBe(preserved);
-  expect(result.managerSession).toMatchObject({ sessionId: "ad-xyz", worktreePath: target });
-  expect(gitAt(remote, "rev-parse", "refs/heads/feature/" + branch).trim()).toBe(preserved);
-  expect(gitAt(target, "rev-parse", "@{upstream}").trim()).toBe(preserved);
-  expect(gitAt(target, "rev-list", "--count", "HEAD").trim()).toBe("2");
+  // The Steward is asked once, for a review, and nothing else is read from it.
   expect(sendPrompt).toHaveBeenCalledTimes(1);
-  expect(sendPrompt).toHaveBeenCalledWith(expect.objectContaining({
-    sessionId: "ad-xyz",
-    prompt: expect.stringContaining(`Published commit: ${preserved}`),
-  }));
-  const push = spans.find((candidate) => candidate.name === "steward.push");
-  expect(push?.status.code).not.toBe(2);
-  expect(push?.spanContext().traceId).toBe(traceIdForDispatch(sliceId));
+  const [{ sessionId, prompt }] = sendPrompt.mock.calls[0];
+  expect(sessionId).toBe("ad-xyz");
+  expect(prompt).toContain("Use the march-steward:steward-review skill now.");
+  expect(prompt).toContain("march steward report review --verdict <passed|unavailable|failed>");
+  expect(prompt).toContain("The pull request you are later asked to open targets `release`.");
+  expect(prompt).toContain(`Patch input: ${result.artifacts.patchPath}`);
+  expect(fs.readFileSync(result.artifacts.managerPromptPath, "utf8")).toBe(prompt);
+  expect(sessionOutput).not.toHaveBeenCalled();
+
+  // Hatchery leaves the change staged: no commit, no push, no GitHub call.
+  expect(gitAt(target, "diff", "--cached", "--name-only")).toBe("new file.txt\n");
+  expect(gitAt(target, "rev-list", "--count", "HEAD").trim()).toBe("1");
+  expect(gitAt(remote, "for-each-ref", "refs/heads").trim()).toBe("");
+  expect(fetch).not.toHaveBeenCalled();
+  expect(removeSession).not.toHaveBeenCalled();
+
+  const send = spans.find((span) => span.name === "steward.send");
+  expect(send?.spanContext().traceId).toBe(traceIdForDispatch(sliceId));
+  expect(send?.status.code).not.toBe(2);
+  expect(send?.attributes).toMatchObject({
+    "march.slice_id": sliceId, "march.spawn_id": result.spawnId,
+    "march.branch": "feature/" + branch, "march.steward.skill": "march-steward:steward-review",
+    "march.steward.handoff_mode": "review",
+  });
+  expect(result.summary).toContain("for review.");
+  const names = spans.map((span) => span.name);
+  for (const gone of ["steward.commit", "steward.commit_lookup", "steward.push", "steward.pr.publish", "steward.pr.lookup", "steward.pr.create"]) {
+    expect(names).not.toContain(gone);
+  }
+  expect(spans.find((span) => span.name === "hatchery.spawn")?.attributes).not.toHaveProperty("march.failure_stage");
 });
 
-it("relaunches a removed Steward on the preserved checkout before resuming publication", async () => {
+it("asks a spawn with no slice to review and publish in one prompt", async () => {
   workerPatch.value = ADD_PATCH;
-  const target = worktreePath.value;
-  const remote = gitAt(target, "remote", "get-url", "origin").trim();
-  gitAt(target, "remote", "set-url", "origin", path.join(makeHome(), "missing.git"));
-  const homeDir = makeHome();
-  const sliceId = "publication-relaunch-slice";
+  const spans = captureSpans();
+
+  // No slice id: no Legate follows the dispatch and Castra writes no session record.
+  const result = await runFixture();
+
+  expect(sendPrompt).toHaveBeenCalledTimes(1);
+  const [{ prompt }] = sendPrompt.mock.calls[0];
+  expect(prompt).toContain("This spawn has no slice and no Legate, so nothing asks you to publish later.");
+  expect(prompt).toContain("Review first. Use the march-steward:steward-review skill.");
+  expect(prompt).toContain("Otherwise publish now. Use the march-steward:steward-pr skill.");
+  expect(prompt).toContain("Do not run `march steward report review` or `march steward report published`.");
+  expect(prompt).toContain("End your reply with `PR: <url>` on the final line.");
+  expect(prompt).not.toContain("The Legate asks for publication");
+  expect(fs.readFileSync(result.artifacts.managerPromptPath, "utf8")).toBe(prompt);
+  expect(result.summary).toContain("to review and open the pull request.");
+  expect(result.summary).not.toContain("for review.");
+  expect(result.integrationOutcome).toBeUndefined();
+
+  // Hatchery's own part is unchanged: the change is staged and nothing is committed.
+  expect(gitAt(worktreePath.value, "diff", "--cached", "--name-only")).toBe("new file.txt\n");
+  expect(gitAt(worktreePath.value, "rev-list", "--count", "HEAD").trim()).toBe("1");
+
+  const send = spans.find((span) => span.name === "steward.send");
+  expect(send?.status.code).not.toBe(2);
+  expect(send?.attributes).toMatchObject({
+    "march.spawn_id": result.spawnId,
+    "march.steward.skill": "march-steward:steward-review",
+    "march.steward.handoff_mode": "standalone",
+  });
+});
+
+it("fails the spawn at steward_send and rolls back when the prompt cannot be delivered", async () => {
+  workerPatch.value = ADD_PATCH;
+  sendPrompt.mockRejectedValue(new Error("session not accepting input"));
+  const spans = captureSpans();
+  const sliceId = "send-failure-slice";
+
   const failure = await runHatcherySpawn({
-    repoPath, branch, prompt: "do the thing", backend, homeDir, sliceId,
-  }).catch((error: { publication: { spawnId: string; commit: { commitSha: string } } }) => error.publication);
-  const spawnId = (failure as { spawnId: string }).spawnId;
+    repoPath, branch, prompt: "do the thing", backend, homeDir: makeHome(), sliceId,
+  }).catch((error: unknown) => error);
 
-  gitAt(target, "remote", "set-url", "origin", remote);
-  launchCollision.value = true;
-  liveSessions.value = [];
-  sendPrompt.mockClear();
-  const result = await runHatcherySpawn({ repoPath, branch, prompt: "do the thing", backend, homeDir, sliceId });
-
-  expect(result.spawnId).toBe(spawnId);
-  expect(result.managerSession).toMatchObject({ sessionId: "ad-relaunched", worktreePath: target });
-  expect(loadSpawnRecord(spawnId, homeDir)?.stewardSessionId).toBe("ad-relaunched");
-  expect(sendPrompt).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "ad-relaunched" }));
-  expect(sendPrompt).not.toHaveBeenCalledWith(expect.objectContaining({ sessionId: "ad-xyz" }));
+  expect(failure).toMatchObject({
+    name: "HatcherySpawnError", message: "Castra session send failed: session not accepting input",
+  });
+  expect(jobFailure(failure)).toEqual({ class: "castra_error", retry: "auto", reason: "castra_error" });
+  const send = spans.find((span) => span.name === "steward.send");
+  expect(send?.status.code).toBe(2);
+  expect(send?.spanContext().traceId).toBe(traceIdForDispatch(sliceId));
+  expect(spans.find((span) => span.name === "hatchery.spawn")?.attributes["march.failure_stage"]).toBe("steward_send");
+  // The unprompted Steward and its checkout are removed, so a retry starts clean.
+  expect(spans.find((span) => span.name === "spawn.rollback")?.attributes["march.failure_stage"]).toBe("steward_send");
+  expect(removeSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "ad-xyz", pruneWorktree: true }));
+  expect(vi.mocked(removeSpawnWorktree)).toHaveBeenCalledWith(repoPath, expect.objectContaining({
+    branch: "feature/" + branch, worktreePath: worktreePath.value,
+  }));
 });
 
 it("decodes Git-quoted header paths so a non-ASCII filename passes the staged-path check", async () => {
@@ -642,7 +598,7 @@ it("expects only the destination of a copy to be staged", async () => {
   const result = await runFixture();
 
   expect(result.application).toMatchObject({ status: "applied", touchedPaths: ["f", "g"] });
-  expect(gitAt(worktreePath.value, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD")).toBe("g\n");
+  expect(gitAt(worktreePath.value, "diff", "--cached", "--name-only")).toBe("g\n");
   expect(sendPrompt).toHaveBeenCalledTimes(1);
 });
 
@@ -709,32 +665,34 @@ it.each([
   ["extraction_rejected", "extraction"],
   ["missing_lifecycle", "lifecycle"],
   ["patch_conflict", "patch"],
-  ["commit_failed", "commit"],
-  ["push_failed", "push"],
-  ["pr_failed", "pr"],
+  ["handoff_failed", "send"],
   ["timeout", "timeout"],
 ] as const)("durably reports %s through the live handoff", async (failureReason, fault) => {
   const brood = integrationFixture();
   workerPatch.value = fault === "patch" ? CONFLICTING_PATCH : ADD_PATCH;
   if (fault === "extraction") workerPatch.value = "";
   if (fault === "lifecycle") brood.lifecycle.mockResolvedValue(undefined);
-  if (fault === "commit") vi.spyOn(branchPublisher, "createIntegrationCommit").mockImplementation(() => {
-    throw new Error("opaque credential from git");
-  });
-  if (fault === "push") gitAt(repoPath, "remote", "set-url", "origin", path.join(makeHome(), "missing.git"));
+  if (fault === "send") sendPrompt.mockRejectedValue(new Error("opaque credential from castra"));
   if (fault === "timeout") brood.request.stewardDeadline = new Date(Date.now() - 1).toISOString();
   const spans = captureSpans();
-  await expect(runTracked(brood.request)).rejects.toMatchObject({ outcome: { failureReason, status: "failed" } });
+  const failure = await runTracked(brood.request).catch((error: unknown) => error);
+  expect(failure).toMatchObject({ outcome: { failureReason, status: "failed" } });
   const outcome = brood.write.mock.calls[0][1];
   expect(outcome).toMatchObject({ failureReason, spawnId: brood.bind.mock.calls[0][0].spawnId });
   expect(JSON.stringify(outcome)).not.toContain("opaque credential");
+  // Hatchery no longer commits or opens the pull request, so no outcome names either.
+  expect(outcome).not.toHaveProperty("commit");
+  expect(outcome).not.toHaveProperty("pullRequest");
   expect(spans.find(({ name }) => name === "steward.integration.persist")?.status.code).toBe(2);
-  if (fault === "push" || fault === "pr") expect(outcome.commit?.commitSha).toMatch(/^[a-f0-9]{40}$/);
-  if (fault === "pr") expect(sendPrompt).toHaveBeenCalledTimes(1);
-  else expect(sendPrompt).not.toHaveBeenCalled();
+  if (fault === "send") {
+    expect(sendPrompt).toHaveBeenCalledTimes(1);
+    expect(outcome).toMatchObject({ application: { status: "applied", touchedPaths: ["new file.txt"] } });
+    // The legate retries a failed handoff as the Castra failure it is.
+    expect(jobFailure(failure)).toEqual({ class: "castra_error", retry: "auto", reason: "handoff_failed" });
+  } else expect(sendPrompt).not.toHaveBeenCalled();
 });
 
-it("fails before extraction or publication when the Brood lookup cannot be confirmed", async () => {
+it("fails before extraction when the Brood lookup cannot be confirmed", async () => {
   const brood = integrationFixture();
   brood.bind.mockRejectedValue(new Error("unavailable"));
   brood.read.mockRejectedValue(new Error("unavailable"));
@@ -744,17 +702,20 @@ it("fails before extraction or publication when the Brood lookup cannot be confi
   expect(sendPrompt).not.toHaveBeenCalled();
 });
 
-it("returns a typed persistence failure with the pushed artifact if Brood is unavailable", async () => {
+it("returns a typed persistence failure with the applied patch if Brood is unavailable", async () => {
   const brood = integrationFixture();
   workerPatch.value = ADD_PATCH;
   brood.write.mockRejectedValue(new Error("secret in failed write"));
   brood.read.mockRejectedValue(new Error("secret in failed read"));
   await expect(runTracked(brood.request)).rejects.toMatchObject({
-    outcome: { failureReason: "persistence", commit: { commitSha: expect.any(String) }, diagnostic: expect.not.stringContaining("secret") },
+    outcome: {
+      failureReason: "persistence", application: { status: "applied" },
+      diagnostic: expect.not.stringContaining("secret"),
+    },
   });
 });
 
-it("reads the committed outcome when Brood drops the write acknowledgement", async () => {
+it("reads the recorded handoff when Brood drops the write acknowledgement", async () => {
   const brood = integrationFixture();
   workerPatch.value = ADD_PATCH;
   const write = brood.write.getMockImplementation()!;
@@ -762,30 +723,9 @@ it("reads the committed outcome when Brood drops the write acknowledgement", asy
     await write(...args);
     throw new Error("lost acknowledgement");
   });
-  await expect(runTracked(brood.request)).rejects.toMatchObject({ outcome: { failureReason: "pr_failed" } });
+  const result = await runTracked(brood.request);
+  expect(result.integrationOutcome).toMatchObject({ status: "succeeded", branch: "feature/" + branch });
   expect(brood.read).toHaveBeenCalledOnce();
   expect(brood.write).toHaveBeenCalledOnce();
-});
-
-
-it("binds resumed publication to the original artifact-producing spawn", async () => {
-  workerPatch.value = ADD_PATCH;
-  const remote = gitAt(repoPath, "remote", "get-url", "origin").trim();
-  gitAt(repoPath, "remote", "set-url", "origin", path.join(makeHome(), "missing.git"));
-  const homeDir = makeHome();
-  const original = integrationFixture();
-  const input = { repoPath, branch, prompt: "do the thing", backend, homeDir, sliceId: "tracked-resume" };
-  await expect(runHatcherySpawn({ ...input, ...original.request })).rejects.toMatchObject({
-    outcome: { failureReason: "push_failed" },
-  });
-  const prior = original.write.mock.calls[0][1];
-  gitAt(repoPath, "remote", "set-url", "origin", remote);
-  launchCollision.value = true;
-  const resumed = integrationFixture();
-  resumed.request.attemptId = "another-attempt";
-  await expect(runHatcherySpawn({ ...input, ...resumed.request })).rejects.toMatchObject({
-    outcome: { failureReason: "pr_failed", spawnId: prior.spawnId, commit: prior.commit },
-  });
-  expect(resumed.bind).toHaveBeenLastCalledWith({ ...resumed.request, spawnId: prior.spawnId });
-  expect(gitAt(remote, "rev-parse", "refs/heads/feature/" + branch).trim()).toBe(prior.commit?.commitSha);
+  expect(removeSession).not.toHaveBeenCalled();
 });

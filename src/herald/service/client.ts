@@ -2,7 +2,7 @@ import { parseIntegrationOutcome } from "../../brood/service/integration.js";
 import { heraldPort } from "../config.js";
 import type { PrIntegrationResult } from "../../brood/service/types.js";
 import type { MultiStateProjection, StateProjection } from "./state-projection.js";
-import type { HeraldEvent } from "../events.js";
+import type { HeraldEvent, StewardReviewVerdict } from "../events.js";
 import type { AdminEventRequest } from "./admin.js";
 import type { EventsPage } from "./types.js";
 
@@ -186,6 +186,49 @@ export class HeraldClient {
     const { status, body } = await this.request("POST", "/steward-report", input);
     if (status !== 201) {
       throw new HeraldClientError(bodyError(body, `herald POST /steward-report failed (${status})`));
+    }
+    return body as HeraldEvent;
+  }
+
+  /**
+   * Record a Steward's typed review verdict (`POST /steward-report/review`).
+   * Herald refuses a result it cannot place on a live slice, and the error
+   * carries its reason.
+   */
+  async stewardReview(input: {
+    profile: string;
+    sliceId: string;
+    verdict: StewardReviewVerdict;
+    summary?: string;
+    questions?: readonly string[];
+  }): Promise<HeraldEvent> {
+    const { status, body } = await this.request("POST", "/steward-report/review", input);
+    if (status !== 201) {
+      throw new HeraldClientError(bodyError(body, `herald POST /steward-report/review failed (${status})`));
+    }
+    return body as HeraldEvent;
+  }
+
+  /**
+   * Record the pull request a Steward opened (`POST /steward-report/published`).
+   * `needsSteering` says the pull request carries the steering label. Herald
+   * refuses the report for a `steering` verdict unless the pull request is a
+   * draft with that label.
+   */
+  async stewardPublished(input: {
+    profile: string;
+    sliceId: string;
+    prNumber: number;
+    url: string;
+    headSha: string;
+    headBranch: string;
+    baseBranch?: string;
+    draft?: boolean;
+    needsSteering?: boolean;
+  }): Promise<HeraldEvent> {
+    const { status, body } = await this.request("POST", "/steward-report/published", input);
+    if (status !== 201) {
+      throw new HeraldClientError(bodyError(body, `herald POST /steward-report/published failed (${status})`));
     }
     return body as HeraldEvent;
   }

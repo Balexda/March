@@ -217,6 +217,20 @@ export function remediationFor(input: RemediationInput): Remediation | null {
     };
   }
 
+  // The Steward's own review failed and no PR exists yet. The change is applied
+  // in its checkout but not committed, so a requeue would discard it. The way
+  // forward that keeps it is to correct it with the agent; nothing is offered.
+  if (reason === "steward_review_failed" && openPrOf(slice, input.observedPr) === null) {
+    return {
+      action: "none",
+      destructive: false,
+      title: "Correct it with the agent",
+      explanation: "The agent reviewed this change and reported a problem it could not fix. The change is in its"
+        + " workspace, not yet committed. Tell the agent what to change in its session; the engine opens the pull"
+        + " request once the agent reports a passing review.",
+    };
+  }
+
   // An open-PR collision hold: the engine adopts the PR, so nothing is offered,
   // and never a discard over the branch the PR owns.
   if (reason === "hatchery_dispatch_failed" && launchRetryPolicy(slice) === "adopt") {

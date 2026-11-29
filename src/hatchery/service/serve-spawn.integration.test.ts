@@ -299,7 +299,7 @@ exit 0
     return (res.json() as { id: string }).id;
   }
 
-  it("retains the commit and a typed terminal failure when a local origin cannot publish a PR", async () => {
+  it("hands the staged patch to the manager session and records the handoff", async () => {
     const repoRoot = makeRealRepo();
     const home = makeTmpDir();
     const codexHome = path.join(home, "codex-home");
@@ -317,12 +317,14 @@ exit 0
 
     const id = await submit(repoRoot, { title: "manager title", branch: "smithy/cut/generated" });
     const job = await poll(id);
-    expect(job.status).toBe("failed");
+    expect(job.status).toBe("succeeded");
     expect(job.integrationOutcome).toMatchObject({
-      status: "failed", failureReason: "pr_failed",
+      status: "succeeded", branch: "smithy/cut/generated", stewardSessionId: "manager-session",
       application: { status: "applied", touchedPaths: ["generated.txt"], appliedAt: expect.any(String) },
-      commit: { branch: "smithy/cut/generated", commitSha: expect.any(String) },
     });
+    // Hatchery stops at the handoff: the Steward commits and opens the pull request.
+    expect(job.integrationOutcome).not.toHaveProperty("commit");
+    expect(job.integrationOutcome).not.toHaveProperty("pullRequest");
     expect(await new BroodClient().readIntegrationAttempt(id)).toMatchObject({
       spawnId: job.integrationOutcome?.spawnId,
       outcome: job.integrationOutcome,
@@ -342,6 +344,11 @@ exit 0
     const managerWorktree = path.join(worktreeParent, managerWorktrees[0]);
     expect(fs.readFileSync(path.join(managerWorktree, "generated.txt"), "utf-8")).toBe(
       "generated\n",
+    );
+    const gitIn = (...args: string[]) => execFileSync("git", args, { cwd: managerWorktree, encoding: "utf-8" });
+    expect(gitIn("diff", "--cached", "--name-only")).toBe("generated.txt\n");
+    expect(gitIn("rev-list", "--count", "HEAD").trim()).toBe(
+      execFileSync("git", ["rev-list", "--count", "HEAD"], { cwd: repoRoot, encoding: "utf-8" }).trim(),
     );
 
     const logsRoot = path.join(home, ".march", "logs", "hatchery-spawns");

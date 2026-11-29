@@ -93,6 +93,19 @@ export interface ReviewBackoffRecord {
   resetObservedAt?: string;
 }
 
+/**
+ * How a Steward's review of an applied change ended. `passed`: approved and
+ * verified. `unavailable`: approved, verification could not run. `failed`: it
+ * needs a correction the Steward could not make. `steering`: correct, but it
+ * gates a slice on a decision only a human can make.
+ */
+export const STEWARD_REVIEW_VERDICTS = ["passed", "unavailable", "failed", "steering"] as const;
+export type StewardReviewVerdict = (typeof STEWARD_REVIEW_VERDICTS)[number];
+/** Bounds on a Steward's typed review result: its summary and its steering questions. */
+export const STEWARD_SUMMARY_CHARS = 2000;
+export const STEWARD_QUESTION_LIMIT = 10;
+export const STEWARD_QUESTION_CHARS = 600;
+
 export type EventBody =
   | ({ type: "review.backoff" } & ReviewBackoffRecord)
   | ({ type: "review.requested" } & ReviewRequestRecord)
@@ -238,6 +251,32 @@ export type EventBody =
    * only RECORDS this — it makes no decision. (#steward-self-report)
    */
   | { type: "slice.steward.report"; sliceId: string; status?: "awaiting_input" | "reported" | "working"; summary?: string; classified: boolean }
+  /**
+   * A Steward skill's TYPED review verdict, sent by the skill itself with
+   * `march steward report review` once it has reviewed (and, where it could,
+   * corrected) the applied change. Unlike `slice.steward.report`, nothing is
+   * inferred from the Steward's prose. `questions` are the open decisions behind
+   * a `steering` verdict. Herald only RECORDS this; the Legate acts on the fold.
+   */
+  | { type: "slice.steward.review"; sliceId: string; verdict: StewardReviewVerdict; summary?: string; questions?: string[] }
+  /**
+   * The pull request a Steward skill opened, sent with `march steward report
+   * published`. The command reads the facts from GitHub in the Steward's
+   * checkout, so the Steward does not transcribe them. `steeringHeld` records
+   * that a `steering` verdict's pull request was a draft carrying the steering
+   * label when Herald accepted the report.
+   */
+  | {
+      type: "slice.steward.published";
+      sliceId: string;
+      prNumber: number;
+      url: string;
+      headSha: string;
+      headBranch: string;
+      baseBranch?: string;
+      draft?: boolean;
+      steeringHeld?: boolean;
+    }
   /** A transient auto-recovery retry counter was bumped. */
   | { type: "retry.counted"; key: string; count: number }
   // ── Audit events (Herald break-glass admin endpoint, #265) ──────────────
@@ -370,6 +409,8 @@ export function entityRefOf(body: EventBody): EntityRef {
     case "steward.relaunched":
     case "slice.escalated":
     case "slice.steward.report":
+    case "slice.steward.review":
+    case "slice.steward.published":
     case "slice.requeue.requested":
     case "slice.requeue.refused":
     case "slice.merge.requested":
@@ -463,6 +504,29 @@ export interface SliceState extends SliceActionKey {
    *  state + a one-line summary, pushed via its hook (not scraped). The legate acts
    *  on `status` off the fold (e.g. `awaiting_input` → escalate). */
   stewardReport?: { status?: "awaiting_input" | "reported" | "working"; summary?: string; classified: boolean };
+  /** The Steward's latest typed review verdict (`slice.steward.review`) and the
+   *  event time. A fact about the work, not the session, so a relaunch keeps
+   *  it; a fresh dispatch clears it. */
+  stewardReview?: { verdict: StewardReviewVerdict; summary?: string; questions?: string[]; at: string };
+  /** The pull request the Steward reported opening (`slice.steward.published`)
+   *  and the event time. Kept across a relaunch; cleared by a fresh dispatch.
+   *  `steeringHeld` is true once a `steering` verdict's pull request was
+   *  reported as a draft with the steering label; from then on the label
+   *  alone decides the hold. */
+  stewardPublished?: {
+    prNumber: number;
+    url: string;
+    headSha: string;
+    headBranch: string;
+    baseBranch?: string;
+    draft?: boolean;
+    steeringHeld?: boolean;
+    at: string;
+  };
+  /** When the slice last entered `implementing` (the time of that
+   *  `slice.stage.changed`). The Legate restores its stranded-Steward clock
+   *  from it after a restart. Cleared by a fresh dispatch. */
+  implementingAt?: string;
   /**
    * Tombstone set by `slice.recovery.requested` (#238): the operator recovered this
    * slice, so it carries no live/archived facts and must not block re-dispatch.
@@ -763,6 +827,11 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       slice.archived = false;
       delete slice.recovered; // a fresh dispatch re-establishes the slice (#238)
       delete slice.recoveryRung; // …and ends any graduated-recovery walk (#412)
+      // A dispatch starts new work: the previous attempt's verdict and pull
+      // request say nothing about it.
+      delete slice.stewardReview;
+      delete slice.stewardPublished;
+      delete slice.implementingAt;
       break;
     }
     case "slice.integration.failed": {
@@ -795,6 +864,7 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       if (event.worktreePath !== undefined) slice.worktreePath = event.worktreePath;
       if (event.spawnId !== undefined) slice.spawnId = event.spawnId;
       slice.stage = event.stage;
+      if (event.stage === "implementing") slice.implementingAt = event.ts;
       if (event.stage !== "escalated") {
         delete slice.escalationFailure;
         delete slice.escalationRetryAt;
@@ -913,6 +983,34 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
         status: event.status,
         summary: event.summary,
         classified: event.classified,
+      };
+      break;
+    }
+    case "slice.steward.review": {
+      // Only for a slice the fold holds and has not tombstoned: a typed report
+      // drives the Legate, so it never creates a slice or revives a recovered one.
+      const slice = ownSlice(state, event.sliceId);
+      if (!slice || slice.recovered) break;
+      slice.stewardReview = {
+        verdict: event.verdict,
+        ...(event.summary !== undefined && { summary: event.summary }),
+        ...(event.questions?.length && { questions: [...event.questions] }),
+        at: event.ts,
+      };
+      break;
+    }
+    case "slice.steward.published": {
+      const slice = ownSlice(state, event.sliceId);
+      if (!slice || slice.recovered) break;
+      slice.stewardPublished = {
+        prNumber: event.prNumber,
+        url: event.url,
+        headSha: event.headSha,
+        headBranch: event.headBranch,
+        ...(event.baseBranch !== undefined && { baseBranch: event.baseBranch }),
+        ...(event.draft !== undefined && { draft: event.draft }),
+        ...(event.steeringHeld === true && { steeringHeld: true }),
+        at: event.ts,
       };
       break;
     }

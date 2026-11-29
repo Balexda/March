@@ -966,6 +966,170 @@ describe("discoverPrForSlice escalated-slice floor skip (#173)", () => {
   });
 });
 
+describe("discoverPrForSlice with a Steward-reported pull request", () => {
+  // The Steward reports the PR it opened (`slice.steward.published`); the
+  // observer carries it as `steward_published` and reads that PR by number.
+  const BRANCH = "feature/smithy/forge/x";
+  const state = () => ({ repo: { path: "/repo", owner_with_name: "octo/march" } });
+  const report = (over: Record<string, unknown> = {}) => ({
+    prNumber: 42, url: "https://github.com/octo/march/pull/42", headSha: "a".repeat(40), headBranch: BRANCH, ...over,
+  });
+  /** Each test gets its own slice id: settled reads are remembered per profile. */
+  let sliceSeq = 0;
+  const reported = (over: Record<string, unknown> = {}) => ({
+    id: `reported-${++sliceSeq}`, branch: "smithy/forge/x", stage: "implementing", steward_published: report(), ...over,
+  });
+
+  /** Routes gh for one open PR on `headRefName`; returns the GitHub calls made, in order. */
+  function routePr(options: { headRefName?: string; viewFails?: () => boolean; isCrossRepository?: boolean } = {}): string[] {
+    const calls: string[] = [];
+    routeExec((cmd, args) => {
+      if (cmd !== "gh") return cmd === "git" && args.includes("get-url") ? "https://github.com/octo/march.git\n" : "";
+      const headRefName = options.headRefName ?? BRANCH;
+      if (args.includes("list")) {
+        calls.push("list");
+        return JSON.stringify([{
+          number: 42, url: "https://github.com/octo/march/pull/42", state: "OPEN", headRefName,
+          title: "forge: x", createdAt: "2026-05-20T01:00:00Z", isCrossRepository: false,
+        }]);
+      }
+      if (args.includes("view")) {
+        calls.push("view:" + args[2]);
+        if (options.viewFails?.()) throw new Error("HTTP 502");
+        return JSON.stringify({
+          number: Number(args[2]), url: "https://github.com/octo/march/pull/" + args[2], state: "OPEN",
+          mergeable: "MERGEABLE", headRefName, title: "forge: x", author: { login: "me" }, statusCheckRollup: [],
+          ...(options.isCrossRepository !== undefined && { isCrossRepository: options.isCrossRepository }),
+        });
+      }
+      if (args.includes("graphql")) {
+        calls.push("threads");
+        return JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } });
+      }
+      return "";
+    });
+    return calls;
+  }
+
+  it("reads the reported PR by number: no session scrape, no branch listing, fewer GitHub calls", async () => {
+    const sessionOutput = vi.fn(async () => "PR: https://github.com/octo/march/pull/42");
+    const io = createSenseIo({ meta: meta(), castra: fakeCastra({ sessionOutput }) });
+
+    const byNumber = routePr();
+    const pr = await io.discoverPrForSlice(reported(), state(), "sess-1");
+    expect(pr).toMatchObject({ number: 42, head_branch: BRANCH, state: "OPEN" });
+    expect(byNumber).toEqual(["view:42", "threads"]);
+    expect(sessionOutput).not.toHaveBeenCalled();
+
+    // The same slice without a report: one listing more, before the same detail read.
+    const byBranch = routePr();
+    const noReport = createSenseIo({ meta: meta(), castra: fakeCastra({ sessionOutput: async () => "" }) });
+    await noReport.discoverPrForSlice(reported({ steward_published: undefined }), state(), "sess-1");
+    expect(byBranch).toEqual(["list", "view:42", "threads"]);
+    expect(byNumber.length).toBeLessThan(byBranch.length);
+  });
+
+  it("ignores a report whose head branch is not the slice's, at no extra GitHub call", async () => {
+    const calls = routePr();
+    const io = createSenseIo({ meta: meta(), castra: fakeCastra({ sessionOutput: async () => "" }) });
+    const slice = reported({ steward_published: report({ prNumber: 99, headBranch: "feature/someone-else" }) });
+    const pr = await io.discoverPrForSlice(slice, state(), "sess-1");
+    // PR #99 is never read; discovery by branch finds the slice's own PR as before.
+    expect(pr).toMatchObject({ number: 42 });
+    expect(calls).toEqual(["list", "view:42", "threads"]);
+  });
+
+  it.each([
+    ["a report without a usable number", { prNumber: 0 }],
+    ["a report without a head branch", { headBranch: "" }],
+  ])("falls back to discovery by branch for %s", async (_name, over) => {
+    const calls = routePr();
+    const io = createSenseIo({ meta: meta(), castra: fakeCastra({ sessionOutput: async () => "" }) });
+    await io.discoverPrForSlice(reported({ steward_published: report(over) }), state(), "sess-1");
+    expect(calls).toEqual(["list", "view:42", "threads"]);
+  });
+
+  it("never adopts a PR whose head differs from the report, and reads it by number only once", async () => {
+    // GitHub says PR #42's head is another branch than the Steward reported.
+    const calls = routePr({ headRefName: "feature/other" });
+    const slice = reported();
+    const io = () => createSenseIo({ meta: meta(), castra: fakeCastra({ sessionOutput: async () => "" }) });
+
+    expect(await io().discoverPrForSlice(slice, state(), "sess-1")).toBeNull();
+    expect(calls).toEqual(["view:42", "threads"]); // no branch listing on the same tick
+
+    // Later ticks (Herald rebuilds the bundle each tick) go back to discovery by
+    // branch and never read the mismatching number again.
+    calls.length = 0;
+    expect(await io().discoverPrForSlice(slice, state(), "sess-1")).toBeNull();
+    expect(await io().discoverPrForSlice(slice, state(), "sess-1")).toBeNull();
+    expect(calls).toEqual(["list", "list"]);
+  });
+
+  it("retries a failed by-number read on later ticks, then gives up to discovery by branch", async () => {
+    let failing = true;
+    const calls = routePr({ viewFails: () => failing });
+    const slice = reported();
+    const io = () => createSenseIo({ meta: meta(), castra: fakeCastra({ sessionOutput: async () => "" }) });
+
+    // Three ticks fail: one GitHub call each, and no branch listing beside it.
+    for (let tick = 0; tick < 3; tick++) expect(await io().discoverPrForSlice(slice, state(), "sess-1")).toBeNull();
+    expect(calls).toEqual(["view:42", "view:42", "view:42"]);
+
+    // From then on the report is set aside and discovery by branch runs.
+    calls.length = 0;
+    failing = false;
+    expect(await io().discoverPrForSlice(slice, state(), "sess-1")).toMatchObject({ number: 42 });
+    expect(calls).toEqual(["list", "view:42", "threads"]);
+  });
+
+  it("a read that fails once and then succeeds adopts the PR", async () => {
+    let failing = true;
+    const calls = routePr({ viewFails: () => failing });
+    const slice = reported();
+    const io = () => createSenseIo({ meta: meta(), castra: fakeCastra({ sessionOutput: async () => "" }) });
+    expect(await io().discoverPrForSlice(slice, state(), "sess-1")).toBeNull();
+    failing = false;
+    expect(await io().discoverPrForSlice(slice, state(), "sess-1")).toMatchObject({ number: 42 });
+    expect(calls).toEqual(["view:42", "view:42", "threads"]);
+  });
+
+  describe("on the Tessera path", () => {
+    const tessera = () => ({
+      issueGitHubToken: vi.fn(async () => ({ token: "ghs_test", identity: "march-bot", source: "tessera", expiresAt: "2099-01-01T00:00:00Z" })),
+    }) as any;
+
+    it("reads the reported PR by number instead of listing each branch variant", async () => {
+      const calls = routePr({ isCrossRepository: false });
+      const io = createSenseIo({ meta: meta(), castra: fakeCastra({ sessionOutput: async () => "" }), tessera: tessera() });
+      const pr = await io.discoverPrForSlice(reported(), state(), "sess-1");
+      expect(pr).toMatchObject({ number: 42, head_branch: BRANCH });
+      expect(calls).toEqual(["view:42", "threads"]);
+
+      // Without the report: one listing per branch variant, then the detail read.
+      calls.length = 0;
+      const noReport = createSenseIo({ meta: meta(), castra: fakeCastra({ sessionOutput: async () => "" }), tessera: tessera() });
+      await noReport.discoverPrForSlice(reported({ steward_published: undefined }), state(), "sess-1");
+      expect(calls).toEqual(["list", "list", "view:42", "threads"]);
+    });
+
+    it("ignores a report whose URL is in another repository", async () => {
+      const calls = routePr({ isCrossRepository: false });
+      const io = createSenseIo({ meta: meta(), castra: fakeCastra({ sessionOutput: async () => "" }), tessera: tessera() });
+      const slice = reported({ steward_published: report({ url: "https://github.com/fork/march/pull/42" }) });
+      await io.discoverPrForSlice(slice, state(), "sess-1");
+      expect(calls).toEqual(["list", "list", "view:42", "threads"]);
+    });
+
+    it("never adopts a reported PR that comes from a fork", async () => {
+      const calls = routePr({ isCrossRepository: true });
+      const io = createSenseIo({ meta: meta(), castra: fakeCastra({ sessionOutput: async () => "" }), tessera: tessera() });
+      expect(await io.discoverPrForSlice(reported(), state(), "sess-1")).toBeNull();
+      expect(calls).toEqual(["view:42"]);
+    });
+  });
+});
+
 describe("syncDefaultBranch (Herald-owned, via the raw bundle — #300)", () => {
   it("fetches/switches/pulls the known default branch and returns the result", async () => {
     const calls: string[][] = [];

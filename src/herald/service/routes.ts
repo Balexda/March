@@ -10,6 +10,7 @@ import { startHeraldSpan } from "../../observability/herald-trace.js";
 import {
   recordHeraldAdminEvent,
   recordStewardReport,
+  recordStewardResult,
   stewardReportClassification,
 } from "../../observability/herald-metrics.js";
 import { createCastraClientFromEnv } from "../../castra/client.js";
@@ -22,7 +23,12 @@ import type { ProfileStore } from "../profiles/store.js";
 import { projectReviewStates } from "./state-projection.js";
 import { buildInfo } from "../../shared/build-info.js";
 import type { AppendAttribution, EventStore } from "./store.js";
-import { emptySystemState, REVIEW_BACKOFF_CAUSES, REVIEW_REQUEST_REASONS, type AppendEventInput, type EventType, type OperatorSliceAction } from "../events.js";
+import {
+  emptySystemState, REVIEW_BACKOFF_CAUSES, REVIEW_REQUEST_REASONS, STEWARD_QUESTION_CHARS, STEWARD_QUESTION_LIMIT,
+  STEWARD_REVIEW_VERDICTS, STEWARD_SUMMARY_CHARS, type AppendEventInput, type EventType, type OperatorSliceAction,
+  type SliceState, type StewardReviewVerdict,
+} from "../events.js";
+import { NEEDS_STEERING_LABEL } from "../../shared/steering.js";
 
 /** Snapshot of the server's last observe tick, surfaced on `/status`. */
 export interface ObserveStatus {
@@ -102,6 +108,8 @@ const EVENT_TYPES: ReadonlySet<EventType> = new Set<EventType>([
   "slice.recovery.requested",
   "steward.relaunched",
   "slice.escalated",
+  "slice.steward.review",
+  "slice.steward.published",
   "slice.requeue.requested",
   "slice.requeue.refused",
   "retry.counted",
@@ -127,6 +135,8 @@ const SLICE_TYPES: ReadonlySet<string> = new Set([
   "slice.recovery.requested",
   "steward.relaunched",
   "slice.escalated",
+  "slice.steward.review",
+  "slice.steward.published",
   "slice.requeue.requested",
   "slice.requeue.refused",
   "slice.merge.requested",
@@ -180,6 +190,103 @@ function parseAttribution(raw: unknown): { attribution?: AppendAttribution } | {
   const nt = typeof note === "string" ? note.trim() : "";
   if (!op && !nt) return {};
   return { attribution: { ...(op ? { operator: op } : {}), ...(nt ? { note: nt } : {}) } };
+}
+
+type Parsed<T> = { readonly value: T } | { readonly error: string };
+
+/** The fields of a `slice.steward.review`, trimmed. */
+export interface StewardReviewFields {
+  verdict: StewardReviewVerdict;
+  summary?: string;
+  questions?: string[];
+}
+
+/** The fields of a `slice.steward.published`, with `headSha` in lowercase. */
+export interface StewardPublishedFields {
+  prNumber: number;
+  url: string;
+  headSha: string;
+  headBranch: string;
+  baseBranch?: string;
+  draft?: boolean;
+  steeringHeld?: boolean;
+}
+
+/**
+ * The one definition of a valid review result. `POST /steward-report/review`
+ * and the `slice.steward.review` case of {@link validateEvent} both use it.
+ */
+export function parseStewardReview(body: Record<string, unknown>): Parsed<StewardReviewFields> {
+  const verdict = STEWARD_REVIEW_VERDICTS.find((value) => value === body.verdict);
+  if (!verdict) return { error: `A review result requires verdict ${STEWARD_REVIEW_VERDICTS.join("|")}.` };
+  const questions = body.questions ?? [];
+  if (!Array.isArray(questions) || questions.length > STEWARD_QUESTION_LIMIT ||
+    questions.some((question) => typeof question !== "string" || question.trim().length === 0 ||
+      question.length > STEWARD_QUESTION_CHARS)) {
+    return { error: `questions must be at most ${STEWARD_QUESTION_LIMIT} non-empty strings of at most ${STEWARD_QUESTION_CHARS} characters.` };
+  }
+  if (verdict === "steering" && questions.length === 0) {
+    return { error: "A steering verdict requires at least one question." };
+  }
+  if (body.summary !== undefined && (typeof body.summary !== "string" || body.summary.length > STEWARD_SUMMARY_CHARS)) {
+    return { error: `summary must be a string of at most ${STEWARD_SUMMARY_CHARS} characters.` };
+  }
+  const summary = typeof body.summary === "string" ? body.summary.trim() : "";
+  if (verdict === "failed" && !summary) {
+    return { error: "A failed verdict requires a summary of what must be corrected." };
+  }
+  return {
+    value: {
+      verdict,
+      ...(summary && { summary }),
+      ...(questions.length > 0 && { questions: questions.map((question: string) => question.trim()) }),
+    },
+  };
+}
+
+/**
+ * The one definition of a valid published result. `POST
+ * /steward-report/published` and the `slice.steward.published` case of
+ * {@link validateEvent} both use it. The route derives `steeringHeld` itself
+ * and ignores the parsed one; an event appended directly may carry it.
+ */
+export function parseStewardPublished(body: Record<string, unknown>): Parsed<StewardPublishedFields> {
+  const { prNumber, url, headSha, headBranch, baseBranch, draft, steeringHeld } = body;
+  const pullUrl = typeof url === "string" ? /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)$/.exec(url) : null;
+  if (typeof prNumber !== "number" || !Number.isSafeInteger(prNumber) || prNumber <= 0 ||
+    typeof url !== "string" || !pullUrl || Number(pullUrl[1]) !== prNumber) {
+    return { error: "A published result requires a positive prNumber and the matching https://github.com/<owner>/<repo>/pull/<number> url." };
+  }
+  if (typeof headSha !== "string" || !/^[0-9a-f]{40}$/i.test(headSha)) {
+    return { error: "A published result requires headSha, the 40-character commit the pull request head points at." };
+  }
+  const branchName = (value: unknown): value is string =>
+    typeof value === "string" && value.length > 0 && value.length <= 255 && !/[\u0000- \u007f]/.test(value);
+  if (!branchName(headBranch) || (baseBranch !== undefined && !branchName(baseBranch))) {
+    return { error: "A published result requires headBranch, and baseBranch when given, as branch names." };
+  }
+  if (draft !== undefined && typeof draft !== "boolean") return { error: "draft must be a boolean." };
+  if (steeringHeld !== undefined && typeof steeringHeld !== "boolean") {
+    return { error: "steeringHeld must be a boolean." };
+  }
+  return {
+    value: {
+      prNumber,
+      url,
+      headSha: headSha.toLowerCase(),
+      headBranch,
+      ...(baseBranch !== undefined && { baseBranch }),
+      ...(draft !== undefined && { draft }),
+      ...(steeringHeld !== undefined && { steeringHeld }),
+    },
+  };
+}
+
+/** Why Herald refuses a published result whose steering hold is not in place. */
+function steeringNotHeld(prNumber: number): string {
+  return `The review verdict for this slice is steering, so pull request #${prNumber} must be a draft that carries the ` +
+    `${NEEDS_STEERING_LABEL} label before it is reported. Convert it with \`gh pr ready ${prNumber} --undo\`, add the label with ` +
+    `\`gh pr edit ${prNumber} --add-label ${NEEDS_STEERING_LABEL}\`, then run \`march steward report published\` again.`;
 }
 
 function isUtcTimestamp(value: unknown): value is string {
@@ -394,6 +501,14 @@ export function validateEvent(rawBody: Record<string, unknown>): EventValidation
       return { ok: false, error: "invalid review request PR, reviewer, headSha, UTC timestamp or reason." };
     }
   }
+  // The typed Steward results follow the same payload rules as the
+  // `/steward-report/*` routes, and are stored in the same normalized form.
+  if (type === "slice.steward.review" || type === "slice.steward.published") {
+    const parsed = type === "slice.steward.review" ? parseStewardReview(body) : parseStewardPublished(body);
+    if ("error" in parsed) return { ok: false, error: `event "${type}": ${parsed.error}` };
+    for (const key of ["summary", "questions", "baseBranch", "draft", "steeringHeld"]) delete body[key];
+    Object.assign(body, parsed.value);
+  }
   return {
     ok: true,
     input: { ...(body as object), source: "legate" } as AppendEventInput,
@@ -552,6 +667,109 @@ export async function registerRoutes(
         typeof status === "string" ? status : undefined,
       ),
     });
+    reply.code(201);
+    return event;
+  });
+
+  // Typed results from a steward skill (`march steward report review|published`).
+  // The skill sends them itself, so nothing is inferred from the Steward's
+  // prose. Herald validates and records; the Legate acts on the fold. A report
+  // the fold cannot place is refused, not recorded, so the skill sees it fail.
+  const stewardResultTarget = (body: Record<string, unknown>):
+    { profile: string; sliceId: string; slice: SliceState } | { status: number; error: string } => {
+    const profile = typeof body.profile === "string" ? body.profile : "";
+    const sliceId = typeof body.sliceId === "string" ? body.sliceId : "";
+    if (profile.length === 0 || sliceId.length === 0) {
+      return { status: 400, error: "A steward result requires non-empty profile and sliceId." };
+    }
+    const slices = store.projectionFor(profile).slices;
+    const slice = Object.hasOwn(slices, sliceId) ? slices[sliceId] : undefined;
+    if (!slice) return { status: 404, error: `No slice "${sliceId.slice(0, 200)}" in profile "${profile.slice(0, 100)}".` };
+    if (slice.recovered) return { status: 409, error: "The slice was recovered. This result no longer applies to it." };
+    return { profile, sliceId, slice };
+  };
+
+  app.post("/steward-report/review", async (request, reply) => {
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const target = stewardResultTarget(body);
+    if ("error" in target) {
+      reply.code(target.status);
+      return { error: target.error };
+    }
+    const parsed = parseStewardReview(body);
+    if ("error" in parsed) {
+      reply.code(400);
+      return { error: parsed.error };
+    }
+    const { verdict } = parsed.value;
+    const event = store.append({
+      type: "slice.steward.review",
+      source: "legate",
+      profile: target.profile,
+      sliceId: target.sliceId,
+      ...parsed.value,
+    } as AppendEventInput);
+    recordStewardResult({ profile: target.profile, kind: "review", outcome: verdict });
+    // A verdict the Steward could not resolve is the errored leg of the slice's trace.
+    startHeraldSpan({
+      name: "herald.steward.review",
+      dispatchKey: target.sliceId,
+      attributes: { "march.steward.verdict": verdict },
+    }).end({ error: verdict === "failed" });
+    reply.code(201);
+    return event;
+  });
+
+  app.post("/steward-report/published", async (request, reply) => {
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const target = stewardResultTarget(body);
+    if ("error" in target) {
+      reply.code(target.status);
+      return { error: target.error };
+    }
+    const parsed = parseStewardPublished(body);
+    if ("error" in parsed) {
+      reply.code(400);
+      return { error: parsed.error };
+    }
+    if (body.needsSteering !== undefined && typeof body.needsSteering !== "boolean") {
+      reply.code(400);
+      return { error: "needsSteering must be a boolean." };
+    }
+    // The Steward never states `steeringHeld`; Herald derives it below.
+    const pull = { ...parsed.value };
+    delete pull.steeringHeld;
+    const spanAttributes = {
+      "march.pr_number": pull.prNumber, "march.commit_sha": pull.headSha, "march.branch": pull.headBranch,
+    };
+    // A steering verdict means the pull request must not merge until a human
+    // answers. The hold is a draft carrying the steering label, and nothing
+    // else checks the Steward put it there, so refuse the report until it has.
+    // Once a held report is on the fold the label alone decides: a later
+    // report, after the human answered and the label came off, is accepted.
+    const steering = target.slice.stewardReview?.verdict === "steering";
+    const held = steering &&
+      (target.slice.stewardPublished?.steeringHeld === true || (pull.draft === true && body.needsSteering === true));
+    if (steering && !held) {
+      recordStewardResult({ profile: target.profile, kind: "published", outcome: "refused" });
+      startHeraldSpan({
+        name: "herald.steward.published",
+        dispatchKey: target.sliceId,
+        attributes: { ...spanAttributes, "march.steward.verdict": "steering" },
+      }).end({ error: true });
+      reply.code(409);
+      return { error: steeringNotHeld(pull.prNumber) };
+    }
+    const event = store.append({
+      type: "slice.steward.published",
+      source: "legate",
+      profile: target.profile,
+      sliceId: target.sliceId,
+      ...pull,
+      ...(held && { steeringHeld: true }),
+    } as AppendEventInput);
+    recordStewardResult({ profile: target.profile, kind: "published", outcome: "published" });
+    startHeraldSpan({ name: "herald.steward.published", dispatchKey: target.sliceId, attributes: spanAttributes }).end();
     reply.code(201);
     return event;
   });

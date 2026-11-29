@@ -8,7 +8,8 @@ import { dropSession, ensureRetryCounts } from "../state/mutations.js";
 
 /**
  * Ghost-steward cleanup: a worker session whose worktree isn't tracked by any
- * non-terminal slice (and is old enough to not be a just-launched race) is an
+ * slice that still owns its Steward (see {@link ownsSteward}; and is old enough
+ * to not be a just-launched race) is an
  * orphan — request Brood teardown. assess() is pure; apply() tears down via
  * Brood (the authority), deferring rather than blindly removing if Brood can't
  * confirm.
@@ -26,6 +27,23 @@ import { dropSession, ensureRetryCounts } from "../state/mutations.js";
 
 const MIN_GHOST_AGE_MS = 5 * 60 * 1000;
 
+/**
+ * Escalations that wait on the Steward itself: a human answers or corrects the
+ * work in its session, and the Steward's next report releases the hold.
+ */
+const STEWARD_HOLD_REASONS: ReadonlySet<string> = new Set(["steward_review_failed", "steward_awaiting_input"]);
+
+/**
+ * Does this slice still own its Steward and worktree? Every non-terminal slice
+ * does. So does a slice escalated on a Steward hold before its pull request
+ * exists: the checkout then holds the only copy of the applied change and the
+ * Steward's corrections, and the hold can only be released from that session.
+ */
+export function ownsSteward(slice: any): boolean {
+  if (!isTerminalSlice(slice)) return true;
+  return slice.stage === "escalated" && !slice.pr?.number && STEWARD_HOLD_REASONS.has(slice.escalated_reason);
+}
+
 /** Retry-budget key tombstoning a session the legate has deferred to Brood. */
 const ghostCleanupKey = (sessionId: string): string => "ghost-cleanup:" + sessionId;
 
@@ -41,7 +59,7 @@ export function assess(state: LoopState): GhostDecision[] {
   const activeSessionIds = new Set<string>();
   for (const slice of Object.values(state.slices) as any[]) {
     if (!slice || typeof slice !== "object") continue;
-    if (isTerminalSlice(slice)) continue;
+    if (!ownsSteward(slice)) continue;
     const sessId = slice.worker_session_id;
     if (typeof sessId === "string" && sessId.length > 0) activeSessionIds.add(sessId);
     const br = typeof slice.branch === "string" ? slice.branch : "";

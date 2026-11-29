@@ -22,6 +22,11 @@ import {
   type LoopMetricsSnapshot,
   type LoopTickActivity,
 } from "../../observability/loop-metrics.js";
+import { STEWARD_REVIEW_VERDICTS } from "../../herald/events.js";
+import { RELAUNCH_PHASES } from "./handlers/relaunch.js";
+
+/** Babysit actions whose `legate.babysit` span is errored. */
+const ERRORED_BABYSIT_ACTIONS: ReadonlySet<unknown> = new Set(["steward-review-failed", "steward-publish-failed"]);
 
 export type LoopSpanEmitter = typeof defaultEmitLoopSpan;
 export type LoopLogEmitter = typeof defaultEmitLoopLog;
@@ -164,7 +169,17 @@ export function emitActionEventSpan(event: any, emit: LoopSpanEmitter = defaultE
     // errored root span so the dispatch still surfaces — as a failed trace.
     emit({ name: "legate.dispatch", traceKey: sliceId, root: true, error: true, attributes: { "march.slice_id": sliceId, "march.action": "dispatch", "march.dispatch_mode": "spawn", "march.error": event.error || "dispatch launch failed" } });
   } else if (event.kind === "babysit_action") {
-    emit({ name: "legate.babysit", traceKey: sliceId, root: false, attributes: { "march.slice_id": sliceId, "march.action": event.action || "", "march.pr_number": event.pr_number || "" } });
+    // A failed Steward review and an undelivered publish prompt are the errored
+    // legs of the slice's publication; every other babysit action is a plain span.
+    const verdict = STEWARD_REVIEW_VERDICTS.find((value) => value === event.verdict);
+    emit({
+      name: "legate.babysit", traceKey: sliceId, root: false,
+      ...(ERRORED_BABYSIT_ACTIONS.has(event.action) && { error: true }),
+      attributes: {
+        "march.slice_id": sliceId, "march.action": event.action || "", "march.pr_number": event.pr_number || "",
+        ...(verdict && { "march.steward.verdict": verdict }),
+      },
+    });
   } else if (event.kind === "review_request") {
     emit({
       name: "legate.review.request",
@@ -222,6 +237,9 @@ export function emitActionEventSpan(event: any, emit: LoopSpanEmitter = defaultE
     // dispatch, so it nests under that same deterministic parent. relaunch-failed
     // marks the span errored.
     const failed = typeof event.action === "string" && event.action.endsWith("-failed");
+    // What the Steward was re-attached to: an adopted pull request (`pr`), or a
+    // slice with none yet (`review`, `publish`, `adopt`). Bounded vocabulary.
+    const phase = RELAUNCH_PHASES.find((value) => value === event.phase);
     emit({
       name: "legate.relaunch",
       traceKey: sliceId,
@@ -231,6 +249,7 @@ export function emitActionEventSpan(event: any, emit: LoopSpanEmitter = defaultE
         "march.slice_id": sliceId,
         "march.action": event.action || "",
         ...(event.session_id ? { "march.session_id": String(event.session_id) } : {}),
+        ...(phase && { "march.relaunch.phase": phase }),
       },
     });
   }

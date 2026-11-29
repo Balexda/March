@@ -17,6 +17,8 @@ import {
   stewardPluginDir,
   STEWARD_PLUGIN_NAME,
 } from "./steward-skills.js";
+import { STEWARD_REVIEW_VERDICTS } from "../herald/events.js";
+import { NEEDS_STEERING_LABEL, NEEDS_STEERING_LABEL_SPEC } from "../shared/steering.js";
 
 const prevOverride = process.env.MARCH_STEWARD_SKILLS_DIR;
 
@@ -67,6 +69,37 @@ describe("ensureStewardSkills", () => {
     expect(fs.existsSync(skillPath)).toBe(true);
 
     await fsp.rm(root, { recursive: true, force: true });
+  });
+
+  it("ships the review and publish skills with the commands that report to Herald", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "steward-skills-"));
+    process.env.MARCH_STEWARD_SKILLS_DIR = root;
+    try {
+      await ensureStewardSkills();
+      const skill = (name: string) => fsp.readFile(path.join(root, "plugin", "skills", name, "SKILL.md"), "utf-8");
+
+      const review = await skill("steward-review");
+      expect(review).toContain("name: steward-review");
+      expect(review).toContain("march steward report review --verdict");
+      for (const verdict of STEWARD_REVIEW_VERDICTS) expect(review).toContain(`\`${verdict}\``);
+      // The review ends at the verdict: publication is a separate, later request.
+      expect(review).toContain("Do not commit,\npush or open a pull request in this turn.");
+      expect(review).not.toMatch(/gh pr create|git push|git commit/);
+
+      const publish = await skill("steward-pr");
+      expect(publish).toContain("name: steward-pr");
+      for (const step of ["git commit -m", "git push -u origin", "gh pr create --title", "march steward report published", "PR: <url>"]) {
+        expect(publish).toContain(step);
+      }
+      expect(publish).toContain("`<verb>: <concise goal>`");
+      expect(publish).toContain(NEEDS_STEERING_LABEL);
+      expect(publish).toContain(`--color ${NEEDS_STEERING_LABEL_SPEC.color}`);
+      expect(publish).toContain(NEEDS_STEERING_LABEL_SPEC.description);
+      // Neither skill speaks the retired receipt or marker protocol.
+      for (const body of [review, publish]) expect(body).not.toMatch(/PR-TITLE:|PR-BODY-BEGIN|REVIEW <receipt|STEERING:/);
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
   });
 
   it("provisions the self-report hook + a settings.json that wires it (#371)", async () => {

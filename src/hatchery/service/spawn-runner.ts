@@ -1,5 +1,4 @@
 import { IntegrationOutcomeError, workerIntegrationError } from "../integration-outcome.js";
-import { IntegrationPublicationError } from "../integration-publisher.js";
 import { Worker, parentPort } from "node:worker_threads";
 import { getBackend } from "../../spawn/backends.js";
 import { initOtel } from "../../observability/otel.js";
@@ -90,12 +89,10 @@ export function runSpawnInWorker(
         if (message.integrationOutcome) {
           reject(carry(new IntegrationOutcomeError(message.integrationOutcome, message.agentFailureReason).withDetails({
             ...(message.application && { application: message.application }),
-            ...(message.publication && { publication: message.publication }),
           })));
         }
         else if (request.stewardDeadline) fail(carry(new Error(message.error)));
         else if (message.application) reject(carry(new StewardApplyError(message.application, false)));
-        else if (message.publication) reject(carry(new IntegrationPublicationError(message.publication)));
         else reject(new HatcherySpawnError(message.error, launchFailure));
       });
     });
@@ -151,7 +148,6 @@ export async function runSpawnWorkerBody(data: SpawnWorkerData): Promise<void> {
       ...(err instanceof IntegrationOutcomeError ? { integrationOutcome: err.outcome, agentFailureReason: err.agentFailureReason } : {}),
       error: err instanceof Error ? err.message : String(err),
       ...(err instanceof IntegrationOutcomeError ? err.details : {}),
-      ...(err instanceof IntegrationPublicationError ? { publication: err.publication } : {}),
       ...(err instanceof StewardApplyError ? { application: err.application } : {}),
       ...(launchFailureOf(err) ? { launchFailure: launchFailureOf(err) } : {}),
     };

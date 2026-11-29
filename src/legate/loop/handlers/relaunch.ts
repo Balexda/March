@@ -4,6 +4,10 @@ import path from "node:path";
 import type { HandlerContext, HandlerResult, LoopState } from "../state/types.js";
 import { emptyHandlerResult } from "../state/types.js";
 import { isWorkerSession, managerWorkspace } from "../pure/session.js";
+import { awaitingSuccessfulIntegration } from "../pure/slice.js";
+import { actionCommandLine } from "../pure/dispatch-id.js";
+import type { StewardReviewVerdict } from "../../../herald/events.js";
+import { PUBLISHABLE_VERDICTS, publishMessage } from "./babysit.js";
 import { execText } from "../clients/exec.js";
 import { unescalate } from "../steps/unescalate.js";
 import { dropSession } from "../state/mutations.js";
@@ -86,6 +90,21 @@ import {
  * worktree, then re-attaches a fresh steward as usual. `error` sessions keep
  * their own path (castra-recover → babysit escalation → recovery ladder).
  *
+ * NO PULL REQUEST YET. The Steward reviews the applied change and then opens the
+ * pull request, so a slice is `implementing` with no pull request for that whole
+ * time. A Steward that dies in it would otherwise strand the slice: babysit acts
+ * only on a slice with a live worker. The automatic path therefore also
+ * re-attaches a Steward to an `implementing` slice with no adopted pull request,
+ * in one of three {@link RelaunchPhase phases} read from the fold: `review` (no
+ * verdict recorded: review the change again), `publish` (an approving verdict:
+ * open the pull request) and `adopt` (a pull request was reported or observed:
+ * stand by, as for an adopted one). A `failed` verdict is babysit's hold and is
+ * left alone. The `review` and `publish` phases need the EXISTING checkout,
+ * because it holds the only copy of the applied change: a missing worktree is
+ * never recreated for them. That attempt fails, backs off like any other, and
+ * raises one operator request. The operator ladder and an operator relaunch
+ * keep their rules for a slice with no pull request (fresh dispatch; refused).
+ *
  * Brood reconciliation AT THE SOURCE (#308): a relaunch mints a NEW session id
  * (the prior one vanished) and may land on a NEW worktree, but it only used to
  * rewrite the legate's in-memory pointer — Brood was never told. So the prior
@@ -162,8 +181,35 @@ export const RELAUNCH_DOMAIN: RetryDomain = {
   backoffField: "relaunch_backoff_until",
 };
 
+/**
+ * What a relaunched Steward is attached to. `pr`: the slice's adopted pull
+ * request. The other three are an `implementing` slice with no adopted pull
+ * request: `review` (no review verdict is recorded), `publish` (an approving
+ * verdict is recorded and no pull request was reported) and `adopt` (the Steward
+ * reported a pull request, or Herald observed one, that babysit has yet to
+ * adopt). Low-cardinality: it is the `march.relaunch.phase` span attribute.
+ */
+export const RELAUNCH_PHASES = ["pr", "review", "publish", "adopt"] as const;
+export type RelaunchPhase = (typeof RELAUNCH_PHASES)[number];
+
+/** The recorded review a `publish` relaunch asks the new Steward to act on. */
+export interface RelaunchReview {
+  readonly at: string;
+  readonly verdict: StewardReviewVerdict;
+  readonly summary?: string;
+  readonly questions?: readonly string[];
+}
+
 export interface RelaunchDecision {
   readonly sliceId: string;
+  readonly phase: RelaunchPhase;
+  /** publish only: the review whose verdict the publish prompt answers. */
+  readonly review?: RelaunchReview;
+  /** review and publish: what the slice record says produced the change. */
+  readonly commandLine?: string;
+  readonly artifactPath?: string;
+  readonly spawnId?: string;
+  readonly backend?: string;
   readonly bareBranch: string;
   readonly featureBranch: string;
   readonly expectedDirName: string;
@@ -237,26 +283,153 @@ function stewardResumeMessage(d: RelaunchDecision): string {
   ].join("\n");
 }
 
+/** What the slice record says produced the change, for a Steward that starts
+ *  with none of the previous session's context. Lines for known facts only. */
+function provenanceLines(d: RelaunchDecision): string[] {
+  return [
+    "Slice: " + d.sliceId,
+    "Branch: " + d.featureBranch,
+    "Checkout: " + d.worktreePath,
+    ...(d.commandLine ? ["Smithy command: " + d.commandLine] : []),
+    ...(d.artifactPath ? ["Artifact: " + d.artifactPath] : []),
+    ...(d.spawnId ? ["Spawn: " + d.spawnId + (d.backend ? " (" + d.backend + ")" : "")] : []),
+  ];
+}
+
+const EMPTY_CHECKOUT_LINE =
+  "The change is in the checkout named above; work there. If it holds no change for this slice (nothing staged "
+  + "and no commit ahead of the base branch), the change is lost: do not go on, escalate with the NEED line below.";
+
+/** `review` phase: the previous Steward ended before it reported a verdict. Ends
+ *  with the same contract as babysit's stranded-review nudge. */
+function reviewResumeMessage(d: RelaunchDecision): string {
+  return [
+    "[STEWARD RESUME] You are the re-launched March Steward for a slice whose review was not finished.",
+    ...provenanceLines(d),
+    "",
+    "The previous Steward session for this slice ended before it reported a review verdict. Hatchery applied",
+    "a worker's change to this checkout. It may be staged, or partly committed by the previous session.",
+    "Nothing has been pushed and no pull request is open.",
+    "",
+    "Use the march-steward:steward-review skill: review the applied change against the command and its",
+    "artifact, run the smallest meaningful verification, correct what you can, then report the verdict:",
+    "  march steward report review --verdict <passed|unavailable|failed|steering>",
+    "Do not push or open a pull request in this turn. The loop asks you to open it once it has the verdict.",
+    EMPTY_CHECKOUT_LINE,
+    "",
+    "End your turn only after the report succeeds, with 'REVIEW: <verdict>' on the final line, or escalate",
+    "with 'NEED: <summary> -- <next action>'.",
+  ].join("\n");
+}
+
+/** `publish` phase: the verdict is recorded, the pull request is not open. The
+ *  new Steward did not do the review, so it gets what the fold recorded of it,
+ *  then babysit's own publish prompt. */
+function publishResumeMessage(d: RelaunchDecision, review: RelaunchReview): string {
+  return [
+    "[STEWARD RESUME] You are the re-launched March Steward for a slice that was reviewed and not published.",
+    ...provenanceLines(d),
+    "",
+    "The previous Steward session reviewed the change in this checkout and recorded the verdict '" + review.verdict + "'.",
+    "It ended before the pull request was opened. You do not have its notes: read 'git status', 'git diff --cached'",
+    "and 'git log' to see the change and any correction it made. Part of the work may already be done (a commit,",
+    "a push, even the pull request): check before you repeat a step.",
+    ...(review.summary ? ["Its review summary: " + review.summary] : []),
+    ...(review.questions?.length ? ["Its steering questions:", ...review.questions.map((question) => "  - " + question)] : []),
+    EMPTY_CHECKOUT_LINE,
+    "",
+    publishMessage(review.verdict),
+  ].join("\n");
+}
+
+/** The first prompt a relaunched Steward gets, by phase. */
+export function relaunchPrompt(d: RelaunchDecision): string {
+  if (d.phase === "review") return reviewResumeMessage(d);
+  if (d.phase === "publish" && d.review) return publishResumeMessage(d, d.review);
+  return stewardResumeMessage(d);
+}
+
+/** How a slice with no adopted pull request gets its Steward back. */
+interface NoPrTarget {
+  readonly phase: Exclude<RelaunchPhase, "pr">;
+  readonly prNumber: number;
+  readonly prUrl: string;
+  readonly review?: RelaunchReview;
+}
+
+/**
+ * Pure: the phase for an `implementing` slice with no adopted pull request, or
+ * undefined when relaunch must leave it alone. `liveWorktrees` are the
+ * checkouts live worker sessions sit on: a slice that lost track of its session
+ * id must not get a second Steward in a checkout one is still working in.
+ */
+function noPrTarget(state: LoopState, sliceId: string, slice: any, liveWorktrees: ReadonlySet<string>): NoPrTarget | undefined {
+  if (slice.stage !== "implementing") return undefined;
+  // The operator ladder sends a slice with no pull request to a fresh dispatch.
+  if (slice.recovery_rung !== undefined) return undefined;
+  // A Hatchery job, or a failed integration, still owns the slice.
+  if (awaitingSuccessfulIntegration(slice) || slice.resume_pending) return undefined;
+  // Only the recorded checkout is trusted: it holds the applied change.
+  const worktree = typeof slice.worktree_path === "string" ? slice.worktree_path : "";
+  if (worktree.length === 0 || liveWorktrees.has(worktree)) return undefined;
+  const ext = state.perSlice?.[sliceId] ?? {};
+  // A pull request exists: stand by for babysit to adopt it, as the PR path does.
+  const published = ext.stewardPublished;
+  if (published) return { phase: "adopt", prNumber: published.prNumber, prUrl: published.url };
+  const seen = ext.pr;
+  if (seen && !seen.skipped && !seen.error && seen.number) {
+    return { phase: "adopt", prNumber: seen.number, prUrl: seen.url || "(unknown)" };
+  }
+  const review = ext.stewardReview;
+  if (!review) return { phase: "review", prNumber: 0, prUrl: "" };
+  // A failed review is babysit's hold; a human corrects it.
+  if (!PUBLISHABLE_VERDICTS.has(review.verdict)) return undefined;
+  return {
+    phase: "publish",
+    prNumber: 0,
+    prUrl: "",
+    review: {
+      at: review.at,
+      verdict: review.verdict,
+      ...(review.summary ? { summary: review.summary } : {}),
+      ...(review.questions?.length ? { questions: [...review.questions] } : {}),
+    },
+  };
+}
+
 /** Shared per-candidate fields (everything but the mode-specific bits). */
 function baseDecision(
   sliceId: string,
   slice: any,
   attempt: number,
   repoPath: string,
+  noPr?: NoPrTarget,
 ): Omit<RelaunchDecision, "mode" | "unescalateStage" | "autoRateLimited" | "removeStaleSessionId"> {
   const { bareBranch, worktreePath } = managerWorkspace(slice, repoPath);
   const featureBranch = "feature/" + bareBranch;
   const expectedDirName = "feature-" + bareBranch.replace(/\//g, "-");
   const pr = slice.pr || {};
+  const needsProvenance = noPr?.phase === "review" || noPr?.phase === "publish";
+  const spawnId = typeof slice.hatchery?.spawn_id === "string" ? slice.hatchery.spawn_id : "";
+  const backend = typeof slice.hatchery?.backend === "string" ? slice.hatchery.backend : "";
   return {
     sliceId,
+    phase: noPr?.phase ?? "pr",
+    ...(noPr?.review ? { review: noPr.review } : {}),
+    ...(needsProvenance && typeof slice.command === "string" && slice.command.length > 0
+      ? { commandLine: actionCommandLine({ command: slice.command, arguments: slice.arguments }) }
+      : {}),
+    ...(needsProvenance && typeof slice.artifact_path === "string" && slice.artifact_path.length > 0
+      ? { artifactPath: slice.artifact_path }
+      : {}),
+    ...(needsProvenance && spawnId ? { spawnId, ...(backend ? { backend } : {}) } : {}),
     bareBranch,
     featureBranch,
     expectedDirName,
     worktreePath,
     launchTitle: slice.worker_title || "steward: " + sliceId,
-    prNumber: pr.number,
-    prUrl: pr.url || "(unknown)",
+    prNumber: noPr ? noPr.prNumber : pr.number,
+    prUrl: noPr ? noPr.prUrl : pr.url || "(unknown)",
     attempt,
     limit: RELAUNCH_LIMIT,
   };
@@ -277,11 +450,18 @@ export function assess(state: LoopState): RelaunchDecision[] {
   const recoverAttempts: Record<string, number> = state.raw?.castra_recover_attempts ?? {};
   const liveSessionIds = new Set<string>();
   const staleStoppedIds = new Set<string>();
+  // Checkouts a live worker session sits on (see noPrTarget).
+  const liveWorktrees = new Set<string>();
   for (const s of state.sessions) {
     if (!isWorkerSession(s, state.workerGroup) || typeof s?.id !== "string") continue;
     const budgetSpent = (recoverAttempts[s.id] ?? 0) >= MAX_RECOVER_ATTEMPTS;
-    if (s.status === "stopped" && budgetSpent && !s.recovery_pending) staleStoppedIds.add(s.id);
-    else liveSessionIds.add(s.id);
+    if (s.status === "stopped" && budgetSpent && !s.recovery_pending) {
+      staleStoppedIds.add(s.id);
+      continue;
+    }
+    liveSessionIds.add(s.id);
+    const sessionWorktree = s.worktree_path || s.worktreePath || s.path;
+    if (typeof sessionWorktree === "string" && sessionWorktree.length > 0) liveWorktrees.add(sessionWorktree);
   }
   const nowMs = parseMs(state.ts);
   // Slices with a pending operator recovery request this tick belong to the
@@ -311,6 +491,7 @@ export function assess(state: LoopState): RelaunchDecision[] {
     until: number;
     unescalateStage?: string;
     removeStaleSessionId?: string;
+    noPr?: NoPrTarget;
   }[] = [];
 
   for (const [sliceId, slice] of Object.entries(state.slices) as [string, any][]) {
@@ -319,7 +500,10 @@ export function assess(state: LoopState): RelaunchDecision[] {
     if (operatorOwned.has(sliceId)) continue; // an operator relaunch owns it this tick
     if (pendingCleanup.has(sliceId)) continue; // cleanup teardown still pending
     const pr = slice.pr || {};
-    if (!pr.number) continue; // relaunch re-attaches to an EXISTING PR
+    // Relaunch re-attaches to an EXISTING pull request, or to an `implementing`
+    // slice whose Steward died before it opened one (automatic path only).
+    const noPr = pr.number ? undefined : noPrTarget(state, sliceId, slice, liveWorktrees);
+    if (!pr.number && !noPr) continue;
     const rawBranch = typeof slice.branch === "string" ? slice.branch : "";
     if (rawBranch.length === 0) continue;
     // Only act when the steward is actually gone.
@@ -358,7 +542,8 @@ export function assess(state: LoopState): RelaunchDecision[] {
       // a steward to the preserved PR/worktree) is the non-destructive way back —
       // if the question still stands the fresh steward re-asks with a LIVE session,
       // which re-escalates and is once again held for the operator. Never nukes.
-      unescalateStage = "pr-open"; // it has a PR (checked above)
+      // It has a PR: a slice with none is relaunched only from `implementing`.
+      unescalateStage = "pr-open";
     } else {
       continue; // non-steward stages are not auto-recovered
     }
@@ -366,7 +551,7 @@ export function assess(state: LoopState): RelaunchDecision[] {
     // The pacer's "it's time" gate: the callback fires only once the slice is past
     // its backoff window (a candidate still cooling down is skipped).
     whenDue(state.raw, RELAUNCH_DOMAIN, sliceId, nowMs, (attempt, until) => {
-      autoCandidates.push({ sliceId, slice, attempt, until, unescalateStage, removeStaleSessionId });
+      autoCandidates.push({ sliceId, slice, attempt, until, unescalateStage, removeStaleSessionId, ...(noPr ? { noPr } : {}) });
     });
   }
 
@@ -376,7 +561,7 @@ export function assess(state: LoopState): RelaunchDecision[] {
   const autoRateLimited = autoCandidates.length > rate;
   const selected = autoCandidates.slice(0, rate);
   const auto: RelaunchDecision[] = selected.map((c) => ({
-    ...baseDecision(c.sliceId, c.slice, c.attempt, repoPath),
+    ...baseDecision(c.sliceId, c.slice, c.attempt, repoPath, c.noPr),
     mode: "auto",
     autoRateLimited,
     ...(c.unescalateStage ? { unescalateStage: c.unescalateStage } : {}),
@@ -405,6 +590,7 @@ function operatorDecisions(state: LoopState, repoPath: string): RelaunchDecision
     const refuse = (refusal: string) =>
       out.push({
         sliceId,
+        phase: "pr",
         bareBranch: "",
         featureBranch: "",
         expectedDirName: "",
@@ -462,6 +648,9 @@ async function reconcileBrood(
     /** Hatchery spawn id this steward belongs to (#308) — preserved as the new
      *  row's parentId so terminal teardown resolves & archives the spawn group. */
     parentSpawnId: string;
+    /** The prior checkout holds an applied change that is not pushed: retire the
+     *  prior row but never tear its worktree down, wherever the launch landed. */
+    keepPriorWorktree?: boolean;
   },
 ): Promise<string> {
   const notes: string[] = [];
@@ -498,7 +687,8 @@ async function reconcileBrood(
   // Reap the prior steward — only when it is a DISTINCT session on a DISTINCT
   // worktree (else the worktree-match teardown would reap the live one, #304).
   const distinctSession = ids.priorSessionId.length > 0 && ids.priorSessionId !== ids.newSessionId;
-  const distinctWorktree = ids.priorWorktree.length > 0 && ids.priorWorktree !== ids.liveWorktree;
+  const distinctWorktree =
+    !ids.keepPriorWorktree && ids.priorWorktree.length > 0 && ids.priorWorktree !== ids.liveWorktree;
   if (distinctSession && distinctWorktree) {
     try {
       const teardown = await ctx.broodTeardown(ids.priorSessionId, {
@@ -652,7 +842,7 @@ export async function apply(
             const detail = "removing the live steward " + prior + " failed: " + errMsg(err);
             recordFailure(d, detail);
             res.mutated = true;
-            res.actions.push({ action: "relaunch-failed", sliceId: d.sliceId, sessionId: prior, detail: "operator relaunch: " + detail });
+            res.actions.push({ action: "relaunch-failed", sliceId: d.sliceId, sessionId: prior, phase: d.phase, detail: "operator relaunch: " + detail });
             continue;
           }
         }
@@ -674,7 +864,41 @@ export async function apply(
         }
       }
 
+      // With no pull request the checkout holds the only copy of the applied
+      // change, so a missing one is never recreated: a fresh checkout of the
+      // branch would hand the Steward an empty change to review or publish.
+      const unpublished = d.phase === "review" || d.phase === "publish";
       if (!deps.worktreeExists(d.worktreePath)) {
+        if (unpublished) {
+          const detail =
+            "worktree " + d.worktreePath + " is gone, and with it the applied change that has no pull request yet (" +
+            d.phase + " phase, " + attemptLabel(d) + "); requeue the slice to run it again";
+          recordFailure(d, detail);
+          // Backoff keeps probing in case the checkout returns; the operator hears once.
+          if (!slice.relaunch_change_lost_at && ctx.requestJudgement) {
+            try {
+              const event = await ctx.requestJudgement({
+                ts: ctx.ts,
+                slice,
+                requestKey: "relaunch-change-lost:" + d.sliceId,
+                sliceId: d.sliceId,
+                sessionId: typeof slice.worker_session_id === "string" ? slice.worker_session_id : null,
+                reason: "steward-change-lost",
+                detail:
+                  "The Steward session for this slice is gone and so is its worktree (" + d.worktreePath + "). The " +
+                  "applied change was never pushed, so there is nothing to re-attach a Steward to. Requeue the slice " +
+                  "(march legate requeue " + d.sliceId + "); the spawn's patch is still in the Hatchery artifacts.",
+              });
+              if (event) res.requests.push(event);
+            } catch (err) {
+              ctx.log(`relaunch ${d.sliceId}: could not raise the change-lost request: ${errMsg(err)}`);
+            }
+          }
+          slice.relaunch_change_lost_at = slice.relaunch_change_lost_at || ctx.ts;
+          res.mutated = true;
+          res.actions.push({ action: "relaunch-failed", sliceId: d.sliceId, sessionId: null, phase: d.phase, detail });
+          continue;
+        }
         try {
           await deps.ensureWorktree(d.worktreePath, d.featureBranch, state.repoPath as string);
         } catch (err) {
@@ -683,7 +907,7 @@ export async function apply(
             " (" + attemptLabel(d) + "): " + errMsg(err);
           recordFailure(d, detail);
           res.mutated = true;
-          res.actions.push({ action: "relaunch-failed", sliceId: d.sliceId, sessionId: null, detail });
+          res.actions.push({ action: "relaunch-failed", sliceId: d.sliceId, sessionId: null, phase: d.phase, detail });
           continue;
         }
       }
@@ -743,21 +967,25 @@ export async function apply(
         const detail = "castra launch failed (" + attemptLabel(d) + "): " + errMsg(err) + (staleNote ? "; " + staleNote : "");
         recordFailure(d, detail);
         res.mutated = true;
-        res.actions.push({ action: "relaunch-failed", sliceId: d.sliceId, sessionId: null, detail });
+        res.actions.push({ action: "relaunch-failed", sliceId: d.sliceId, sessionId: null, phase: d.phase, detail });
         continue;
       }
       if (!newSessionId) {
         const detail = "castra launch returned no identifiable new session (" + attemptLabel(d) + ")";
         recordFailure(d, detail);
         res.mutated = true;
-        res.actions.push({ action: "relaunch-failed", sliceId: d.sliceId, sessionId: null, detail });
+        res.actions.push({ action: "relaunch-failed", sliceId: d.sliceId, sessionId: null, phase: d.phase, detail });
         continue;
       }
 
+      let promptSent = false;
       try {
-        await ctx.castra.sendPrompt({ profile: ctx.meta.profile, sessionId: newSessionId, prompt: stewardResumeMessage(d), traceKey: d.sliceId } as any);
+        await ctx.castra.sendPrompt({ profile: ctx.meta.profile, sessionId: newSessionId, prompt: relaunchPrompt(d), traceKey: d.sliceId } as any);
+        promptSent = true;
       } catch {
-        // Best-effort: session is alive; future babysit messages will still reach it.
+        // Best-effort: the session is alive, and babysit reaches it next. For a
+        // slice with no pull request that is its publish prompt (the markers
+        // below stay unset) or its stranded-review nudge.
       }
 
       // #308: register the LIVE steward with Brood and reap the prior one's record
@@ -769,14 +997,34 @@ export async function apply(
         priorSessionId,
         priorWorktree,
         parentSpawnId,
+        ...(unpublished ? { keepPriorWorktree: true } : {}),
       });
 
       slice.worker_session_id = newSessionId;
       rebound = true;
       slice.worker_title = d.launchTitle;
       slice.worktree_path = liveWorktree;
+      delete slice.relaunch_change_lost_at;
+      if (unpublished) {
+        // A new session starts the phase again: babysit's stranded watchdog and
+        // its nudge count run from this relaunch, not from the first handoff.
+        slice.implementing_started_at = ctx.ts;
+        delete slice.steward_nudge_sent_at;
+        delete slice.steward_nudge_count;
+        delete slice.steward_stranded_escalated_at;
+      }
+      if (d.phase === "publish" && d.review && promptSent) {
+        // What babysit's `steward-publish` records, so it does not send a second
+        // publish prompt for this review and times the publish phase from now.
+        delete slice.steward_publish_send_failed_for;
+        slice.steward_publish_review_at = d.review.at;
+        slice.steward_publish_sent_at = ctx.ts;
+        slice.last_processor_action = "steward-publish";
+        slice.last_processor_action_key = "steward-publish:" + d.review.at;
+        slice.last_processor_action_at = ctx.ts;
+      }
       slice.last_action = ctx.ts;
-      slice.last_action_note = "Re-launched steward for PR #" + d.prNumber + " (" + attemptLabel(d) + "); new session " + newSessionId;
+      slice.last_action_note = "Re-launched steward for " + attachedTo(d) + " (" + attemptLabel(d) + "); new session " + newSessionId;
       // Record the LIVE worktree (the launch-reported path, which may be a fresh
       // agent-deck hash) so the fold keeps it durably — a cold-start rebuild then
       // re-attaches to the real worktree instead of re-guessing a colliding one
@@ -800,13 +1048,20 @@ export async function apply(
       // promptly (its first backoff is short again).
       if (d.mode === "auto") clearBackoff(state.raw, RELAUNCH_DOMAIN, d.sliceId);
       res.mutated = true;
+      // A launch that lands on another checkout cannot see the applied change.
+      const movedNote =
+        unpublished && liveWorktree !== d.worktreePath
+          ? "launched in " + liveWorktree + " but the applied change is in " + d.worktreePath
+          : "";
       res.actions.push({
         action: "relaunch-steward",
         sliceId: d.sliceId,
         sessionId: newSessionId,
+        phase: d.phase,
         detail:
-          "re-attached opus steward to PR #" + d.prNumber + " on " + d.featureBranch +
-          " (" + attemptLabel(d) + ")" + (staleNote ? "; " + staleNote : "") + (reconcileNote ? "; " + reconcileNote : ""),
+          "re-attached opus steward to " + attachedTo(d) + " on " + d.featureBranch +
+          " (" + attemptLabel(d) + ")" + (unpublished && !promptSent ? "; resume prompt not delivered" : "") +
+          (movedNote ? "; " + movedNote : "") + (staleNote ? "; " + staleNote : "") + (reconcileNote ? "; " + reconcileNote : ""),
       });
     } finally {
       delete slice.relaunch_in_progress;
@@ -833,6 +1088,13 @@ export async function apply(
   }
 
   return res;
+}
+
+/** What the relaunched Steward serves, for the action log. */
+function attachedTo(d: RelaunchDecision): string {
+  if (d.phase === "review") return "the unreviewed change (no pull request yet)";
+  if (d.phase === "publish") return "the reviewed change (" + (d.review?.verdict ?? "approved") + ", no pull request yet)";
+  return "PR #" + d.prNumber + (d.phase === "adopt" ? " (not adopted yet)" : "");
 }
 
 /** Human-readable attempt label: bounded "N/limit" for the ladder, open-ended

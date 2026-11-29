@@ -30,7 +30,6 @@ function fakeResult(): HatcherySpawnResult {
       metadataPath: "/l/j",
     },
     application: { spawnId: "spawn-1", status: "applied", touchedPaths: ["f"] },
-    commit: { spawnId: "spawn-1", branch: "recorded", commitSha: "abc", patchSha256: "def", committedAt: "2026-01-01T00:00:00Z" },
     exitCode: 0,
     summary: "ok",
   };
@@ -220,13 +219,9 @@ it("uses the orchestration attempt as an idempotent job ID and exposes the termi
     spawnId: result.spawnId,
     status: "succeeded" as const,
     completedAt: "2026-01-01T00:00:00Z",
-    commit: result.commit,
     application: result.application,
-    pullRequest: {
-      provider: "github" as const, repository: "team/project", number: 42,
-      url: "https://github.com/team/project/pull/42", headBranch: result.commit.branch,
-      baseBranch: "main", state: "open" as const, observedAt: "2026-01-01T00:00:00Z",
-    },
+    branch: "recorded",
+    stewardSessionId: result.managerSession.sessionId,
   };
   const executor = vi.fn(async () => ({ ...result, integrationOutcome }));
   const app = await makeApp(undefined, new JobStore({ executor }));

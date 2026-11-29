@@ -1,6 +1,5 @@
 import type { PrIntegrationFailure, PrIntegrationResult } from "../../brood/service/types.js";
 import type { AgentFailureReason } from "../../observability/agent-output.js";
-import type { PublicationFailure } from "../integration-publisher.js";
 import type { HatcherySpawnResult, PatchApplicationResult } from "../spawn-handoff.js";
 import type { LaunchFailure } from "../launch-failure.js";
 
@@ -38,7 +37,6 @@ export interface JobError {
   readonly message: string;
   readonly agentFailureReason?: Exclude<AgentFailureReason, "none">;
   readonly application?: PatchApplicationResult;
-  readonly publication?: PublicationFailure;
   /**
    * The structured failure class, retry policy, and bounded evidence. Present on
    * every failed job; the legate's retry decision follows `failure.retry`
@@ -62,7 +60,7 @@ export interface JobRecord {
 /** Message posted from the spawn worker thread back to the service. */
 export type SpawnWorkerMessage =
   | { readonly ok: true; readonly result: HatcherySpawnResult }
-  | { readonly ok: false; readonly error: string; readonly integrationOutcome?: PrIntegrationFailure; readonly agentFailureReason?: JobError["agentFailureReason"]; readonly application?: PatchApplicationResult; readonly publication?: PublicationFailure; readonly launchFailure?: LaunchFailure };
+  | { readonly ok: false; readonly error: string; readonly integrationOutcome?: PrIntegrationFailure; readonly agentFailureReason?: JobError["agentFailureReason"]; readonly application?: PatchApplicationResult; readonly launchFailure?: LaunchFailure };
 
 /** workerData passed into the spawn worker thread. */
 export interface SpawnWorkerData {

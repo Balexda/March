@@ -1,6 +1,5 @@
 import { stewardDeadlineFromNow } from "../integration-deadline.js";
 import { IntegrationOutcomeError } from "../integration-outcome.js";
-import { IntegrationPublicationError } from "../integration-publisher.js";
 import { randomUUID } from "node:crypto";
 import {
   decActiveSpawns,
@@ -197,7 +196,6 @@ export class JobStore {
         message: errorMessage(err),
         ...(err instanceof IntegrationOutcomeError && err.agentFailureReason && { agentFailureReason: err.agentFailureReason }),
         ...(err instanceof IntegrationOutcomeError ? err.details : {}),
-        ...(err instanceof IntegrationPublicationError ? { publication: err.publication } : {}),
         ...(err instanceof StewardApplyError ? { application: err.application } : {}),
         failure,
       };

@@ -6,7 +6,7 @@ import type { RegisterSessionInput } from "../../../brood/service/types.js";
 import type { JudgementInput } from "../judgement.js";
 import type { TransitionEvent } from "../clients/herald.js";
 import type { MergePolicy } from "../../../herald/profiles/merge-policy.js";
-import type { RepoSyncStatus, RequeueExpectDiscard } from "../../../herald/events.js";
+import type { RepoSyncStatus, RequeueExpectDiscard, SliceState } from "../../../herald/events.js";
 import type { DispatchDecisionRow, SpawnBudget } from "../pure/slice.js";
 
 /**
@@ -33,6 +33,15 @@ export interface SliceExternalState {
    *  a one-line summary, pushed via its hook. babysit acts on `status`
    *  (`awaiting_input` → escalate) instead of scraping `recentOutput`. */
   stewardReport?: { status?: "awaiting_input" | "reported" | "working"; summary?: string; classified: boolean };
+  /** The Steward's typed review verdict (`slice.steward.review`), sent by its
+   *  review skill. For an `implementing` slice with no PR, babysit sends the
+   *  publish prompt on `passed` / `unavailable` / `steering` and escalates on
+   *  `failed`. `at` is the event time and identifies the review. */
+  stewardReview?: NonNullable<SliceState["stewardReview"]>;
+  /** The pull request the Steward reported opening (`slice.steward.published`).
+   *  Herald's observer reads that PR by number; babysit sends no further prompt
+   *  once it is set. */
+  stewardPublished?: NonNullable<SliceState["stewardPublished"]>;
 }
 
 /** Smithy readiness view derived once per tick. */
@@ -228,8 +237,10 @@ export interface TickResult {
    *  owes_review_threads / owes_comments / ci_failing) — the not-ready reasons the
    *  3-way merge-readiness gauge collapses away (#non-thread-comments). */
   prBlockerCounts: Record<string, number>;
-  /** Babysit fix dispatches this tick keyed by kind (conflict_fix / review_fix /
-   *  ci_fix / comment_fix) — the per-kind split of the babysit umbrella. */
+  /** Babysit dispatches this tick keyed by kind (conflict_fix / review_fix /
+   *  ci_fix / comment_fix, plus the Steward publication's steward_publish /
+   *  steward_publish_failed / steward_review_failed) — the per-kind split of the
+   *  babysit umbrella. */
   babysitActionsByKind: Record<string, number>;
   cleanupCount: number;
   cleanupFailureCount: number;

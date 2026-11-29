@@ -94,6 +94,105 @@ describe("reduce / fold", () => {
     expect(next.slices.s1.stewardReport).toEqual({ status: "working", summary: undefined, classified: true });
   });
 
+  it("folds a Steward's typed review verdict and published pull request onto a known slice", () => {
+    seq = 0;
+    const published = {
+      type: "slice.steward.published", sliceId: "s1", prNumber: 12, url: "https://github.com/acme/widgets/pull/12",
+      headSha: "a".repeat(40), headBranch: "smithy/forge/s1", baseBranch: "main", draft: true,
+    };
+    const state = foldEvents([
+      ev({ type: "slice.dispatched", sliceId: "s1", branch: "smithy/forge/s1", jobId: "job-1" }),
+      ev({ type: "slice.steward.review", sliceId: "s1", verdict: "steering", summary: "Gated on SD-001.", questions: ["A or B?"] }),
+      ev(published),
+    ]);
+    expect(state.slices.s1.stewardReview).toEqual({
+      verdict: "steering", summary: "Gated on SD-001.", questions: ["A or B?"], at: "2026-05-20T00:00:02Z",
+    });
+    expect(state.slices.s1.stewardPublished).toEqual({
+      prNumber: 12, url: published.url, headSha: published.headSha, headBranch: "smithy/forge/s1",
+      baseBranch: "main", draft: true, at: "2026-05-20T00:00:03Z",
+    });
+    expect(entityRefOf({ type: "slice.steward.review", sliceId: "s1", verdict: "passed" })).toEqual({ kind: "slice", id: "s1" });
+    expect(entityRefOf(published as any)).toEqual({ kind: "slice", id: "s1" });
+
+    // A later verdict replaces the earlier one whole: no question survives it.
+    const again = foldEvents([ev({ type: "slice.steward.review", sliceId: "s1", verdict: "passed" })], structuredClone(state));
+    expect(again.slices.s1.stewardReview).toEqual({ verdict: "passed", at: "2026-05-20T00:00:04Z" });
+
+    // The work outlives the session: a relaunch keeps both results.
+    const relaunched = foldEvents([ev({ type: "steward.relaunched", sliceId: "s1", sessionId: "fresh" })], structuredClone(state));
+    expect(relaunched.slices.s1.stewardReview?.verdict).toBe("steering");
+    expect(relaunched.slices.s1.stewardPublished?.prNumber).toBe(12);
+
+    // A dispatch starts new work, so neither result describes it.
+    for (const type of ["slice.dispatched", "slice.recovery.dispatched"]) {
+      const fresh = foldEvents([ev({ type, sliceId: "s1", branch: "smithy/forge/s1" })], structuredClone(state));
+      expect(fresh.slices.s1.stewardReview).toBeUndefined();
+      expect(fresh.slices.s1.stewardPublished).toBeUndefined();
+    }
+  });
+
+  it("records a steering hold only when the published event carries it", () => {
+    seq = 0;
+    const published = {
+      type: "slice.steward.published", sliceId: "s1", prNumber: 12, url: "https://github.com/acme/widgets/pull/12",
+      headSha: "a".repeat(40), headBranch: "smithy/forge/s1", draft: true,
+    };
+    const dispatched = ev({ type: "slice.dispatched", sliceId: "s1", jobId: "job-1" });
+    const held = foldEvents([dispatched, ev({ ...published, steeringHeld: true })]);
+    expect(held.slices.s1.stewardPublished?.steeringHeld).toBe(true);
+    // A later report replaces the record whole: the hold is in the event or it is gone.
+    expect(foldEvents([ev(published)], structuredClone(held)).slices.s1.stewardPublished).not.toHaveProperty("steeringHeld");
+    expect(foldEvents([ev({ ...published, steeringHeld: false })], structuredClone(held)).slices.s1.stewardPublished)
+      .not.toHaveProperty("steeringHeld");
+  });
+
+  it("records when a slice last entered implementing, until a fresh dispatch", () => {
+    seq = 0;
+    const state = foldEvents([
+      ev({ type: "slice.dispatched", sliceId: "s1", jobId: "job-1", attemptId: "a1", stewardDeadline: "2026-05-20T01:00:00.000Z" }),
+      ev({ type: "slice.stage.changed", sliceId: "s1", stage: "implementing", attemptId: "a1" }),
+    ]);
+    expect(state.slices.s1.implementingAt).toBe("2026-05-20T00:00:02Z");
+
+    // Another stage leaves the time alone; re-entering implementing restarts it.
+    const escalated = foldEvents([ev({ type: "slice.stage.changed", sliceId: "s1", stage: "escalated" })], structuredClone(state));
+    expect(escalated.slices.s1.implementingAt).toBe("2026-05-20T00:00:02Z");
+    const again = foldEvents([ev({ type: "slice.stage.changed", sliceId: "s1", stage: "implementing" })], escalated);
+    expect(again.slices.s1.implementingAt).toBe("2026-05-20T00:00:04Z");
+
+    // A handoff for a superseded attempt is not applied, so it sets nothing.
+    const stale = foldEvents(
+      [ev({ type: "slice.stage.changed", sliceId: "s1", stage: "implementing", attemptId: "old" })], structuredClone(again));
+    expect(stale.slices.s1.implementingAt).toBe("2026-05-20T00:00:04Z");
+
+    for (const type of ["slice.dispatched", "slice.recovery.dispatched"]) {
+      const fresh = foldEvents([ev({ type, sliceId: "s1", branch: "smithy/forge/s1" })], structuredClone(again));
+      expect(fresh.slices.s1.implementingAt).toBeUndefined();
+    }
+  });
+
+  it("a typed Steward result never creates a slice or revives a recovered one", () => {
+    seq = 0;
+    const review = { type: "slice.steward.review", sliceId: "ghost", verdict: "passed" };
+    const published = {
+      type: "slice.steward.published", sliceId: "ghost", prNumber: 3, url: "https://github.com/acme/widgets/pull/3",
+      headSha: "b".repeat(40), headBranch: "smithy/forge/ghost",
+    };
+    const unknown = foldEvents([ev(review), ev(published), ev({ ...review, sliceId: "__proto__" })]);
+    expect(Object.keys(unknown.slices)).toEqual([]);
+    expect(({} as any).stewardReview).toBeUndefined();
+
+    const recovered = foldEvents([
+      ev({ type: "slice.dispatched", sliceId: "ghost", jobId: "job-1" }),
+      ev({ type: "slice.recovery.requested", sliceId: "ghost", rung: 3 }),
+      ev(review),
+      ev(published),
+    ]);
+    expect(recovered.slices.ghost?.stewardReview).toBeUndefined();
+    expect(recovered.slices.ghost?.stewardPublished).toBeUndefined();
+  });
+
   it("slice.dispatched / slice.recovery.dispatched store the slice action key (#653)", () => {
     seq = 0;
     const key = { command: "smithy.forge", arguments: ["docs/a/us1.tasks.md", "1"], artifactPath: "docs/a/us1.tasks.md" };

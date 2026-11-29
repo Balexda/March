@@ -46,6 +46,7 @@ let requestDuration: Histogram | undefined;
 let observeDuration: Histogram | undefined;
 let eventsCounter: Counter | undefined;
 let stewardReportsCounter: Counter | undefined;
+let stewardResultsCounter: Counter | undefined;
 let adminEventsCounter: Counter | undefined;
 let observeErrors: Counter | undefined;
 let syncCounter: Counter | undefined;
@@ -57,6 +58,7 @@ interface HeraldInstruments {
   observeDuration: Histogram;
   events: Counter;
   stewardReports: Counter;
+  stewardResults: Counter;
   adminEvents: Counter;
   observeErrors: Counter;
   sync: Counter;
@@ -87,6 +89,11 @@ function heraldInstruments(meter: Meter): HeraldInstruments {
     stewardReportsCounter = meter.createCounter("march.herald.steward_reports", {
       description:
         "Count of steward self-reports recorded, by classification and profile (#371)",
+      unit: "1",
+    });
+    stewardResultsCounter = meter.createCounter("march.herald.steward_results", {
+      description:
+        "Count of typed results a steward skill reported, by kind (review, published), outcome and profile",
       unit: "1",
     });
     adminEventsCounter = meter.createCounter("march.herald.admin.events", {
@@ -123,6 +130,7 @@ function heraldInstruments(meter: Meter): HeraldInstruments {
     observeDuration: observeDuration!,
     events: eventsCounter!,
     stewardReports: stewardReportsCounter!,
+    stewardResults: stewardResultsCounter!,
     adminEvents: adminEventsCounter!,
     observeErrors: observeErrors!,
     sync: syncCounter!,
@@ -172,6 +180,27 @@ export function recordStewardReport(input: {
   heraldInstruments(otel.getMeter()).stewardReports.add(1, {
     profile: input.profile,
     classification: input.classification,
+  });
+}
+
+/**
+ * Record one typed result a steward skill reported (`march steward report`):
+ * `march.herald.steward_results` labelled by `kind` (`review` | `published`),
+ * `outcome` (the review verdict, or `published`) and `profile`. All three are
+ * low-cardinality. A slice whose trace shows a dispatch but no result here has
+ * a steward that never reported. No-op when telemetry is disabled.
+ */
+export function recordStewardResult(input: {
+  readonly profile: string;
+  readonly kind: "review" | "published";
+  readonly outcome: string;
+}): void {
+  const otel = getActiveOtel();
+  if (!otel.enabled) return;
+  heraldInstruments(otel.getMeter()).stewardResults.add(1, {
+    profile: input.profile,
+    kind: input.kind,
+    outcome: input.outcome,
   });
 }
 

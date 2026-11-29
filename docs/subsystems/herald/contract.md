@@ -53,12 +53,68 @@ A `slice.dispatched` transition can carry an `attemptId` and an absolute
 for restart recovery. Legate records a successful Brood handoff through a matching
 `slice.stage.changed` transition with the attempt, spawn, branch, session, and
 worktree identifiers. Replay ignores a handoff for a superseded attempt.
+Each applied `slice.stage.changed` to `implementing` sets the slice's
+`implementingAt` to the event's time. Other stage changes leave it, and a
+`slice.dispatched` or `slice.recovery.dispatched` clears it. Legate restores
+its stranded-Steward clock from it after a restart.
 Legate appends `slice.integration.failed` with the
 `sliceId`, `attemptId` and typed failure `outcome` after Brood returns a
 durable failure or fences an attempt without an outcome. When the attempt
 matches the current dispatch, the fold stores `integrationFailure`
 and moves the slice to `escalated` with reason `hatchery_dispatch_failed`.
 The failure has a null spawn ID when no spawn was linked or reported.
+A Steward skill reports typed results with `march steward report` (see the
+[Steward contract](../steward/contract.md#march-steward-report)). Herald
+validates each, appends it and folds it onto the slice. Legate acts on the
+fold.
+
+| Route | Body | Event | Fold field |
+|-------|------|-------|------------|
+| `POST /steward-report/review` | `profile`, `sliceId`, `verdict` (`passed`, `unavailable`, `failed` or `steering`), optional `summary` (at most 2000 characters; required for `failed`), optional `questions` (at most 10 strings of at most 600 characters; at least one for `steering`) | `slice.steward.review` | `stewardReview`: `verdict`, `summary`, `questions`, `at` |
+| `POST /steward-report/published` | `profile`, `sliceId`, `prNumber`, `url` (`https://github.com/<owner>/<repo>/pull/<number>`, matching `prNumber`), `headSha` (40 hex characters), `headBranch`, optional `baseBranch`, optional `draft`, optional `needsSteering` (the pull request carries the `march:needs-steering` label) | `slice.steward.published` | `stewardPublished`: `prNumber`, `url`, `headSha` (lowercase), `headBranch`, `baseBranch`, `draft`, `steeringHeld`, `at` |
+
+`at` is the event's time. Both routes return 201 with the stored event. They
+return 400 for an invalid body, 404 when the profile's fold has no such slice,
+and 409 when the slice was recovered; nothing is appended in those cases.
+Neither route requires a token, like `POST /steward-report`.
+
+A `steering` verdict means the pull request must not merge until a human
+answers, and the hold is a draft that carries the `march:needs-steering`
+label. When the slice's `stewardReview.verdict` is `steering`,
+`POST /steward-report/published` returns 409 unless `draft` and
+`needsSteering` are both `true`. The error tells the Steward to convert the
+pull request to a draft, add the label and report again. Nothing is appended.
+An accepted report stores `steeringHeld: true`. Once the fold holds
+`stewardPublished.steeringHeld`, later reports for that dispatch are accepted
+whatever the pull request carries, and keep `steeringHeld: true`: the label
+alone decides the hold from then on, so a report after the human answered and
+the label came off is not refused. For any other verdict, or none, the event
+has no `steeringHeld`. `needsSteering` is never stored.
+
+`POST /events` and `POST /admin/events` accept `slice.steward.review` and
+`slice.steward.published` under the same payload rules, and store the same
+trimmed and lowercased form. There the event carries `steeringHeld` itself
+(an optional boolean) and the steering check above does not run. With the
+admin token set, an operator can append a corrective `slice.steward.review`
+through `POST /admin/events`, for example a `passed` verdict that releases a
+slice held for a failed review. `slice.steward.report` is still written only
+by `POST /steward-report`.
+
+On replay the fold ignores either event for a slice it does not hold or has
+tombstoned, so a report never creates a slice. A later result replaces the
+earlier one. A `steward.relaunched` keeps both fields, because they describe
+the work and not the session. A `slice.dispatched` or
+`slice.recovery.dispatched` clears both.
+
+Each accepted result from a `/steward-report/*` route adds one to
+`march.herald.steward_results`, labelled `kind` (`review` or `published`),
+`outcome` (the verdict, or `published`) and `profile`, and emits a
+`herald.steward.review` or `herald.steward.published` span on the slice's
+trace. The review span is errored for a `failed` verdict. A published report
+refused for a missing steering hold counts with `outcome` `refused` and emits
+an errored `herald.steward.published` span that carries
+`march.steward.verdict` `steering`.
+
 A `slice.escalated` transition may carry a `failure` (the Hatchery launch-failure
 `{ class, retry, reason, evidence? }`, see the Hatchery contract). `POST /events`
 rejects an unknown class or retry policy and stores only the bounded evidence

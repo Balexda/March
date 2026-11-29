@@ -1,7 +1,6 @@
 import { BroodClient } from "../brood/service/client.js";
 import type { PrIntegrationResult } from "../brood/service/types.js";
 import type { AgentFailureReason } from "../observability/agent-output.js";
-import type { PublicationFailure } from "./integration-publisher.js";
 import type { LaunchFailure } from "./launch-failure.js";
 import type { PatchApplicationResult } from "./spawn-handoff.js";
 import { buildTraceparent, spanIdForDispatch, traceIdForDispatch } from "../observability/trace-ids.js";
@@ -10,13 +9,15 @@ import { stewardDeadlineExpired, stewardTimeRemaining } from "./integration-dead
 
 type FailedOutcome = Extract<PrIntegrationResult, { status: "failed" }>;
 type FailureReason = FailedOutcome["failureReason"];
-type Artifacts = Pick<FailedOutcome, "application" | "commit" | "pullRequest" |
-  "stewardSessionId" | "worktreePath" | "artifactsDir">;
+type Artifacts = Pick<FailedOutcome, "application" | "stewardSessionId" | "worktreePath" | "artifactsDir">;
 
 const diagnostics: Record<FailureReason, string> = {
   extraction_rejected: "Spawn output did not yield an eligible patch.",
   missing_lifecycle: "Brood has no lifecycle record for this spawn.",
   patch_conflict: "The validated patch could not be applied to the Steward checkout.",
+  handoff_failed: "The Steward could not be asked to review the applied patch.",
+  // Hatchery no longer commits, pushes or opens the pull request, so it never
+  // produces the next three. They stay for outcomes recorded while it did.
   commit_failed: "The integration commit could not be created or verified.",
   push_failed: "The integration commit could not be pushed.",
   pr_failed: "The reviewed pull request could not be published.",
@@ -27,7 +28,6 @@ const diagnostics: Record<FailureReason, string> = {
 /** Structured failure details that the job API reports beside the outcome. */
 export interface IntegrationErrorDetails {
   readonly application?: PatchApplicationResult;
-  readonly publication?: PublicationFailure;
 }
 
 export class IntegrationOutcomeError extends Error {
@@ -129,7 +129,7 @@ export class IntegrationAttempt {
     stewardTimeRemaining(BROOD_TIMEOUT_MS);
     if (this.priorOutcome) {
       if (this.priorOutcome.status === "failed") throw new IntegrationOutcomeError(this.priorOutcome);
-      // An already published attempt is terminal and must not run again.
+      // An attempt that already handed off is terminal and must not run again.
       throw new IntegrationOutcomeError(failedOutcome(this.spawnId, "persistence", this.priorOutcome));
     }
     let present;
@@ -155,15 +155,20 @@ export class IntegrationAttempt {
     throw new IntegrationOutcomeError(failedOutcome(this.spawnId, "persistence", recorded));
   }
 
-  async succeed(application: Extract<PrIntegrationResult, { status: "succeeded" }>["application"],
-    commit: Extract<PrIntegrationResult, { status: "succeeded" }>["commit"],
-    pullRequest: Extract<PrIntegrationResult, { status: "succeeded" }>["pullRequest"],
+  /**
+   * Record the handoff: the patch is applied in the Steward's checkout on
+   * `branch` and the Steward was asked to review it. The Steward's own results
+   * (the review verdict, the pull request) go to Herald, not to this outcome.
+   */
+  async succeed(
+    application: Extract<PrIntegrationResult, { status: "succeeded" }>["application"],
+    branch: string,
   ): Promise<Extract<PrIntegrationResult, { status: "succeeded" }>> {
-    this.artifacts = { ...this.artifacts, application, commit, pullRequest };
+    this.artifacts = { ...this.artifacts, application };
     if (stewardDeadlineExpired()) await this.fail("timeout");
     const recorded = await this.persist({
       ...this.artifacts,
-      spawnId: this.spawnId, status: "succeeded", application, commit, pullRequest,
+      spawnId: this.spawnId, status: "succeeded", application, branch,
       completedAt: new Date().toISOString(),
     });
     if (recorded.status === "failed") throw new IntegrationOutcomeError(recorded);

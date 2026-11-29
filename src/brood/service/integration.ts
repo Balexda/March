@@ -73,11 +73,12 @@ function parsePullRequest(value: unknown): IntegrationPullRequestRecord | undefi
 
 export function parseIntegrationOutcome(value: unknown): PrIntegrationResult | undefined {
   const record = object(value);
-  const { spawnId, completedAt, status, failureReason, diagnostic, stewardSessionId, worktreePath, artifactsDir } = record;
+  const { spawnId, completedAt, status, failureReason, diagnostic, stewardSessionId, worktreePath, artifactsDir, branch } = record;
   if ((!text(spawnId) && spawnId !== null) || !timestamp(completedAt) ||
       (stewardSessionId !== undefined && !text(stewardSessionId)) ||
       (worktreePath !== undefined && !text(worktreePath)) ||
-      (artifactsDir !== undefined && !text(artifactsDir))) return;
+      (artifactsDir !== undefined && !text(artifactsDir)) ||
+      (branch !== undefined && !text(branch))) return;
   const application = parseApplication(record.application);
   const commit = parseCommit(record.commit);
   const pullRequest = parsePullRequest(record.pullRequest);
@@ -90,9 +91,13 @@ export function parseIntegrationOutcome(value: unknown): PrIntegrationResult | u
     ...(stewardSessionId && { stewardSessionId }),
     ...(worktreePath && { worktreePath }),
     ...(artifactsDir && { artifactsDir }),
+    ...(branch && { branch }),
   };
-  if (status === "succeeded" && spawnId !== null && application?.status === "applied" && commit && pullRequest) {
-    return { ...artifacts, spawnId, status, application, commit, pullRequest };
+  // A handoff success names the Steward's branch; a result from when Hatchery
+  // published carries the commit and pull request instead.
+  if (status === "succeeded" && spawnId !== null && application?.status === "applied" &&
+      (branch || (commit && pullRequest)) && (!commit || !branch || commit.branch === branch)) {
+    return { ...artifacts, spawnId, status, application, ...(commit && { commit }), ...(pullRequest && { pullRequest }) };
   }
   if (status === "failed" && text(diagnostic) &&
       INTEGRATION_FAILURE_REASONS.includes(failureReason as IntegrationFailureReason)) {
