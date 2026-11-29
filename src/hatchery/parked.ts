@@ -187,20 +187,36 @@ export async function removeParkedWorktree(
   }
   let branchDeleted = true;
   if (worktreeRemoved && target.branch) {
-    try {
-      await gitAsync(repoPath, ["rev-parse", "--verify", "--quiet", "refs/heads/" + target.branch]);
+    const present = await branchPresent(repoPath, target.branch);
+    if (present === true) {
       try {
         await gitAsync(repoPath, ["branch", "-D", "--", target.branch]);
       } catch {
         branchDeleted = false;
       }
-    } catch {
-      // No such branch: already gone.
+    } else if (present === undefined) {
+      // The lookup itself failed (timeout, git error): not confirmed gone, so
+      // the manifest stays for the next park to retry.
+      branchDeleted = false;
     }
   } else if (target.branch) {
     branchDeleted = false;
   }
   return { worktreeRemoved, branchDeleted };
+}
+
+/**
+ * Whether a local branch exists: true, false only when git confirms it is
+ * absent (`show-ref --verify` exits 1), undefined when the lookup failed.
+ */
+async function branchPresent(repoPath: string, branch: string): Promise<boolean | undefined> {
+  try {
+    await gitAsync(repoPath, ["show-ref", "--verify", "--quiet", "refs/heads/" + branch]);
+    return true;
+  } catch (err) {
+    const e = err as { code?: unknown; killed?: boolean; signal?: unknown };
+    return e.code === 1 && !e.killed && !e.signal ? false : undefined;
+  }
 }
 
 /** One row of the parked-spawn inventory (`GET /parked`, `march hatchery parked`). */

@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { capParkedSpawns, writeParkedSpawnManifest } from "./spawn-handoff.js";
-import { inventoryParkedSpawns, legacyParkedFailureClass, parkedManifestDir } from "./parked.js";
+import { inventoryParkedSpawns, legacyParkedFailureClass, parkedManifestDir, removeParkedWorktree } from "./parked.js";
 
 const tmp: string[] = [];
 function tmpDir(prefix: string): string {
@@ -239,6 +239,23 @@ describe("parked spawn cap over pre-#752 parks", () => {
     );
     expect(result).toEqual({ removed: [], kept: [parks[1].spawnId] });
     expect(exists(other, parks[1])).toBe(true);
+  });
+});
+
+describe("parked worktree removal", () => {
+  it("counts a branch as deleted only when git confirms it is gone", async () => {
+    const dir = repo();
+    const missing = path.join(tmpDir("parked-gone-"), "nope");
+    // Confirmed absent: nothing to delete.
+    expect(await removeParkedWorktree(dir, { worktreePath: missing, branch: "parked/none" }))
+      .toEqual({ worktreeRemoved: true, branchDeleted: true });
+    // The lookup fails (not a git repo): not confirmed, so the manifest must stay.
+    expect(await removeParkedWorktree(tmpDir("parked-nogit-"), { worktreePath: missing, branch: "parked/none" }))
+      .toEqual({ worktreeRemoved: true, branchDeleted: false });
+    // Present: deleted.
+    git(dir, "branch", "parked/here");
+    expect(await removeParkedWorktree(dir, { branch: "parked/here" })).toEqual({ worktreeRemoved: true, branchDeleted: true });
+    expect(git(dir, "branch", "--list", "parked/here")).toBe("");
   });
 });
 
