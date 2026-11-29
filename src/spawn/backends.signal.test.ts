@@ -340,16 +340,15 @@ describe.skipIf(!hasSetsid).each([
 
     const pgid = Number(spawnSync("ps", ["-o", "pgid=", "-p", String(agentPid)], { encoding: "utf8" }).stdout.trim());
     expect(pgid).toBe(agentPid);
-    const members = runPids(root).filter((pid) => (
-      spawnSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim() === String(agentPid)
-    ));
     // Only the agent and at most its own transient `sleep` share the group.
-    expect(members).toContain(agentPid);
-    for (const pid of members) {
-      if (pid === agentPid) continue;
-      const ppid = spawnSync("ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
-      // Exited between the scan and this lookup, or a child of the agent.
-      expect(["", String(agentPid)]).toContain(ppid);
+    // `ps` lists the members, so this holds where `/proc` is unavailable.
+    const members = spawnSync("ps", ["-eo", "pid=,pgid=,ppid="], { encoding: "utf8" }).stdout
+      .split("\n")
+      .map((line) => line.trim().split(/\s+/).map(Number))
+      .filter(([, group]) => group === agentPid);
+    expect(members.map(([pid]) => pid)).toContain(agentPid);
+    for (const [pid, , ppid] of members) {
+      if (pid !== agentPid) expect(ppid).toBe(agentPid);
     }
   }, 20_000);
 
