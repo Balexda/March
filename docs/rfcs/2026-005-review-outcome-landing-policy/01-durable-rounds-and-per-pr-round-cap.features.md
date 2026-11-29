@@ -28,13 +28,13 @@ kind: backend
 kind: backend
 ```
 
-**Description**: Legate uses the fold's per-thread `review_fix_rounds` for every profile. Durable `handledFeedback` records identify the associated round and the origin of the response, either ordinary review response or policy sweep.
+**Description**: Legate uses the fold's per-thread `review_fix_rounds` for every profile. Durable `handledFeedback` records identify the review thread, the associated round, and the origin of the response, either ordinary review response or policy sweep.
 
 **User-Facing Value**: A thread that used its three fix rounds before a Legate cold start stays capped when the loop resumes.
 
 **Scope Boundaries**:
 
-- Includes replaying handled feedback to reproduce per-thread counts, restoring those counts on cold start, and preserving replay of existing feedback records. Check uncapped-profile landing decisions against a replayed PR sample, with continued enforcement of the exhausted thread budget after cold start as the sole expected difference. Document changed feedback and fold contracts in `docs/subsystems/herald/contract.md` and `docs/subsystems/legate/contract.md`.
+- Includes adding the thread id to new `handledFeedback` records, replaying them to reproduce per-thread counts, restoring those counts on cold start, and preserving replay of existing feedback records. Records written before this change carry only comment ids and a dispatch key, with no thread mapping, so they replay as before but contribute no per-thread rounds. A thread whose dispatches were all recorded before this change therefore starts from zero recorded rounds after its first cold start. That one-time reset is bounded to those threads and is an expected difference, not a replay failure. Check uncapped-profile landing decisions against a replayed PR sample, with continued enforcement of the exhausted thread budget after cold start as the sole expected difference for threads dispatched after this change. Document changed feedback and fold contracts in `docs/subsystems/herald/contract.md` and `docs/subsystems/legate/contract.md`.
 - Excludes per-PR cap enforcement and dispatching policy sweeps.
 
 ### Feature 3: Opt-In PR Change-Request Round Cap
@@ -45,11 +45,11 @@ kind: backend
 
 **Description**: Operators can set, show, and clear `maxChangeRequestRounds` on a per-verb merge-policy row through `march profile merge-policy`. The cap is unset by default, and the merge-policy validator used by `POST /profiles` rejects non-positive values.
 
-**User-Facing Value**: A PR reaches needs-operator on its Nth change-requesting round when its policy sets a cap of N. It cannot auto-merge after reaching the cap, including when the current head is approved.
+**User-Facing Value**: A PR reaches needs-operator on its Nth change-requesting round when its policy sets a cap of N. It cannot auto-merge after reaching the cap, including when the current head is approved, until an operator clears the escalation.
 
 **Scope Boundaries**:
 
-- Includes escalation with reason `review-rounds-exhausted`, a child span under the slice's deterministic trace ID, and an errored span when escalation fails. A failed escalation still blocks auto-merge. Use a replayed PR sample to verify zero missed escalations, zero auto-merges after exhaustion, and landing parity for profiles with an unset cap apart from the thread durability fix in F2. Update the Herald and Legate subsystem contracts and document the escalation span in `docs/Observability.md`.
+- Includes escalation with reason `review-rounds-exhausted`, a child span under the slice's deterministic trace ID, and an errored span when escalation fails. F1's latest-verdict count decides whether the cap is reached (RFC SD-002). Once the escalation is recorded in the fold, that durable record keeps the PR at needs-operator and out of auto-merge even if a later same-head approval brings the count back below the cap; only an operator clears it. Until the escalation is recorded, including when it fails, the merge check blocks while the count is at or above the cap. A change request superseded by a same-head approval before any observation sees the count reach the cap never counts, so it produces no escalation and no block. Use a replayed PR sample to verify zero missed escalations, zero auto-merges after exhaustion, and landing parity for profiles with an unset cap apart from the thread durability fix in F2. Update the Herald and Legate subsystem contracts and document the escalation span in `docs/Observability.md`.
 - Excludes severity-dependent checks, findings dispositions, and dashboard or baseline work.
 
 Escalation follows the [March vision](../../vision.md) and [operating philosophy](../../operating-philosophy.md).
