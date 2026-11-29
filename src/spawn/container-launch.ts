@@ -569,6 +569,13 @@ function forceRemoveContainer(containerId: string): void {
  */
 const DOCKER_LOGS_TIMEOUT_MS = 15_000;
 
+/**
+ * The container's STDOUT, as text. `docker logs` replays a non-TTY container's
+ * stderr on its own stderr, which is not returned (it is kept only for the
+ * error message when the command itself fails). Whatever a caller parses or
+ * classifies from this string — the patch sentinel, the scaffold's no-commit
+ * line, the agent's JSON events — therefore has to be written to stdout.
+ */
 export function readSpawnContainerLogs(containerId: string): string {
   try {
     const stdout = execFileSync("docker", ["logs", containerId], {

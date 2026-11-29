@@ -225,9 +225,22 @@ export function lastAgentMessage(logs: string): string | undefined {
 /** The worker scaffold's "real no-op" marker (`src/spawn/backends.ts`, exit 3). */
 export const NO_COMMIT_MARKER = "worker produced no commit and the worktree is clean";
 
-/** True when a spawn's exit + log mean the agent deliberately made no change. */
+/**
+ * The line the scaffold prints the marker on, by itself, on STDOUT. Stdout is
+ * the stream Hatchery captures (`readSpawnContainerLogs`): `docker logs`
+ * replays a container's stderr on its own stderr, which that read drops. The
+ * scaffold imports this constant, so the two cannot drift.
+ */
+export const NO_COMMIT_LINE = "march-spawn: " + NO_COMMIT_MARKER;
+
+/**
+ * True when a spawn's exit + captured log mean the agent deliberately made no
+ * change. The marker must be a whole line: agent output that only quotes it
+ * (inside a JSON event, when a forge reads March's own source) is not the
+ * scaffold's verdict, and the scaffold passes an agent's own exit 3 through.
+ */
 export function isAgentDeclined(exitCode: number, logs: string): boolean {
-  return exitCode === 3 && logs.includes(NO_COMMIT_MARKER);
+  return exitCode === 3 && logs.split("\n").some((line) => line.trim() === NO_COMMIT_LINE);
 }
 
 // ── Artifact blobs ──────────────────────────────────────────────────────────

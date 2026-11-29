@@ -12,6 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { IN_SPAWN_EMITTER_PATH, wrapEntrypointWithEmitter } from "../observability/in-spawn-emitter.js";
+import { isAgentDeclined, NO_COMMIT_LINE } from "../hatchery/launch-failure.js";
 import { claudeCodeBackend, codexBackend, CONTAINER_WORKDIR, PATCH_SENTINEL } from "./backends.js";
 
 const hasSetsid = spawnSync("sh", ["-c", "command -v setsid"]).status === 0;
@@ -318,6 +319,35 @@ describe.skipIf(!hasSetsid).each([
     expect(await exited).toEqual({ code: 0, signal: null });
     expect(stdout()).toContain(`${PATCH_SENTINEL}:`);
     expect(emittedStatus(root)).toBe(telemetry ? "0" : undefined);
+  }, 20_000);
+
+  // Hatchery reads back only the container's stdout, so the no-op verdict it
+  // classifies as `agent_declined` has to be there, as a line of its own.
+  it("reports an agent that changed nothing on stdout, on its own line, and exits 3", async () => {
+    // No trailing newline on the agent's last output.
+    const { root, exited, stdout } = setup(`printf '{"result":"nothing to do"}'`, { telemetry });
+
+    expect(await exited).toEqual({ code: 3, signal: null });
+    expect(stdout().split("\n")).toContain(NO_COMMIT_LINE);
+    expect(stdout()).not.toContain(PATCH_SENTINEL);
+    expect(isAgentDeclined(3, stdout())).toBe(true);
+    expect(emittedStatus(root)).toBe(telemetry ? "3" : undefined);
+  }, 20_000);
+
+  // The no-op verdict holds a slice until its plan changes. Work the scaffold
+  // could not commit is a failed worker, which is retried.
+  it("does not report a no-op when the agent's changes could not be committed", async () => {
+    // A commit hook (as an install step can add) rejects the capture commit.
+    const { root, exited, stdout } = setup([
+      `echo change > change.txt`,
+      `printf '#!/bin/sh\\nexit 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit`,
+    ].join("\n"), { telemetry });
+
+    expect(await exited).toEqual({ code: 4, signal: null });
+    expect(stdout()).not.toContain(NO_COMMIT_LINE);
+    expect(stdout()).not.toContain(PATCH_SENTINEL);
+    expect(stdout()).toContain("march-spawn: worker left changes that could not be committed");
+    expect(emittedStatus(root)).toBe(telemetry ? "4" : undefined);
   }, 20_000);
 });
 

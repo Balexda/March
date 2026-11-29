@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { hatcheryGitEnv } from "./github-read.js";
 import {
   boundAgentMessage,
+  isAgentDeclined,
   lastAgentMessage,
   lsTreeArgs,
   parseLsTreeBlobs,
@@ -167,4 +168,24 @@ export function agentDeclinedFailure(input: {
     reason: "agent_declined",
     ...(Object.keys(evidence).length > 0 && { evidence }),
   };
+}
+
+/**
+ * The structured failure for a worker container that exited non-zero with no
+ * recognized agent failure in its log. Exit 3 with the scaffold's no-commit
+ * line is the "real no-op": the agent read its task and chose not to change
+ * anything. Re-running it unchanged only repeats the decision, so it is held
+ * until the plan changes. Any other exit is retried.
+ */
+export function workerExitFailure(input: {
+  readonly exitCode: number;
+  /** The container's captured stdout (`readSpawnContainerLogs`). */
+  readonly logs: string;
+  readonly worktreePath?: string;
+  readonly artifactPaths?: readonly string[];
+  readonly run?: CommandRunner;
+}): LaunchFailure {
+  return isAgentDeclined(input.exitCode, input.logs)
+    ? agentDeclinedFailure(input)
+    : { class: "worker_exit", retry: "auto", reason: "worker_exit" };
 }

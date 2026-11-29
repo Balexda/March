@@ -9,6 +9,7 @@ import {
   lastAgentMessage,
   launchFailureFromReason,
   MAX_AGENT_MESSAGE_CHARS,
+  NO_COMMIT_LINE,
   NO_COMMIT_MARKER,
   parseLaunchFailure,
   parseLsTreeBlobs,
@@ -16,13 +17,14 @@ import {
 } from "./launch-failure.js";
 import { dispatchReasonCode } from "./dispatch-reason.js";
 
-// The exact shape of the live tessera us3-s1 spawn log's tail.
+// A declined spawn's captured stdout (the tessera us3-s1 shape): the agent's
+// events, then the scaffold's no-commit line.
 const DECLINED_LOG = [
   '{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"cat specs/x.tasks.md"}}',
   '{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Reading the task file."}}',
   '{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Slice 1 is blocked. The tasks file requires the parent spec to resolve SD-001 and SD-006 before implementation.\\n\\nThe working tree is clean."}}',
   '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":2}}',
-  "march-spawn: " + NO_COMMIT_MARKER,
+  NO_COMMIT_LINE,
 ].join("\n");
 
 describe("agent_declined detection", () => {
@@ -30,6 +32,19 @@ describe("agent_declined detection", () => {
     expect(isAgentDeclined(3, DECLINED_LOG)).toBe(true);
     expect(isAgentDeclined(1, DECLINED_LOG)).toBe(false);
     expect(isAgentDeclined(3, "something else")).toBe(false);
+  });
+
+  it("the marker counts only as a whole line, not quoted inside the agent's output", () => {
+    // The scaffold leads with a newline; a trailing CR does not hide the line.
+    expect(isAgentDeclined(3, '{"result":"nothing to do"}\n' + NO_COMMIT_LINE + "\r\n")).toBe(true);
+    // A forge of March's own source prints the scaffold text inside an event.
+    const quoted = JSON.stringify({
+      type: "item.completed",
+      item: { type: "command_execution", aggregated_output: "printf '%s' '" + NO_COMMIT_LINE + "'\n" + NO_COMMIT_LINE + "\n" },
+    });
+    expect(quoted).toContain(NO_COMMIT_MARKER);
+    expect(isAgentDeclined(3, quoted)).toBe(false);
+    expect(isAgentDeclined(3, "agent said: " + NO_COMMIT_LINE)).toBe(false);
   });
 
   it("the agent's LAST message is the evidence", () => {

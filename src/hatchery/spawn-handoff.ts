@@ -106,13 +106,12 @@ import { IntegrationAttempt, IntegrationOutcomeError } from "./integration-outco
 import {
   classForAgentFailure,
   DEFAULT_RETRY_POLICY,
-  isAgentDeclined,
   launchFailureFromReason,
   launchFailureOf,
   type CarriesLaunchFailure,
   type LaunchFailure,
 } from "./launch-failure.js";
-import { agentDeclinedFailure, collisionFailure } from "./launch-failure-evidence.js";
+import { collisionFailure, workerExitFailure } from "./launch-failure-evidence.js";
 import { dispatchReasonCode } from "./dispatch-reason.js";
 import { attemptDeadlineSignal, stewardDeadlineExpired, stewardOperationSignal, stewardTimeRemaining, withStewardDeadline } from "./integration-deadline.js";
 import { BroodWorkspaceReclaimingError } from "../brood/service/client.js";
@@ -2442,12 +2441,14 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
         managerPrompt,
         metadata: metadataFor(input, manager, spawnId, branch, waitResult.exitCode, startedAt),
       });
-      // Exit 3 with a clean tree is the scaffold's "real no-op": the agent read
-      // its task and chose not to change anything. Re-running it unchanged only
-      // repeats the decision, so it is held until the plan changes.
-      const failure: LaunchFailure = isAgentDeclined(waitResult.exitCode, logs)
-        ? agentDeclinedFailure({ logs, worktreePath: manager.worktreePath, artifactPaths: input.artifactPaths })
-        : { class: "worker_exit", retry: "auto", reason: "worker_exit" };
+      // `agent_declined` (held until the plan changes) for the scaffold's
+      // "real no-op", else `worker_exit` (retried).
+      const failure = workerExitFailure({
+        exitCode: waitResult.exitCode,
+        logs,
+        worktreePath: manager.worktreePath,
+        artifactPaths: input.artifactPaths,
+      });
       throw new HatcherySpawnError(
         `Spawn ${spawnId} exited ${waitResult.exitCode}; manager prompt was not sent. Logs: ${artifacts.spawnOutputPath}`,
         failure,
