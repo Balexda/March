@@ -105,7 +105,7 @@ describe("agent_declined evidence", () => {
 });
 
 describe("parked spawn cap", () => {
-  it("N identical failures leave only the first and latest parked worktrees, removed by exact path", () => {
+  it("N identical failures leave only the first and latest parked worktrees, removed by exact path", async () => {
     const dir = repo();
     const home = tmpDir("lf-home-");
     const parent = tmpDir("lf-wt-");
@@ -142,7 +142,7 @@ describe("parked spawn cap", () => {
     }
 
     const containers: string[] = [];
-    const removed = pruneParkedSpawns(
+    const removed = await pruneParkedSpawns(
       { repoPath: dir, homeDir: home, profile: "march", sliceId, failureClass: "agent_declined" },
       { removeContainer: (id) => containers.push(id), removeImage: () => {} },
     );
@@ -164,7 +164,7 @@ describe("parked spawn cap", () => {
       "20261127-aaaaa0", "20261127-aaaaa1", "20261127-aaaaa2"].map((id) => id + ".json").sort());
 
     // Idempotent: a second sweep has nothing left to remove.
-    expect(pruneParkedSpawns({ repoPath: dir, homeDir: home, profile: "march", sliceId, failureClass: "agent_declined" },
+    expect(await pruneParkedSpawns({ repoPath: dir, homeDir: home, profile: "march", sliceId, failureClass: "agent_declined" },
       { removeContainer: () => {}, removeImage: () => {} })).toEqual([]);
   });
 });

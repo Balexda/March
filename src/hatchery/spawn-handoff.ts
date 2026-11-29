@@ -52,7 +52,20 @@ import {
   removeSpawnImage,
   writeSpawnDockerfile,
 } from "../spawn/snapshot-build.js";
-import { generateSpawnId, parkSpawnWorktree, removeSpawnWorktree, removeSpawnWorktreeExact } from "../brood/worktree.js";
+import { generateSpawnId, parkSpawnWorktree, removeSpawnWorktree } from "../brood/worktree.js";
+import {
+  parkBelongsTo,
+  parkedManifestDir,
+  parkedWorktreeState,
+  readParkedManifests,
+  removeParkedWorktree,
+  type ParkedSpawn,
+  type ParkedWorktreeState,
+} from "./parked.js";
+
+type ParkedRemoveResult = { worktreeRemoved: boolean; branchDeleted: boolean };
+
+export { parkedManifestDir } from "./parked.js";
 import {
   readSpawnRecordExtractionResult,
   loadSpawnRecord,
@@ -288,11 +301,6 @@ export function parkFailedSpawnsEnabled(env: NodeJS.ProcessEnv = process.env): b
   return (env.MARCH_HATCHERY_PARK_FAILED || "").trim().length > 0;
 }
 
-/** Directory holding the forensic manifests for parked failed spawns (#460). */
-export function parkedManifestDir(homeDir: string = os.homedir()): string {
-  return path.join(homeDir, ".march", "hatchery", "parked");
-}
-
 /**
  * Write the forensic manifest for a parked failed spawn — the pointer record an
  * operator (or the follow-up investigation) reads to find everything the park
@@ -320,93 +328,147 @@ export function parkedFailureClass(err: unknown): string {
   return launchFailureFromReason(dispatchReasonCode(err)).class;
 }
 
-interface ParkedManifestEntry {
-  readonly file: string;
-  readonly spawnId: string;
-  readonly parkedAt: string;
-  readonly parkedBranch?: string;
-  readonly parkedWorktreePath?: string;
-}
-
 /** Removers {@link pruneParkedSpawns} uses; injectable so tests run without docker. */
 export interface ParkedSpawnRemovers {
-  readonly removeWorktree?: (repoPath: string, target: { worktreePath?: string; branch?: string }) => {
-    worktreeRemoved: boolean; branchDeleted: boolean;
-  };
+  /** Defaults to {@link removeParkedWorktree}: non-forced, so a park that became
+   *  dirty after it was classified is refused, and every git call is time-bound. */
+  readonly removeWorktree?: (repoPath: string, target: { worktreePath?: string; branch?: string }) =>
+    ParkedRemoveResult | Promise<ParkedRemoveResult>;
   readonly removeContainer?: (spawnId: string) => void;
   readonly removeImage?: (spawnId: string) => void;
+  /** The kept worktree's state; only a `clean` or `missing` one may be removed. */
+  readonly worktreeState?: (worktreePath: string | undefined, repoPath: string) => Promise<ParkedWorktreeState>;
+}
+
+/** How many parks of OTHER slices one park may remove, so a backlog (the
+ *  pre-#752 parks) drains over several parks without stalling one rollback. */
+export const PARKED_SWEEP_BUDGET = 20;
+
+/** How many parks of OTHER slices one park may inspect, and for how long, so
+ *  parks that are kept (dirty, foreign, or slow for git) cannot stall the
+ *  rollback. Each sweep starts at a different point, so later sweeps get past them. */
+export const PARKED_SWEEP_INSPECT_BUDGET = 40;
+export const PARKED_SWEEP_TIME_BUDGET_MS = 30_000;
+
+export interface ParkedCapResult {
+  /** Spawn ids whose park was removed. */
+  readonly removed: string[];
+  /** Spawn ids the cap selected but kept: their worktree holds uncommitted
+   *  changes, belongs to another repo, or git could not tell. */
+  readonly kept: string[];
 }
 
 /**
- * Cap the parked attempts per slice: of the parked spawns for `sliceId` with the
- * same `failureClass`, keep the FIRST (the original evidence) and the LATEST
- * (the current evidence) and remove the rest. Each removal goes by EXACT path —
- * the parked worktree and parked branch the manifest names, then the kept
- * container + image by spawn id — never a blanket prune (#155). A manifest is
- * deleted only once its worktree and branch are gone, so a failed removal stays
- * tracked. Manifests without a `failureClass` (parked before the cap existed)
- * are left alone. Returns the spawn ids removed. Never throws.
+ * Cap the parked attempts per slice and failure class: keep the FIRST (the
+ * original evidence) and the LATEST (the current evidence) and remove the rest.
+ *
+ * The group of the park that just happened (`sliceId` + `failureClass`) is
+ * capped in full. Then the other groups of this repo + profile are capped too,
+ * up to {@link PARKED_SWEEP_BUDGET} removals, {@link PARKED_SWEEP_INSPECT_BUDGET}
+ * inspections and {@link PARKED_SWEEP_TIME_BUDGET_MS}, starting at a random point
+ * among them, so parks of slices that never fail again are still capped over
+ * successive parks. Parks from before #752 (no `failureClass`, `repoPath`
+ * or `parkedAt`) are pooled under their legacy class, taken to belong to the
+ * profile's repo, and ordered by manifest mtime (see `parked.ts`).
+ *
+ * A park is removed only when its kept worktree is `clean` or already gone. A
+ * worktree with uncommitted changes (an applied worker patch nobody committed)
+ * is never removed. Each removal goes by EXACT path: the parked worktree and
+ * parked branch the manifest names, then the kept container + image by spawn id,
+ * never a blanket prune (#155). A manifest is deleted only once its worktree and
+ * branch are gone, so a failed removal stays tracked. Never throws.
  */
-export function pruneParkedSpawns(
+export async function capParkedSpawns(
   input: {
     readonly repoPath: string; readonly homeDir?: string; readonly profile: string;
-    readonly sliceId: string; readonly failureClass: string;
+    readonly sliceId: string; readonly failureClass: string; readonly sweepBudget?: number;
+    readonly sweepInspectBudget?: number; readonly sweepTimeBudgetMs?: number;
+    /** Where the sweep over other groups starts (tests); random by default. */
+    readonly sweepOffset?: number;
+    readonly now?: () => number;
   },
   removers: ParkedSpawnRemovers = {},
-): string[] {
-  const removeWorktree = removers.removeWorktree ?? removeSpawnWorktreeExact;
+): Promise<ParkedCapResult> {
+  const removeWorktree = removers.removeWorktree ?? removeParkedWorktree;
   const removeContainer = removers.removeContainer ?? removeSpawnContainer;
   const removeImage = removers.removeImage ?? removeSpawnImage;
+  const worktreeState = removers.worktreeState ?? parkedWorktreeState;
   const removed: string[] = [];
+  const kept: string[] = [];
   try {
-    if (!input.sliceId) return removed;
-    const dir = parkedManifestDir(input.homeDir);
-    if (!fs.existsSync(dir)) return removed;
-    const entries: ParkedManifestEntry[] = [];
-    for (const name of fs.readdirSync(dir)) {
-      if (!name.endsWith(".json")) continue;
-      const file = path.join(dir, name);
-      try {
-        const m = JSON.parse(fs.readFileSync(file, "utf-8"));
-        // Profiles share this directory and slice ids carry no repo identity, so
-        // only this repo + profile's own parks are pooled.
-        if (m?.repoPath !== input.repoPath || m?.profile !== input.profile) continue;
-        if (m?.sliceId !== input.sliceId || m?.failureClass !== input.failureClass) continue;
-        if (typeof m.spawnId !== "string") continue;
-        entries.push({
-          file, spawnId: m.spawnId,
-          parkedAt: typeof m.parkedAt === "string" ? m.parkedAt : "",
-          // Only what the park actually moved aside is the parked copy; a failed
-          // move/rename left the canonical names in place, which this never touches.
-          parkedBranch: typeof m.parkedBranch === "string" && m.branchRenamed !== false ? m.parkedBranch : undefined,
-          parkedWorktreePath: typeof m.parkedWorktreePath === "string" && m.worktreeMoved !== false
-            ? m.parkedWorktreePath : undefined,
-        });
-      } catch {
-        // An unreadable manifest is left alone.
-      }
+    if (!input.sliceId) return { removed, kept };
+    const groups = new Map<string, ParkedSpawn[]>();
+    for (const entry of readParkedManifests(input.homeDir)) {
+      if (!parkBelongsTo(entry, input.repoPath, input.profile)) continue;
+      const key = entry.sliceId + "\0" + entry.failureClass;
+      const group = groups.get(key);
+      if (group) group.push(entry);
+      else groups.set(key, [entry]);
     }
-    if (entries.length <= 2) return removed;
-    entries.sort((a, b) => a.parkedAt.localeCompare(b.parkedAt) || a.spawnId.localeCompare(b.spawnId));
-    for (const entry of entries.slice(1, -1)) {
+    const own = input.sliceId + "\0" + input.failureClass;
+    // The middles of each group of more than two: everything but its first and latest.
+    const middles = (key: string): ParkedSpawn[] => {
+      const entries = groups.get(key)!;
+      if (entries.length <= 2) return [];
+      entries.sort((a, b) => a.parkedAt.localeCompare(b.parkedAt) || a.spawnId.localeCompare(b.spawnId));
+      return entries.slice(1, -1);
+    };
+    /** Remove one park if its worktree may go; true when it was removed. */
+    const capOne = async (entry: ParkedSpawn): Promise<boolean> => {
       try {
-        const result = removeWorktree(input.repoPath, {
+        const state = await worktreeState(entry.parkedWorktreePath, input.repoPath);
+        if (state !== "clean" && state !== "missing") {
+          kept.push(entry.spawnId);
+          return false;
+        }
+        const result = await removeWorktree(input.repoPath, {
           worktreePath: entry.parkedWorktreePath, branch: entry.parkedBranch,
         });
-        if (result.worktreeRemoved && result.branchDeleted) {
-          removeContainer(entry.spawnId);
-          removeImage(entry.spawnId);
-          fs.rmSync(entry.file, { force: true });
-          removed.push(entry.spawnId);
+        if (!result.worktreeRemoved) {
+          // Refused: it changed since it was classified. Keep it, and report it.
+          kept.push(entry.spawnId);
+          return false;
         }
+        if (!result.branchDeleted) return false;
+        removeContainer(entry.spawnId);
+        removeImage(entry.spawnId);
+        fs.rmSync(entry.file, { force: true });
+        removed.push(entry.spawnId);
+        return true;
       } catch {
         // Keep the manifest; the next park retries.
+        return false;
       }
+    };
+
+    // This park's own group: in full.
+    if (groups.has(own)) for (const entry of middles(own)) await capOne(entry);
+
+    // Other groups: bounded, from a rotating start.
+    const others = [...groups.keys()].filter((k) => k !== own).sort().flatMap(middles);
+    if (others.length === 0) return { removed, kept };
+    const now = input.now ?? Date.now;
+    const deadline = now() + Math.max(0, input.sweepTimeBudgetMs ?? PARKED_SWEEP_TIME_BUDGET_MS);
+    let removals = Math.max(0, input.sweepBudget ?? PARKED_SWEEP_BUDGET);
+    let inspections = Math.max(0, input.sweepInspectBudget ?? PARKED_SWEEP_INSPECT_BUDGET);
+    const start = (((input.sweepOffset ?? Math.floor(Math.random() * others.length)) % others.length) + others.length) % others.length;
+    for (let i = 0; i < others.length; i++) {
+      if (removals <= 0 || inspections <= 0 || now() >= deadline) break;
+      inspections--;
+      if (await capOne(others[(start + i) % others.length])) removals--;
     }
   } catch {
     // Parking hygiene must never fail the rollback.
   }
-  return removed;
+  return { removed, kept };
+}
+
+/** {@link capParkedSpawns}, returning only the removed spawn ids. */
+export async function pruneParkedSpawns(
+  input: Parameters<typeof capParkedSpawns>[0],
+  removers: ParkedSpawnRemovers = {},
+): Promise<string[]> {
+  return (await capParkedSpawns(input, removers)).removed;
 }
 
 /**
@@ -2815,8 +2877,8 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
               });
               // Repeated identical failures keep only the first and the latest
               // parked attempt per slice, not one per attempt.
-              const pruned = pruneParkedSpawns({ repoPath: input.repoPath, homeDir: input.homeDir, profile, sliceId, failureClass });
-              parkSpan.setAttributes({ "march.park.pruned": pruned.length });
+              const cap = await capParkedSpawns({ repoPath: input.repoPath, homeDir: input.homeDir, profile, sliceId, failureClass });
+              parkSpan.setAttributes({ "march.park.pruned": cap.removed.length, "march.park.kept_uncommitted": cap.kept.length });
             });
           }
           await removeAgentDeckManager(

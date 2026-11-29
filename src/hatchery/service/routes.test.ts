@@ -281,3 +281,55 @@ it("normalizes an abnormal worker exit before it can report the linked spawn", a
     vi.unstubAllEnvs();
   }
 });
+
+describe("GET /parked", () => {
+  const inventory = {
+    at: "2026-11-29T07:00:00.000Z",
+    profiles: {
+      march: { total: 2, dirty: 1, clean: 1, missing: 0, foreign: 0, unknown: 0 },
+      smithy: { total: 1, dirty: 0, clean: 0, missing: 1, foreign: 0, unknown: 0 },
+    },
+    parked: [
+      { spawnId: "a", sliceId: "s1", profile: "march", failureClass: "legacy:steward_send:castra_error", legacy: true,
+        parkedAt: "2026-07-05T00:00:00.000Z", stage: "steward_send", parkedWorktreePath: "/wt/a", parkedBranch: "parked/a", worktree: "dirty" },
+      { spawnId: "b", sliceId: "s2", profile: "march", failureClass: "worker_exit", legacy: false,
+        parkedAt: "2026-11-29T00:00:00.000Z", stage: "container_run", parkedWorktreePath: "/wt/b", parkedBranch: "parked/b", worktree: "clean" },
+      { spawnId: "c", sliceId: "s3", profile: "smithy", failureClass: "worker_exit", legacy: false,
+        parkedAt: "2026-11-29T01:00:00.000Z", stage: "container_run", parkedWorktreePath: null, parkedBranch: null, worktree: "missing" },
+    ],
+  } as const;
+
+  async function parkedApp() {
+    const get = vi.fn(async () => inventory as any);
+    const logger = { info() {}, error() {}, warn() {}, debug() {}, trace() {}, fatal() {}, silent() {}, level: "silent", child() { return this; } } as never;
+    const { app } = await buildServer({
+      store: new JobStore({ executor: async () => fakeResult() }), logger,
+      parked: { get, refresh: get, latest: () => inventory as any },
+    });
+    return { app, get };
+  }
+
+  it("serves the per-profile counts and every park", async () => {
+    const { app } = await parkedApp();
+    const res = await app.inject({ method: "GET", url: "/parked" });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.profiles.march.dirty).toBe(1);
+    expect(body.parked).toHaveLength(3);
+  });
+
+  it("filters by profile and worktree state", async () => {
+    const { app } = await parkedApp();
+    const res = await app.inject({ method: "GET", url: "/parked?profile=march&worktree=dirty" });
+    expect(res.statusCode).toBe(200);
+    expect(Object.keys(res.json().profiles)).toEqual(["march"]);
+    expect(res.json().parked.map((r: any) => r.spawnId)).toEqual(["a"]);
+  });
+
+  it("rejects an unknown worktree state", async () => {
+    const { app, get } = await parkedApp();
+    const res = await app.inject({ method: "GET", url: "/parked?worktree=wet" });
+    expect(res.statusCode).toBe(400);
+    expect(get).not.toHaveBeenCalled();
+  });
+});

@@ -7,6 +7,7 @@ import type {
 } from "@opentelemetry/api";
 import { getActiveOtel } from "./otel.js";
 import { REQUEST_LATENCY_BUCKETS_SECONDS } from "./histogram-buckets.js";
+import { PARKED_WORKTREE_STATES, type ParkedInventory } from "../hatchery/parked.js";
 
 /** Outcome label for an HTTP request: 2xx/3xx is success, else error. */
 export type RequestOutcome = "success" | "error";
@@ -120,6 +121,20 @@ function hatcheryInstruments(meter: Meter): HatcheryInstruments {
         const sample = sampleReadiness();
         if (sample) result.observe(sample.consecutiveFailures);
       });
+    // Parked failed spawns by profile and kept-worktree state:
+    // `worktree="dirty"` counts parks holding uncommitted worker patches. Both
+    // labels are bounded (profiles are few; states are a fixed set).
+    meter
+      .createObservableGauge("march.hatchery.parked_spawns", {
+        description: "Parked failed spawns by profile and kept-worktree state (missing|clean|dirty|foreign|unknown)",
+      })
+      .addCallback((result) => {
+        const inventory = sampleParked();
+        if (!inventory) return;
+        for (const [profile, summary] of Object.entries(inventory.profiles)) {
+          for (const worktree of PARKED_WORKTREE_STATES) result.observe(summary[worktree], { profile, worktree });
+        }
+      });
   }
   return {
     requests: requestsCounter!,
@@ -155,6 +170,27 @@ function sampleReadiness(): HatcheryReadinessSample | undefined {
  */
 export function registerHatcheryReadinessSource(source: () => HatcheryReadinessSample): void {
   readinessSource = source;
+  const otel = getActiveOtel();
+  if (!otel.enabled) return;
+  hatcheryInstruments(otel.getMeter());
+}
+
+let parkedSource: (() => ParkedInventory | undefined) | undefined;
+
+function sampleParked(): ParkedInventory | undefined {
+  try {
+    return parkedSource?.();
+  } catch {
+    return undefined; // telemetry must never throw into the SDK collect loop
+  }
+}
+
+/**
+ * Register the callback the parked gauge reads at collect time
+ * (`march_hatchery_parked_spawns{profile,worktree}`). No-op when telemetry is off.
+ */
+export function registerHatcheryParkedSource(source: () => ParkedInventory | undefined): void {
+  parkedSource = source;
   const otel = getActiveOtel();
   if (!otel.enabled) return;
   hatcheryInstruments(otel.getMeter());

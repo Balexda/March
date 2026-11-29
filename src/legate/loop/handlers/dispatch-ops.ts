@@ -38,6 +38,7 @@ import {
 import { buildSmithySpawnPrompt } from "../pure/messages.js";
 import { hashText } from "../pure/hash.js";
 import {
+  DISPATCH_RECOVERY_DOMAIN,
   DISPATCH_RECOVERY_LIMIT,
   recoveryAttemptKey,
   recoveryBudgetExhausted,
@@ -47,6 +48,7 @@ import {
   increaseDispatchRecoveryRate,
 } from "../pure/slice.js";
 import { parseMs } from "../pure/self-heal.js";
+import { backoffUntil } from "../pure/self-heal-pacer.js";
 import {
   isHeldPolicy,
   launchFailureFromReason,
@@ -98,11 +100,32 @@ export function describeHeldFailure(failure: LaunchFailure): string {
  * drain. `attempt` is the failure count so far (recovery counter + 1) so the
  * backoff doubles per failure.
  */
-function recordDispatchRecoveryFailure(state: any, sliceId: string, ts: string): void {
+function recordDispatchRecoveryFailure(
+  state: any,
+  sliceId: string,
+  ts: string,
+  failure?: { class?: string; retry?: string },
+): { retryAt?: string } {
   const counts = state?.transient_retry_counts && typeof state.transient_retry_counts === "object" ? state.transient_retry_counts : {};
   const used = Number.isFinite(counts[recoveryAttemptKey(sliceId)]) ? counts[recoveryAttemptKey(sliceId)] : 0;
   scheduleDispatchRecoveryBackoff(state, sliceId, used + 1, parseMs(ts));
   decreaseDispatchRecoveryRate(state);
+  // The scheduled time rides on the `slice.escalated` the caller emits, so the
+  // fold keeps it and a restart does not release the backoff.
+  const until = backoffUntil(state, DISPATCH_RECOVERY_DOMAIN, sliceId);
+  if (!(until > 0)) return {};
+  const retryAt = new Date(until).toISOString();
+  // The auto-retry leg, for both escalation sites: the trace says when the next
+  // attempt is, and the escalation carries the same time.
+  emitLoopSpan({
+    name: "legate.dispatch.backoff", traceKey: sliceId, root: false, error: true,
+    attributes: {
+      "march.failure_class": failure?.class ?? "unclassified",
+      "march.retry_policy": failure?.retry ?? "auto",
+      "march.retry_at": retryAt,
+    },
+  });
+  return { retryAt };
 }
 
 /** A judgement-request notification (the dispatch handler fires these). */
@@ -409,9 +432,9 @@ export async function launchDispatch(state: any, ts: string, item: any, sliceId:
       existing.last_action = ts;
       existing.last_action_note = "NEED: Hatchery dispatch launch failed: " + error;
       existing.launch_failure = undefined;
-      deps.emitTransition({ type: "slice.escalated", sliceId, reason: "hatchery_dispatch_failed" });
       // #460: same self-heal bookkeeping as the async drain — back off + decrease R.
-      recordDispatchRecoveryFailure(state, sliceId, ts);
+      const retry = recordDispatchRecoveryFailure(state, sliceId, ts);
+      deps.emitTransition({ type: "slice.escalated", sliceId, reason: "hatchery_dispatch_failed", ...retry });
       const culled = await cullOrphanedSteward(sliceId, existing.branch, error, ts, deps);
       if (culled) actions.push(culled);
       // Only bother the operator once auto-recovery is out of budget — within
@@ -580,12 +603,17 @@ export async function completePendingHatcheryDispatches(state: any, ts: string, 
     // Step 2: the structured class decides the retry. It rides on the folded
     // `slice.escalated` so a restart keeps the hold (no retry storm).
     slice.launch_failure = failure;
+    const held = isHeldPolicy(failure?.retry);
+    // #460: an `auto` failure schedules this slice's next exponential-backoff
+    // window + AIMD-decreases the recovery rate, so the loop keeps re-dispatching
+    // indefinitely but ever further apart and without stampeding after a burst.
+    // Scheduled before the emit so the escalation carries the next attempt time.
+    const retry = held && failure ? {} : recordDispatchRecoveryFailure(state, sliceId, ts, failure);
     if (!integrationFailure || failure) {
       deps.emitTransition({
-        type: "slice.escalated", sliceId, reason: "hatchery_dispatch_failed", ...(failure && { failure }),
+        type: "slice.escalated", sliceId, reason: "hatchery_dispatch_failed", ...(failure && { failure }), ...retry,
       });
     }
-    const held = isHeldPolicy(failure?.retry);
     if (held && failure) {
       // A failure that needs a change is not retried, so it neither schedules a
       // backoff nor slows other slices' recovery (it is not an outage).
@@ -594,11 +622,6 @@ export async function completePendingHatcheryDispatches(state: any, ts: string, 
         attributes: { "march.failure_class": failure.class, "march.retry_policy": failure.retry },
       });
       deps.log("[" + ts + "] dispatch " + sliceId + ": held (" + failure.class + ", " + failure.retry + ") — not retried");
-    } else {
-      // #460: schedule this slice's next exponential-backoff window + AIMD-decrease
-      // the recovery rate, so the loop keeps re-dispatching indefinitely but ever
-      // further apart and without stampeding after a burst.
-      recordDispatchRecoveryFailure(state, sliceId, ts);
     }
     // The spawn failed before reaching a useful steward; cull the session it may
     // have orphaned in Castra (timeout-ambiguity / crash case the Hatchery's own

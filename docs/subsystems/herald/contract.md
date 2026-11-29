@@ -66,6 +66,10 @@ fields. The fold keeps it as the slice's `escalationFailure`. An escalation with
 reason but no failure clears it, as do a fresh `slice.dispatched`, a
 `slice.recovery.requested`, and a `slice.stage.changed` to any stage other than
 `escalated`. Events without `failure` fold as before.
+It may also carry `retryAt`, the ISO time of the legate's next automatic
+re-dispatch; `POST /events` rejects a value that is not a timestamp. The fold
+keeps it as `escalationRetryAt` and clears it with `escalationFailure`; an
+escalation without `retryAt` clears it too.
 A new attempt clears the prior fallback. When `MARCH_LEGATE_OPERATOR_TOKEN`
 is set, this failure transition requires the bearer token.
 

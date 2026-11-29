@@ -219,7 +219,16 @@ export type EventBody =
    *  policy, and bounded evidence for a `hatchery_dispatch_failed` escalation —
    *  folded so a restart keeps the hold instead of re-dispatching. Optional:
    *  events from before it existed fold as before. */
-  | { type: "slice.escalated"; sliceId: string; reason?: string; failure?: LaunchFailure }
+  | {
+      type: "slice.escalated";
+      sliceId: string;
+      reason?: string;
+      failure?: LaunchFailure;
+      /** ISO time of the next automatic re-dispatch, when the legate scheduled
+       *  one (an `auto` launch failure on backoff). Folded so a restart keeps the
+       *  backoff instead of re-dispatching on its first tick. */
+      retryAt?: string;
+    }
   /**
    * A steward SELF-REPORT of its own state (push, not scrape): the steward's hook
    * fires when it parks, reads its last message chunk, and POSTs here. `classified`
@@ -447,6 +456,9 @@ export interface SliceState extends SliceActionKey {
    *  recovery request, a stage change out of `escalated`, or an escalation for a
    *  different reason. */
   escalationFailure?: LaunchFailure;
+  /** The next automatic re-dispatch time of this escalation, from
+   *  `slice.escalated.retryAt` (ISO). Cleared with {@link escalationFailure}. */
+  escalationRetryAt?: string;
   /** The steward's latest SELF-REPORT (#steward-self-report): its own classified
    *  state + a one-line summary, pushed via its hook (not scraped). The legate acts
    *  on `status` off the fold (e.g. `awaiting_input` → escalate). */
@@ -736,6 +748,7 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
           slice.stage = "hatchery-pending";
           delete slice.escalatedReason;
           delete slice.escalationFailure;
+          delete slice.escalationRetryAt;
         }
       }
       if (event.branch !== undefined) slice.branch = event.branch;
@@ -782,7 +795,10 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       if (event.worktreePath !== undefined) slice.worktreePath = event.worktreePath;
       if (event.spawnId !== undefined) slice.spawnId = event.spawnId;
       slice.stage = event.stage;
-      if (event.stage !== "escalated") delete slice.escalationFailure;
+      if (event.stage !== "escalated") {
+        delete slice.escalationFailure;
+        delete slice.escalationRetryAt;
+      }
       // A merge (operator-requested or the auto-merge gate) settles any pending
       // operator merge request (#593).
       if (event.stage === "merged") delete slice.mergeRequested;
@@ -837,6 +853,7 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
         slice.recoveryRung = event.rung ?? 0;
         delete slice.escalatedReason;
         delete slice.escalationFailure;
+        delete slice.escalationRetryAt;
       }
       for (const key of Object.keys(state.retries)) {
         if (key === event.sliceId || key.endsWith(":" + event.sliceId)) delete state.retries[key];
@@ -880,6 +897,13 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       if (event.reason !== undefined) {
         slice.escalatedReason = event.reason;
         if (!failure) delete slice.escalationFailure;
+      }
+      // The retry time belongs to this escalation alone: one without it (a held
+      // class, an older producer) must not inherit the previous one's.
+      if (typeof event.retryAt === "string" && Number.isFinite(Date.parse(event.retryAt))) {
+        slice.escalationRetryAt = event.retryAt;
+      } else {
+        delete slice.escalationRetryAt;
       }
       break;
     }

@@ -23,9 +23,11 @@
  * A {@link RetryDomain} names one domain's two `raw` locations. The durable count
  * lives in `transient_retry_counts` (folded via `retry.counted`, so it survives a
  * restart — callers still emit that event; the pacer only mutates the map). The
- * next-eligible timestamps live in the warm `backoffField` map (NOT folded — it
- * resets to empty on a cold start, which is the intended "re-probe promptly after
- * a restart" behavior).
+ * next-eligible timestamps live in the warm `backoffField` map. The pacer does not
+ * fold it; a domain that must keep its window across a restart records the time
+ * on its own event (dispatch recovery puts it on `slice.escalated.retryAt` and the
+ * cold-start rebuild seeds the map from the fold). Domains that don't (relaunch,
+ * CI-fix) reset to empty on a cold start and re-probe promptly.
  */
 import { backoffMs } from "./self-heal.js";
 

@@ -43,6 +43,15 @@ describe("validateEvent", () => {
     expect(validateEvent({ type: "slice.escalated", sliceId: "s1", reason: "hatchery_dispatch_failed" }).ok).toBe(true);
   });
 
+  it("accepts a slice.escalated retryAt timestamp and rejects anything else", () => {
+    const body = { type: "slice.escalated", sliceId: "s1", reason: "hatchery_dispatch_failed", retryAt: "2026-11-29T12:18:10.383Z" };
+    const res = validateEvent(body);
+    expect(res.ok).toBe(true);
+    expect(res.ok && (res.input as any).retryAt).toBe("2026-11-29T12:18:10.383Z");
+    expect(validateEvent({ ...body, retryAt: "soon" }).ok).toBe(false);
+    expect(validateEvent({ ...body, retryAt: 1795738653815 }).ok).toBe(false);
+  });
+
   it("validates integration attempt identity, deadline and terminal failure", () => {
     const launch = { type: "slice.dispatched", sliceId: "s1", attemptId: "attempt-1" };
     expect(validateEvent(launch).ok).toBe(false);

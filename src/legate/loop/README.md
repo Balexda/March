@@ -205,6 +205,10 @@ fresh-launch path (`recoverDispatch` → `launchDispatch`), gated two ways:
   in the way) and `adopt` (an open PR) are never re-dispatched, and
   `until_input_changes` (`agent_declined`) re-dispatches once when the task file or
   parent spec changes on the default branch (`rearmDeclinedHolds`).
+- the **next-attempt time**: an `auto` failure's backoff window rides on
+  `slice.escalated` as `retryAt`; Herald folds it (`escalationRetryAt`) and the
+  cold-start rebuild seeds `dispatch_recovery_backoff_until` from it, so a restart
+  doesn't re-dispatch every backed-off slice on its first tick.
 
 The recoverable class is selected by the pure `recoverableEscalations`
 (`pure/slice.ts`), disjoint from `dispatchableReady` (an escalated slice reads as
