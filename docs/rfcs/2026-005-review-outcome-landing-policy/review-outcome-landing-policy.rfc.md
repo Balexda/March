@@ -88,7 +88,7 @@ flowchart LR
   LED -->|at merge| TEL["Metrics + merge-span attributes<br/>review-outcomes dashboard"]
 ```
 
-**The landing policy is an opt-in findings block on a per-verb merge-policy row.** It sets which severities block, a Minor defer threshold, how *unknown* severity is treated (it blocks by default), and an optional per-PR cap on change-requesting rounds. One further switch lets the row treat a bot's CHANGES_REQUESTED as satisfied when every remaining finding is sub-blocking and deferred. That switch is accepted in a per-task-type row and rejected in profile-wide defaults. Once a head is approved, a pure decision, `decideLanding`, picks one of four outcomes. *Merge* applies when nothing sub-blocking is open. *Defer-and-merge* applies when the open sub-blocking threads number at or below the threshold. *Batched-fix* applies above the threshold. *Escalate* applies when the round cap is reached or the policy can't be satisfied. The threshold counts every open sub-blocking thread at approval time, not just the latest round. Only bot threads from the row's `botApprovers` can be deferred, so a human thread or a blocking-severity thread never takes the defer path. The outcome is recorded once per PR as a `slice.review.disposed` transition event. That event is the guard that keeps the batched fix's own push from starting another sweep; after it, the PR lands through the ordinary gate and the round cap. The round cap applies whether or not the head is approved, and a PR that reaches it escalates and never auto-merges.
+**The landing policy is an opt-in findings block on a per-verb merge-policy row.** It sets which severities block, a Minor defer threshold, how *unknown* severity is treated (it blocks by default), and an optional per-PR cap on change-requesting rounds. One further switch lets the row treat a bot's CHANGES_REQUESTED as satisfied when every remaining finding is sub-blocking and deferred. That switch is accepted in a per-task-type row and rejected in profile-wide defaults. Once a head is approved, a pure decision, `decideLanding`, picks one of four outcomes. While any open thread is at a blocking severity (including *unknown* when it blocks), neither *merge* nor *defer-and-merge* applies and the landing gate holds the PR; which outcome applies in that case is open (SD-003). *Merge* applies when no blocking or sub-blocking thread is open. *Defer-and-merge* applies when the open sub-blocking threads number at or below the threshold. *Batched-fix* applies above the threshold. *Escalate* applies when the round cap is reached or the policy can't be satisfied. The threshold counts every open sub-blocking thread at approval time, not just the latest round. Only bot threads from the row's `botApprovers` can be deferred, so a human thread or a blocking-severity thread never takes the defer path. The outcome is recorded once per PR as a `slice.review.disposed` transition event. That event is the guard that keeps the batched fix's own push from starting another sweep; after it, the PR lands through the ordinary gate and the round cap. The round cap applies whether or not the head is approved, and a PR that reaches it escalates and never auto-merges.
 
 **The steward is told what the policy decided.** The fix dispatch lists each finding with its severity, the PR's approval state, and the outcome the policy chose, so the steward knows which findings to fix and which were deferred instead of being told only to "address them and push". When the redesigned `smithy.fix` returns its structured per-item result, the legate records those resolutions in the ledger in place of the inferred ones. Until then, inference is the fallback.
 
@@ -136,7 +136,13 @@ The decisions below were settled while shaping this RFC, from the 2026-11-28 rev
 ## Specification Debt
 <!-- audience: reviewer; mode: reference; length: index table + 1-3 sentences per item; diagram: optional; examples: discouraged -->
 
-_No unresolved specification debt remains._
+| ID | Title | Source Category | Impact | Confidence | Origin |
+|----|-------|-----------------|--------|------------|--------|
+| SD-003 | blocking-thread-on-approved-head | review:CodeRabbit | High | Low | local |
+
+### SD-003 — blocking-thread-on-approved-head
+
+When a head is approved but an open thread is still at a blocking severity (for example a Major the reviewer approved past, or an *unknown* finding from a reviewer with no marker), the RFC now requires that neither *merge* nor *defer-and-merge* applies and that the gate holds the PR. Which outcome `decideLanding` then picks is an unresolved choice between (a) *batched-fix*: dispatch one fix covering the blocking threads, subject to the once-per-PR guard and the round cap, and (b) *escalate*: hand the PR to the operator, on the view that a reviewer approving past its own blocking finding needs a human.
 
 ### Resolved
 
@@ -233,7 +239,8 @@ This milestone ships its own `docs/Observability.md`, dashboard and `docs/subsys
 This milestone ships its own `docs/subsystems/legate/contract.md`, `docs/subsystems/herald/contract.md` (new event), `docs/Observability.md` and `march-review-outcomes.json` panel updates.
 
 **Success Criteria**:
-- A profile with no findings block gets exactly today's landing decisions on a replayed sample of PRs (G6).
+- A profile with neither a findings block nor `maxChangeRequestRounds` gets exactly today's landing decisions on a replayed sample of PRs (G6), apart from the G3 exception that a thread already at the three-round cap stays capped after a cold start.
+- On an approved head with an open thread at a blocking severity, `decideLanding` never returns `merge` or `defer-and-merge`, and the landing gate holds the PR until that thread is closed.
 - On an opted-in row, a PR at or below the threshold gets exactly one follow-up issue, "deferred" replies on each deferred thread, and a merge. A PR above the threshold gets exactly one batched fix, and its push starts no second sweep (G5).
 - A retried or restarted tick part-way through defer-and-merge reuses the existing issue and never files a duplicate. No merge happens without the issue having been filed.
 - A batched-fix dispatch that fails after its disposition is recorded is re-sent with the same batch on a later tick, emits an errored span, and the PR does not proceed through the ordinary gate in the meantime. A re-send after a crash that followed an accepted send starts no second fix.
