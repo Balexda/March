@@ -143,7 +143,11 @@ async function gitCommonDir(cwd: string): Promise<string> {
 
 function gitAsync(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, encoding: "utf-8", timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+    // SIGKILL on timeout: a git that ignores SIGTERM must not leave the call
+    // (and the rollback awaiting it) pending.
+    execFile("git", args, {
+      cwd, encoding: "utf-8", timeout: GIT_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
+    }, (err, stdout) => {
       if (err) reject(err);
       else resolve(stdout);
     });
