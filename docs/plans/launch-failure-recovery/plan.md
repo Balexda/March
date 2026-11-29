@@ -324,3 +324,100 @@ auto-retry escalation once.
 - About 42 parked worktrees from "message not delivered" or Castra-unreachable
   failures hold uncommitted, applied worker patches. Parking keeps them, but
   nothing surfaces them.
+
+## Outcome, part 2
+
+From [handoff 06](handoff-06-close-the-gaps.md), on the `march` stack on
+2026-11-29 from 07:13Z, all services on v0.3.4 (`0b58f5f9`). Read-only on both
+jobs: no Retry now, Requeue or Recover was pressed.
+
+### #759 live: not yet verified
+
+#759 (`ec339a34`) is merged but not released. The proof needs a Hatchery
+deploy, and that waits on the operator. Until then tessera keeps the
+`worker_exit` / `auto` class from 05:28Z. Its next attempt is 12:18:10Z, served
+by `/escalations` as "Retrying automatically". The checks to run after the
+deploy are in handoff 06 §1.
+
+### Why the queue is at 0 dispatchable: a stall, not correct waiting
+
+`/queue` serves only the actionable layer-0 frontier (9 items). The 14
+`blocked` rows are layer 1 of `smithy status --pending` on the plan checkout
+(`a54e630f`, `behind 0`). Each one was traced to the layer-0 node it waits on,
+through decomposed containers (feature → spec → task slice).
+
+There are 13 layer-0 nodes, and none of them can dispatch:
+
+| Layer-0 node | `/queue` decision | Why it doesn't dispatch |
+|---|---|---|
+| brood-cli-read-surface `02` S1 | `in_flight` | PR #545 is open, `CHANGES_REQUESTED`. Review threads are answered and it waits on a reviewer |
+| published-work-module-contract `02` S1 | `in_flight` | `implementing` since 2026-11-27 21:50Z (the "last dispatch") |
+| tessera `03` S1 | `recovery_backoff` | target job; #759 not deployed |
+| attach-helper `01` S1 | `held_operator` | target job (`ada24ade`) |
+| spawn-sandbox-security US3 (cut) | `archived_merged` | **slice-id collision**: id `01-spawn-f4-s3-cut` is held by merged PR #229, which did other work (US2 egress). US3 never got a tasks file |
+| containerized-service-contracts US3 (cut) | `archived_merged` | **slice-id collision**: id `…-f2-s3-cut` is held by merged PR #322 (the US1 Hatchery contract) |
+| multi-backend `02` S1 | `archived_closed` | PR #333 closed unmerged 2026-06-13 |
+| spawn-output-extraction `02` S1 | `archived_closed` | PR #346 closed unmerged 2026-07-02 |
+| github-triage `02` S1 | `archived_closed` | PR #726 closed unmerged 2026-11-25 |
+| multi-backend `05` S1 | not served | **partial merge**: PR #337 merged 1 of 3 tasks. Smithy marks the slice `in-progress`, which `actionableLayer0Items` skips by design; nothing resumes it |
+| profile-schema `04` S1 | not served | **partial merge**: PR #420, 1 of 3 tasks |
+| profile-schema `05` S1 | not served | **partial merge**: PR #433, 1 of 4 tasks (the slice is also `steward_awaiting_input`) |
+| layered-testing M4 | not served | a milestone container with no child artifact and no `next_action`, so not actionable |
+
+The 14 `blocked` rows, by what they wait on:
+
+| Waits on | Layer-1 rows |
+|---|---|
+| tessera (held target) | tessera `03` S2, tessera US7 |
+| attach-helper (held target) + PR #545 | brood F6 |
+| PR #545 (in flight) | brood-cli `02` S2 |
+| published-work US2 (in flight) | published-work US3, work-modules F2, F5, M2 |
+| partial merges #420 / #433 | profile-schema US8, hatchery F2 |
+| collision #229 | spawn-sandbox US6 |
+| collision #322 | layered-testing M3 |
+| closed PR #726 | issue-triage M2, M3 |
+
+**Verdict:** 6 of the 14 wait on work that is held or in flight, which is
+correct. The other 8 wait on frontier nodes that no engine path will ever move:
+
+- 2 slice-id collisions with merged PRs.
+- 3 PRs closed unmerged.
+- 3 partial merges.
+
+These are the same shapes the 2026-08-17 starvation diagnosis found (#229,
+#333, #346 are on both lists). The launch-failure work removed the retry noise
+but did not touch them. Nothing reports them: the 3 partial merges are not in
+`/queue` at all, and the archived ones show only as `archived_*`.
+
+Levers today, all operator decisions:
+
+- `march legate requeue <slice> --profile march` releases an `archived_*` row
+  (the two collisions, and the three closed PRs if they should be retried).
+- A partial merge needs the remaining tasks forged. The engine has no path for
+  this, because partial-merge dispatch was deleted in #144.
+
+**Proposal: put the visibility in the engine, and have the console render it.**
+`/queue` already computes the frontier, so make it serve a `waitsOn` row for each
+layer-1 node (the frontier slice and decision it waits on). It should also
+serve the layer-0 nodes it skips today (`in-progress` partial merges,
+non-actionable containers), each with a reason. The Now view then renders
+"N rows wait on attach-helper / tessera / PR #545 / a stale slice id" from that
+field. It should not re-derive the graph. Not built here: it is its own change.
+
+### Engine follow-ups (this PR)
+
+- A restart keeps the dispatch-recovery backoff. `slice.escalated.retryAt` is
+  folded and seeded on a cold start.
+- The parking cap covers pre-#752 parks and never removes a dirty worktree.
+- Dirty parks are visible through `GET /parked`, `march hatchery parked` and
+  `march_hatchery_parked_spawns`.
+
+### Still open
+
+- #759 live verification (above).
+- The 8 stalled rows above, and the `/queue` `waitsOn` visibility.
+- The SmithyCli issue (draft in #748) and Smithy readiness for gated slices.
+- `ada24ade` and SD-001/SD-006 are the operator's.
+- The 264 approved park removals from part 1 have not run: 475 manifests are
+  live. With this PR deployed, each new park removes up to 20 clean, capped
+  parks of its profile, so they drain automatically.

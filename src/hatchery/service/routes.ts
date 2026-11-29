@@ -6,10 +6,12 @@ import { createCastraClientFromEnv } from "../../castra/client.js";
 import {
   outcomeFromStatus,
   recordHatcheryRequest,
+  registerHatcheryParkedSource,
   registerHatcheryReadinessSource,
 } from "../../observability/hatchery-metrics.js";
 import { deriveReadiness, GitHubCredentialChecker, type GitHubCredentialCheck } from "./readiness.js";
 import type { JobStore } from "./jobs.js";
+import { createParkedInventoryCache, PARKED_WORKTREE_STATES, type ParkedInventoryCache } from "../parked.js";
 import type { SpawnRequest } from "./types.js";
 
 /** Injectable readiness probes (tests); defaults are the real local checks. */
@@ -26,6 +28,8 @@ export interface ReadinessProbes {
 export interface RoutesOptions {
   readonly store: JobStore;
   readonly readiness?: ReadinessProbes;
+  /** The parked-spawn inventory `GET /parked` and the parked gauge read. */
+  readonly parked?: ParkedInventoryCache;
 }
 
 export type SpawnRequestValidation =
@@ -167,6 +171,32 @@ export async function registerRoutes(
     });
     reply.code(body.state === "down" ? 503 : 200);
     return body;
+  });
+
+  // Parked failed spawns (#460) by profile and kept-worktree state. `dirty`
+  // parks hold uncommitted changes (an applied worker patch nobody committed);
+  // the cap never removes those, and nothing recovers them, so this is where
+  // they are visible. Read-only; served from a cache refreshed in the background.
+  const parked = opts.parked ?? createParkedInventoryCache();
+  registerHatcheryParkedSource(() => parked.latest());
+  app.get("/parked", async (request, reply) => {
+    const q = (request.query ?? {}) as { profile?: unknown; worktree?: unknown };
+    const profile = typeof q.profile === "string" && q.profile.trim() ? q.profile.trim() : undefined;
+    const worktree = typeof q.worktree === "string" && q.worktree.trim() ? q.worktree.trim() : undefined;
+    if (worktree !== undefined && !(PARKED_WORKTREE_STATES as readonly string[]).includes(worktree)) {
+      reply.code(400);
+      return { error: `worktree must be one of ${PARKED_WORKTREE_STATES.join(", ")}.` };
+    }
+    const inventory = await parked.get();
+    return {
+      ok: true,
+      at: inventory.at,
+      profiles: profile === undefined
+        ? inventory.profiles
+        : Object.fromEntries(Object.entries(inventory.profiles).filter(([p]) => p === profile)),
+      parked: inventory.parked.filter((r) =>
+        (profile === undefined || r.profile === profile) && (worktree === undefined || r.worktree === worktree)),
+    };
   });
 
   app.post("/spawns", async (request, reply) => {

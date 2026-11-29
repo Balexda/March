@@ -8,6 +8,7 @@ import { startHeartbeat } from "../../observability/hatchery-metrics.js";
 import { registerSpawnWithBrood } from "./brood-registration.js";
 import { JobStore, type JobStoreOptions } from "./jobs.js";
 import { registerRoutes, type ReadinessProbes } from "./routes.js";
+import { createParkedInventoryCache, type ParkedInventoryCache } from "../parked.js";
 
 export interface BuildServerOptions {
   /** Provide a pre-built store (e.g. with a fake executor) for tests. */
@@ -16,11 +17,14 @@ export interface BuildServerOptions {
   readonly logger?: FastifyBaseLogger;
   /** Override the `/readyz` probes (tests). */
   readonly readiness?: ReadinessProbes;
+  /** Override the parked-spawn inventory (tests). */
+  readonly parked?: ParkedInventoryCache;
 }
 
 export interface HatcheryServer {
   readonly app: FastifyInstance;
   readonly store: JobStore;
+  readonly parked: ParkedInventoryCache;
 }
 
 /** Build the Fastify app + job store. Testable in-process via `app.inject()`. */
@@ -38,9 +42,13 @@ export async function buildServer(
       logger,
     });
   const app = Fastify({ loggerInstance: logger });
-  await registerRoutes(app, { store, readiness: options.readiness });
-  return { app, store };
+  const parked = options.parked ?? createParkedInventoryCache();
+  await registerRoutes(app, { store, readiness: options.readiness, parked });
+  return { app, store, parked };
 }
+
+/** How often the service re-reads the parked-spawn inventory for the gauge. */
+const PARKED_REFRESH_MS = 5 * 60 * 1000;
 
 export interface StartServerOptions {
   readonly port?: number;
@@ -57,9 +65,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<voi
     options.port ?? Number(process.env.MARCH_HATCHERY_PORT?.trim() || "8080");
   const host = options.host ?? "0.0.0.0";
 
-  const { app, store } = await buildServer();
+  const { app, store, parked } = await buildServer();
   store.startReaper();
   const stopHeartbeat = startHeartbeat();
+  // Keep the parked gauge current without a request: read once at boot, then
+  // every few minutes (git status per kept worktree, a few at a time).
+  const refreshParked = () => {
+    parked.refresh().catch((err) => app.log.warn({ err }, "parked spawn inventory failed"));
+  };
+  refreshParked();
+  const parkedTimer = setInterval(refreshParked, PARKED_REFRESH_MS);
+  parkedTimer.unref?.();
 
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
@@ -67,6 +83,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<voi
     shuttingDown = true;
     app.log.info({ signal }, "hatchery service shutting down");
     stopHeartbeat();
+    clearInterval(parkedTimer);
     store.stopReaper();
     try {
       await app.close();

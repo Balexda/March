@@ -2,7 +2,7 @@ import { TesseraClientError } from "../../../tessera/client.js";
 import type { LoopMeta } from "../meta.js";
 import type { LoopState, MergeRequest, RequeueRequest, SliceExternalState, SmithyView } from "./types.js";
 import { looseSessionMatch, summarizeWorkers } from "../pure/session.js";
-import { dispatchableReady, isTerminalSlice } from "../pure/slice.js";
+import { DISPATCH_RECOVERY_BACKOFF_FIELD, dispatchableReady, isTerminalSlice } from "../pure/slice.js";
 import { actionableLayer0Items, queueDepth } from "../pure/smithy-graph.js";
 import { prSnapshotErrored, prSnapshotNumber, type ObservedSession, type SliceState, type SystemState } from "../../../herald/events.js";
 
@@ -270,6 +270,7 @@ function restoredActionKey(s: SliceState): Record<string, unknown> {
 export function rebuildWorkingState(sys: SystemState, meta: LoopMeta): any {
   const slices: Record<string, any> = {};
   const archivedSlices: Record<string, any> = {};
+  const dispatchRecoveryBackoff: Record<string, number> = {};
   for (const [sliceId, s] of Object.entries(sys.slices)) {
     // A recovered (tombstoned) slice (#238) carries no live/archived facts and must
     // not block re-dispatch — skip it so the rebuild reconstructs nothing for it; a
@@ -319,6 +320,12 @@ export function rebuildWorkingState(sys: SystemState, meta: LoopMeta): any {
     // The launch-failure class (step 2) is folded too, so a hold that needs a
     // change (unpushed work, a declined agent) is still a hold after a restart.
     if (s.escalationFailure && s.stage === "escalated") slice.launch_failure = s.escalationFailure;
+    // The auto-retry backoff's next attempt is folded too, so a restart waits for
+    // it instead of re-dispatching every backed-off escalation on its first tick.
+    if (s.escalationRetryAt && s.stage === "escalated") {
+      const until = Date.parse(s.escalationRetryAt);
+      if (Number.isFinite(until)) dispatchRecoveryBackoff[sliceId] = until;
+    }
     // Carry the graduated-recovery ladder rung (#412) so the rung driver (PR2)
     // resumes the walk at the right rung after a cold-start rebuild rather than
     // restarting it from zero.
@@ -338,6 +345,9 @@ export function rebuildWorkingState(sys: SystemState, meta: LoopMeta): any {
     slices,
     archived_slices: archivedSlices,
     transient_retry_counts: { ...sys.retries },
+    ...(Object.keys(dispatchRecoveryBackoff).length > 0 && {
+      [DISPATCH_RECOVERY_BACKOFF_FIELD]: dispatchRecoveryBackoff,
+    }),
   };
 }
 

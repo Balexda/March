@@ -449,6 +449,50 @@ describe("launch-failure classes — multi-tick", () => {
     expect(decision(outs.at(-1))).toBe("held_operator");
   });
 
+  it("restart mid-backoff: the recorded next attempt survives the rebuild (no re-dispatch before it)", async () => {
+    // Minute ticks, so the backoff (2 min, doubling) spans several of them.
+    const world = makeWorld({ outage: true, tickMs: 60 * 1000 });
+    const now = () => T0 + world.tick * world.tickMs;
+    const lastEscalation = () => world.emitted.filter((e) => e.type === "slice.escalated" && e.sliceId === SLICE).at(-1);
+    // Run until the loop has re-dispatched and failed again into a backoff window
+    // that spans several ticks (attempt counter > 0, so the window gates).
+    for (let i = 0; i < 60; i++) {
+      await tick(world);
+      const e = lastEscalation();
+      if (world.spawns.length >= 3 && e?.retryAt && Date.parse(e.retryAt) > now() + 2 * world.tickMs) break;
+    }
+    const escalated = lastEscalation();
+    expect(escalated?.retryAt).toEqual(expect.any(String));
+    const retryAt = Date.parse(escalated.retryAt);
+    expect(retryAt).toBeGreaterThan(now() + 2 * world.tickMs);
+
+    restart(world);
+    expect(world.raw.dispatch_recovery_backoff_until?.[SLICE]).toBe(retryAt);
+    expect(served(world)?.remediation?.nextAttemptAt).toBe(escalated.retryAt);
+    // Before the recorded time: still backing off, nothing dispatched.
+    const spawnsAtRestart = world.spawns.length;
+    while (now() + world.tickMs < retryAt) {
+      const out = await tick(world);
+      expect(decision(out)).toBe("recovery_backoff");
+    }
+    expect(world.spawns).toHaveLength(spawnsAtRestart);
+    // Once it is due, the loop re-dispatches exactly as before the restart.
+    await ticks(world, 2);
+    expect(world.spawns.length).toBe(spawnsAtRestart + 1);
+  });
+
+  it("a held escalation records no retry time, and a fresh dispatch drops a stale one", () => {
+    const base = { seq: 1, id: "e", ts: "2026-11-27T00:00:00Z", source: "legate", profile: "march" } as const;
+    const folded = foldEvents([
+      { ...base, seq: 1, id: "e1", type: "slice.escalated", sliceId: SLICE, reason: "hatchery_dispatch_failed", retryAt: "2026-11-27T01:00:00.000Z" },
+      { ...base, seq: 2, id: "e2", type: "slice.escalated", sliceId: SLICE, reason: "hatchery_dispatch_failed",
+        failure: { class: "agent_declined", retry: "until_input_changes", reason: "agent_declined" } },
+    ] as HeraldEvent[]);
+    expect(folded.slices[SLICE].escalationRetryAt).toBeUndefined();
+    const rebuilt = rebuildWorkingState(folded, { repo: { path: "/repo" } } as any);
+    expect(rebuilt.dispatch_recovery_backoff_until).toBeUndefined();
+  });
+
   it("restart mid-agent_declined hold: still held, and still re-arms on a plan change", async () => {
     const world = makeWorld();
     world.declineAt = new Set(["aaaaaaa1"]);

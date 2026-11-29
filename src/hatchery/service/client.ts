@@ -1,4 +1,5 @@
 import type { JobRecord, SpawnRequest } from "./types.js";
+import type { ParkedProfileSummary, ParkedSpawnRow, ParkedWorktreeState } from "../parked.js";
 
 const DEFAULT_BASE_URL = "http://localhost:8080";
 const POLL_INTERVAL_MS = 2000;
@@ -143,4 +144,38 @@ export async function runSpawnViaService(
   const baseUrl = options.baseUrl ?? resolveHatcheryUrl(options.env);
   const created = await postSpawn(baseUrl, request, options.fetchImpl);
   return pollUntilTerminal(baseUrl, created.id, options);
+}
+
+/** `GET /parked`: the parked failed spawns, by profile and kept-worktree state. */
+export interface ParkedListing {
+  readonly ok: true;
+  readonly at: string;
+  readonly profiles: Record<string, ParkedProfileSummary>;
+  readonly parked: ParkedSpawnRow[];
+}
+
+export async function getParked(
+  baseUrl: string,
+  query: { readonly profile?: string; readonly worktree?: ParkedWorktreeState } = {},
+  fetchImpl: FetchImpl = fetch,
+): Promise<ParkedListing> {
+  const params = new URLSearchParams();
+  if (query.profile) params.set("profile", query.profile);
+  if (query.worktree) params.set("worktree", query.worktree);
+  const qs = params.toString();
+  let res: Response;
+  try {
+    res = await fetchImpl(`${baseUrl}/parked${qs ? "?" + qs : ""}`, { signal: AbortSignal.timeout(30_000) });
+  } catch (err) {
+    throw new HatcheryClientError(
+      `Could not reach the hatchery service at ${baseUrl}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+  const body = await parseJsonBody(res);
+  if (res.status !== 200) {
+    throw new HatcheryClientError(bodyError(body, `hatchery GET /parked failed with status ${res.status}`), res.status);
+  }
+  return body as ParkedListing;
 }

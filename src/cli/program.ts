@@ -31,9 +31,13 @@ import { DEFAULT_MANAGER_GROUP } from "../hatchery/spawn-handoff.js";
 import { DEFAULT_LOOP_PORT, runLoop } from "../legate/loop/index.js";
 import { legatePost, legateServiceBase, resolveOperator } from "./legate-client.js";
 import {
+  getParked,
   HatcheryClientError,
+  resolveHatcheryUrl,
   runSpawnViaService,
 } from "../hatchery/service/client.js";
+import { formatParkedListing } from "./hatchery-parked.js";
+import { PARKED_WORKTREE_STATES, type ParkedWorktreeState } from "../hatchery/parked.js";
 import { runCastraServer } from "../castra/serve.js";
 import { CASTRA_TOKEN_ENV } from "../castra/config.js";
 import { CastraValidationError } from "../castra/types.js";
@@ -2129,6 +2133,33 @@ hatchery
       const message =
         err instanceof HatcheryClientError ? err.message : (err as Error).message;
       process.stderr.write(message + "\n");
+      process.exitCode = ERROR;
+    }
+  });
+
+hatchery
+  .command("parked")
+  .description("List parked failed spawns by profile; --dirty shows the parks holding uncommitted worker patches")
+  .option("--profile <name>", "Only this profile")
+  .option("--dirty", "List the parks whose worktree holds uncommitted changes")
+  .option("--worktree <state>", `List parks in this worktree state (${PARKED_WORKTREE_STATES.join(", ")})`)
+  .option("--json", "Print the raw GET /parked body")
+  .action(async (opts: { profile?: string; dirty?: boolean; worktree?: string; json?: boolean }) => {
+    commandHandled = true;
+    const worktree = opts.dirty ? "dirty" : opts.worktree?.trim() || undefined;
+    if (worktree !== undefined && !(PARKED_WORKTREE_STATES as readonly string[]).includes(worktree)) {
+      process.stderr.write(`--worktree must be one of ${PARKED_WORKTREE_STATES.join(", ")}.\n`);
+      process.exitCode = USAGE_ERROR;
+      return;
+    }
+    try {
+      const body = await getParked(resolveHatcheryUrl(), {
+        profile: opts.profile?.trim() || undefined, worktree: worktree as ParkedWorktreeState | undefined,
+      });
+      process.stdout.write(opts.json ? JSON.stringify(body, null, 2) + "\n" : formatParkedListing(body, { rows: worktree !== undefined }));
+      process.exitCode = SUCCESS;
+    } catch (err) {
+      process.stderr.write((err instanceof HatcheryClientError ? err.message : (err as Error).message) + "\n");
       process.exitCode = ERROR;
     }
   });

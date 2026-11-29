@@ -374,9 +374,11 @@ export const RECOVERABLE_ESCALATION_REASONS = new Set<string>(["hatchery_dispatc
  */
 export const DISPATCH_RECOVERY_LIMIT = 2;
 
-/** Warm working-state field (in `state.raw`, NOT folded — resets to empty on a
- *  cold start, like the relaunch backoff map): epoch-ms of each slice's next
- *  dispatch-recovery eligibility. */
+/** Working-state field (in `state.raw`): epoch-ms of each slice's next
+ *  dispatch-recovery eligibility. Warm, but each scheduled window also rides on
+ *  the `slice.escalated` event as `retryAt`, and the cold-start rebuild seeds this
+ *  map from the folded `escalationRetryAt` — so a restart keeps the backoff
+ *  instead of re-dispatching every backed-off slice on its first tick. */
 export const DISPATCH_RECOVERY_BACKOFF_FIELD = "dispatch_recovery_backoff_until";
 /** Warm working-state field: the dispatch-recovery AIMD rate R (max re-dispatches
  *  attempted per tick). Its own scalar, independent of relaunch's `recovery_rate`,

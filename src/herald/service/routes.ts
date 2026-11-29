@@ -243,6 +243,11 @@ export function validateEvent(rawBody: Record<string, unknown>): EventValidation
     }
     body.failure = failure;
   }
+  if (type === "slice.escalated" && body.retryAt !== undefined) {
+    if (typeof body.retryAt !== "string" || !Number.isFinite(Date.parse(body.retryAt))) {
+      return { ok: false, error: 'event "slice.escalated" retryAt must be an ISO timestamp.' };
+    }
+  }
   // Transition events carry the steward sessionId so Herald's fold learns the
   // slice→session link PR discovery is gated on (#210). It is optional, but when
   // present it must be a non-empty (non-whitespace) string across every type that

@@ -233,7 +233,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Share of spawn dispatch jobs that failed, over the dashboard time range. Tracks the async job outcome (march_hatchery_dispatches_total) — a POST /spawns returns 202 before the job runs, so HTTP request metrics never reflect a failed dispatch. This includes focused commit and branch publication failures.",
+      "description": "Share of spawn dispatch jobs that failed, over the dashboard time range. Tracks the async job outcome (march_hatchery_dispatches_total) \u2014 a POST /spawns returns 202 before the job runs, so HTTP request metrics never reflect a failed dispatch. This includes focused commit and branch publication failures.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -691,12 +691,134 @@
       "type": "timeseries"
     },
     {
+      "type": "row",
+      "id": 104,
+      "title": "Parked failed spawns",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 24
+      },
+      "panels": []
+    },
+    {
+      "type": "stat",
+      "id": 11,
+      "title": "Parks holding uncommitted worker patches",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Parked failed spawns whose kept worktree has uncommitted changes (march_hatchery_parked_spawns{worktree=\"dirty\"}). The parking cap never removes them and nothing recovers them. List them with `march hatchery parked --dirty`.",
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 25
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(march_hatchery_parked_spawns{worktree=\"dirty\", profile=~\"$profile\"})",
+          "legendFormat": "dirty"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 12,
+      "title": "Parked spawns by profile & worktree state",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "march_hatchery_parked_spawns by profile and kept-worktree state (missing|clean|dirty|foreign|unknown). The per-slice cap keeps the first and latest park per failure class; clean parks above that drain over subsequent parks.",
+      "gridPos": {
+        "h": 8,
+        "w": 18,
+        "x": 6,
+        "y": 25
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (profile, worktree) (march_hatchery_parked_spawns{profile=~\"$profile\"})",
+          "legendFormat": "{{profile}} {{worktree}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 33
       },
       "id": 103,
       "panels": [],
@@ -713,7 +835,7 @@
         "h": 10,
         "w": 24,
         "x": 0,
-        "y": 25
+        "y": 34
       },
       "id": 9,
       "options": {
@@ -754,7 +876,7 @@
         "h": 10,
         "w": 24,
         "x": 0,
-        "y": 35
+        "y": 44
       },
       "id": 10,
       "options": {},

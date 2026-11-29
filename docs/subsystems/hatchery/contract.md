@@ -180,6 +180,25 @@ Brood remains the authority on the terminal integration outcome after Hatchery
 restarts or evicts its job. [March vision](../../vision.md) ·
 [Operating philosophy](../../operating-philosophy.md).
 
+### `GET /parked`
+
+| Field | Contract |
+|-------|----------|
+| Method and path | `GET /parked` |
+| Request envelope | Optional query `profile` (one profile) and `worktree` (`missing` \| `clean` \| `dirty` \| `foreign` \| `unknown`). No body. |
+| Response envelope | `200` with `{ ok: true, at, profiles, parked }`. `profiles` maps each profile to `{ total, missing, clean, dirty, foreign, unknown }`; `parked` lists each parked spawn: `spawnId`, `sliceId`, `profile`, `failureClass`, `legacy`, `parkedAt`, `stage`, `parkedWorktreePath`, `parkedBranch` and `worktree`. |
+| Visible status or error behavior | An unknown `worktree` returns `400` with `{ "error": string }`. Read-only. Served from an inventory the service re-reads at boot and every 5 minutes (and on a request when older than that). |
+
+`worktree` is the state of the worktree a park kept:
+
+- `dirty`: uncommitted changes, such as an applied worker patch nobody committed.
+- `clean`: nothing uncommitted.
+- `missing`: no worktree, or it is gone.
+- `foreign`: the worktree belongs to another repo.
+- `unknown`: git could not tell.
+
+A legacy manifest is one written before #752, without `failureClass`, `repoPath` or `parkedAt`. It reports `legacy: true`, the class `legacy:<stage>:<reason>`, and the manifest's mtime as `parkedAt`. `march hatchery parked [--profile p] [--dirty | --worktree <state>] [--json]` prints this listing. The `march_hatchery_parked_spawns{profile,worktree}` gauge carries the same counts.
+
 ## Invariants
 
 - The service accepts a spawn request only after `prompt`, `backend`, and `repoPath` are present and usable by the HTTP boundary.
@@ -187,7 +206,7 @@ restarts or evicts its job. [March vision](../../vision.md) ·
 - Job status is one of `pending`, `running`, `succeeded`, or `failed`.
 - A successful job record exposes `result`; a failed job record exposes `error.message` and `error.failure`.
 - A recognized agent failure (for example an authentication failure in the logs) keeps its own class. Otherwise a worker that exits 3 with the scaffold's no-commit line is `agent_declined` (`until_input_changes`), and any other non-zero exit is `worker_exit` (`auto`). The line is `march-spawn: worker produced no commit and the worktree is clean`, alone on a line of the container's stdout. Hatchery classifies from the log it captures, which is the container's stdout only: stderr is not read, and the same text quoted inside the agent's own output does not count. A `manager.launch` collision is classified from the self-heal verdict: unsafe `open-pr` → `adopt`, unsafe `diverged` → `operator`, anything else → `auto`.
-- With `MARCH_HATCHERY_PARK_FAILED` set, the parked manifest records `failureClass` and `parkedAt`. It also records `repoPath`. Of a slice's parked spawns in the same repo and profile with the same class, only the first and the latest are kept; the rest are removed by the exact parked worktree path and branch the manifest names, then their kept container and image (never a blanket prune). Manifests without a `failureClass` or `repoPath` are left alone.
+- With `MARCH_HATCHERY_PARK_FAILED` set, the parked manifest records `failureClass` and `parkedAt`. It also records `repoPath`. Of a slice's parked spawns in the same repo and profile with the same class, only the first and the latest are kept; the rest are removed by the exact parked worktree path and branch the manifest names, then their kept container and image (never a blanket prune). The park's own group is capped in full. Each park then caps up to 20 parks of other groups of the same repo and profile, so a backlog drains over a few parks. Legacy manifests (before #752, without `failureClass`, `repoPath` or `parkedAt`) are pooled under `legacy:<stage>:<reason>`, where the reason is the normalized dispatch reason of the recorded error and an `[agent_failure_reason=…]` tag is kept. They are taken to belong to their profile's repo and ordered by manifest mtime. A park is removed only when its kept worktree is `clean` or gone: a worktree with uncommitted changes, one that belongs to another repo, or one git cannot read is never removed. The park span records `march.park.pruned` and `march.park.kept_uncommitted`.
 - Terminal job records may be evicted after the service's retention window, after which lookup is treated as an unknown job id.
 - `/readyz` is the dependency gate for useful service work; `/healthz` is only a basic process-health route. The container healthcheck uses `/healthz`, so a credential outage never restart-loops Hatchery.
 

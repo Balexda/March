@@ -9,6 +9,7 @@ import {
   outcomeFromStatus,
   recordHatcheryDispatch,
   recordHatcheryRequest,
+  registerHatcheryParkedSource,
   registerHatcheryReadinessSource,
   startHeartbeat,
 } from "./hatchery-metrics.js";
@@ -73,6 +74,17 @@ describe("hatchery-metrics", () => {
       registerHatcheryReadinessSource(() => ({ checks: { docker: true, castra: true, github: false }, consecutiveFailures: 5 }));
       recordHatcheryDispatch({ backend: "codex", taskType: "forge", profile: "march", outcome: "failure", reason: "tessera:unconfigured" });
     }).not.toThrow();
+  });
+
+  it("registers the parked-spawn gauge source without throwing, before and after the first inventory", () => {
+    expect(() => registerHatcheryParkedSource(() => undefined)).not.toThrow();
+    initOtel({ MARCH_OTEL: "1", MARCH_OTEL_ENDPOINT: "http://localhost:4318" });
+    expect(() => registerHatcheryParkedSource(() => ({
+      at: "2026-11-29T00:00:00Z",
+      profiles: { march: { total: 3, dirty: 1, clean: 1, missing: 1, foreign: 0, unknown: 0 } },
+      parked: [],
+    }))).not.toThrow();
+    expect(() => registerHatcheryParkedSource(() => { throw new Error("boom"); })).not.toThrow();
   });
 
   it("startHeartbeat returns a no-op stopper when disabled", () => {
