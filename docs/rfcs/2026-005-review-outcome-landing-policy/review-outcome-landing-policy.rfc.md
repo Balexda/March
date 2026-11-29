@@ -80,7 +80,7 @@ flowchart LR
   CAP -->|yes| ES
   CAP -->|no| CHK
   CHK -->|"all pass"| M
-  CHK -->|"only open eligible-bot Minors/nits fail, within threshold<br/>(or only an eligible bot's Minor/nit-only change request fails approvals)"| DEF
+  CHK -->|"every other check passes; open eligible-bot Minors/nits within threshold<br/>(approvals may fail only on an eligible bot's Minor/nit-only change request)"| DEF
   CHK -->|"blocking bot finding or eligible-bot Minors/nits over threshold"| BF
   DEF --> DIS
   BF --> DIS
@@ -122,7 +122,7 @@ The decisions below were settled while shaping this RFC, from the 2026-11-28 rev
 - **Per-thread fix rounds move into the fold for every profile.** The existing three-round cap resets on a cold start today. Fixing it is a durability fix, not a policy change, so it is not gated behind opt-in.
 - **The per-PR round cap needs no severity data.** It counts change-requesting rounds from the observed per-head review history, is unset by default, escalates when a PR reaches it (a cap of N escalates at the Nth change-requesting round), and never auto-merges.
 - **Telemetry and a two-week baseline come before any profile opts into the landing policy.** Thresholds and targets are set from measured data, not guessed.
-- **Landing is a set of parallel checks, not a sequence of gates (resolves SD-003).** A PR merges when CI is green, it is mergeable, March may merge it, it has the approvals its row requires, no blocking finding is unresolved, and no eligible Minor finding is unresolved, where at most the threshold of open Minors are deferred (issue filed, threads resolved) so the check can pass, and more than that are fixed. An open blocking finding simply fails its check, so it can never reach a merge. The Minor threshold counts every unresolved Minor finding on the PR, not just the latest round, so Minors can't accumulate across rounds below it.
+- **Landing is a set of parallel checks, not a sequence of gates (resolves SD-003).** A PR merges when CI is green, it is mergeable, March may merge it, it has the approvals its row requires, no blocking finding is unresolved, and no eligible Minor finding is unresolved, where at most the threshold of open Minors are deferred (issue filed, threads resolved) so the check can pass, and more than that are fixed. An open blocking finding simply fails its check, so it can never reach a merge. The Minor threshold counts every unresolved Minor or nit finding from the row's `botApprovers` on the PR, across all rounds and not just the latest one (findings from other bots never count), so Minors can't accumulate across rounds below it.
 - **Only bot threads from the row's `botApprovers` can be deferred.** A human reviewer's verdict and threads are never overridden.
 - **With CodeRabbit's `min_blocking_severity` off, the default is defer, reply, then request a re-review; treating CHANGES_REQUESTED as satisfied is an explicit per-row opt-in.** Without one of these the defer path would be dead code whenever the setting is off. The opt-in is rejected in profile-wide defaults, matching the existing rule that a profile-wide relaxation never bypasses an outstanding review.
 - **One follow-up issue per PR, never pooled and never auto-dispatched.** It carries RFC 2026-003's `automated` and `area:*` labels, a back-link to the PR, and a permalink and excerpt per finding. Pooling needs cross-PR state outside the fold.
