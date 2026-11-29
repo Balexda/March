@@ -340,6 +340,12 @@ export interface ParkedSpawnRemovers {
  *  pre-#752 parks) drains over several parks without stalling one rollback. */
 export const PARKED_SWEEP_BUDGET = 20;
 
+/** How many parks of OTHER slices one park may inspect, and for how long, so
+ *  parks that are kept (dirty, foreign, or slow for git) cannot stall the
+ *  rollback. Each sweep starts at a different point, so later sweeps get past them. */
+export const PARKED_SWEEP_INSPECT_BUDGET = 40;
+export const PARKED_SWEEP_TIME_BUDGET_MS = 30_000;
+
 export interface ParkedCapResult {
   /** Spawn ids whose park was removed. */
   readonly removed: string[];
@@ -354,8 +360,10 @@ export interface ParkedCapResult {
  *
  * The group of the park that just happened (`sliceId` + `failureClass`) is
  * capped in full. Then the other groups of this repo + profile are capped too,
- * up to {@link PARKED_SWEEP_BUDGET} removals, so parks of slices that never fail
- * again are still capped. Parks from before #752 (no `failureClass`, `repoPath`
+ * up to {@link PARKED_SWEEP_BUDGET} removals, {@link PARKED_SWEEP_INSPECT_BUDGET}
+ * inspections and {@link PARKED_SWEEP_TIME_BUDGET_MS}, starting at a random point
+ * among them, so parks of slices that never fail again are still capped over
+ * successive parks. Parks from before #752 (no `failureClass`, `repoPath`
  * or `parkedAt`) are pooled under their legacy class, taken to belong to the
  * profile's repo, and ordered by manifest mtime (see `parked.ts`).
  *
@@ -370,6 +378,10 @@ export async function capParkedSpawns(
   input: {
     readonly repoPath: string; readonly homeDir?: string; readonly profile: string;
     readonly sliceId: string; readonly failureClass: string; readonly sweepBudget?: number;
+    readonly sweepInspectBudget?: number; readonly sweepTimeBudgetMs?: number;
+    /** Where the sweep over other groups starts (tests); random by default. */
+    readonly sweepOffset?: number;
+    readonly now?: () => number;
   },
   removers: ParkedSpawnRemovers = {},
 ): Promise<ParkedCapResult> {
@@ -390,34 +402,51 @@ export async function capParkedSpawns(
       else groups.set(key, [entry]);
     }
     const own = input.sliceId + "\0" + input.failureClass;
-    const keys = [...groups.keys()].sort((a, b) => Number(b === own) - Number(a === own) || a.localeCompare(b));
-    let budget = Math.max(0, input.sweepBudget ?? PARKED_SWEEP_BUDGET);
-    for (const key of keys) {
+    // The middles of each group of more than two: everything but its first and latest.
+    const middles = (key: string): ParkedSpawn[] => {
       const entries = groups.get(key)!;
-      if (entries.length <= 2) continue;
+      if (entries.length <= 2) return [];
       entries.sort((a, b) => a.parkedAt.localeCompare(b.parkedAt) || a.spawnId.localeCompare(b.spawnId));
-      for (const entry of entries.slice(1, -1)) {
-        if (key !== own && budget <= 0) break;
-        try {
-          const state = await worktreeState(entry.parkedWorktreePath, input.repoPath);
-          if (state !== "clean" && state !== "missing") {
-            kept.push(entry.spawnId);
-            continue;
-          }
-          const result = removeWorktree(input.repoPath, {
-            worktreePath: entry.parkedWorktreePath, branch: entry.parkedBranch,
-          });
-          if (result.worktreeRemoved && result.branchDeleted) {
-            removeContainer(entry.spawnId);
-            removeImage(entry.spawnId);
-            fs.rmSync(entry.file, { force: true });
-            removed.push(entry.spawnId);
-            if (key !== own) budget--;
-          }
-        } catch {
-          // Keep the manifest; the next park retries.
+      return entries.slice(1, -1);
+    };
+    /** Remove one park if its worktree may go; true when it was removed. */
+    const capOne = async (entry: ParkedSpawn): Promise<boolean> => {
+      try {
+        const state = await worktreeState(entry.parkedWorktreePath, input.repoPath);
+        if (state !== "clean" && state !== "missing") {
+          kept.push(entry.spawnId);
+          return false;
         }
+        const result = removeWorktree(input.repoPath, {
+          worktreePath: entry.parkedWorktreePath, branch: entry.parkedBranch,
+        });
+        if (!(result.worktreeRemoved && result.branchDeleted)) return false;
+        removeContainer(entry.spawnId);
+        removeImage(entry.spawnId);
+        fs.rmSync(entry.file, { force: true });
+        removed.push(entry.spawnId);
+        return true;
+      } catch {
+        // Keep the manifest; the next park retries.
+        return false;
       }
+    };
+
+    // This park's own group: in full.
+    if (groups.has(own)) for (const entry of middles(own)) await capOne(entry);
+
+    // Other groups: bounded, from a rotating start.
+    const others = [...groups.keys()].filter((k) => k !== own).sort().flatMap(middles);
+    if (others.length === 0) return { removed, kept };
+    const now = input.now ?? Date.now;
+    const deadline = now() + Math.max(0, input.sweepTimeBudgetMs ?? PARKED_SWEEP_TIME_BUDGET_MS);
+    let removals = Math.max(0, input.sweepBudget ?? PARKED_SWEEP_BUDGET);
+    let inspections = Math.max(0, input.sweepInspectBudget ?? PARKED_SWEEP_INSPECT_BUDGET);
+    const start = (((input.sweepOffset ?? Math.floor(Math.random() * others.length)) % others.length) + others.length) % others.length;
+    for (let i = 0; i < others.length; i++) {
+      if (removals <= 0 || inspections <= 0 || now() >= deadline) break;
+      inspections--;
+      if (await capOne(others[(start + i) % others.length])) removals--;
     }
   } catch {
     // Parking hygiene must never fail the rollback.

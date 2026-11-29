@@ -2148,7 +2148,9 @@ hatchery
     commandHandled = true;
     const worktree = opts.dirty ? "dirty" : opts.worktree?.trim() || undefined;
     if (worktree !== undefined && !(PARKED_WORKTREE_STATES as readonly string[]).includes(worktree)) {
-      process.stderr.write(`--worktree must be one of ${PARKED_WORKTREE_STATES.join(", ")}.\n`);
+      const error = `--worktree must be one of ${PARKED_WORKTREE_STATES.join(", ")}.`;
+      if (opts.json) console.log(JSON.stringify({ ok: false, error }, null, 2));
+      process.stderr.write(error + "\n");
       process.exitCode = USAGE_ERROR;
       return;
     }
@@ -2159,7 +2161,9 @@ hatchery
       process.stdout.write(opts.json ? JSON.stringify(body, null, 2) + "\n" : formatParkedListing(body, { rows: worktree !== undefined }));
       process.exitCode = SUCCESS;
     } catch (err) {
-      process.stderr.write((err instanceof HatcheryClientError ? err.message : (err as Error).message) + "\n");
+      const error = err instanceof HatcheryClientError ? err.message : (err as Error).message;
+      if (opts.json) console.log(JSON.stringify({ ok: false, error }, null, 2));
+      process.stderr.write(error + "\n");
       process.exitCode = ERROR;
     }
   });

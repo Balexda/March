@@ -126,21 +126,14 @@ export const PARKED_WORKTREE_STATES: readonly ParkedWorktreeState[] = ["missing"
 
 const GIT_TIMEOUT_MS = 10_000;
 
-function stateFrom(repoPath: string | undefined, commonDir: string, porcelain: string): ParkedWorktreeState {
-  if (repoPath !== undefined) {
-    let expected: string;
-    try {
-      expected = fs.realpathSync(path.join(repoPath, ".git"));
-    } catch {
-      return "unknown";
-    }
-    if (commonDir !== expected) return "foreign";
-  }
-  return porcelain.trim().length > 0 ? "dirty" : "clean";
-}
-
-function resolveCommonDir(worktreePath: string, raw: string): string {
-  const p = path.resolve(worktreePath, raw.trim());
+/**
+ * The canonical shared git directory of a checkout, asked of git. A linked
+ * worktree's `.git` is a pointer file, so `<path>/.git` is not the shared
+ * directory; `--git-common-dir` is, for both a main and a linked checkout.
+ */
+async function gitCommonDir(cwd: string): Promise<string> {
+  const raw = (await gitAsync(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
+  const p = path.resolve(cwd, raw);
   try {
     return fs.realpathSync(p);
   } catch {
@@ -161,9 +154,12 @@ function gitAsync(cwd: string, args: string[]): Promise<string> {
 export async function parkedWorktreeState(worktreePath: string | undefined, repoPath?: string): Promise<ParkedWorktreeState> {
   if (!worktreePath || !fs.existsSync(worktreePath)) return "missing";
   try {
-    const commonDir = resolveCommonDir(worktreePath, await gitAsync(worktreePath, ["rev-parse", "--git-common-dir"]));
+    if (repoPath !== undefined) {
+      const [own, expected] = await Promise.all([gitCommonDir(worktreePath), gitCommonDir(repoPath)]);
+      if (own !== expected) return "foreign";
+    }
     const porcelain = await gitAsync(worktreePath, ["status", "--porcelain", "--untracked-files=normal"]);
-    return stateFrom(repoPath, commonDir, porcelain);
+    return porcelain.trim().length > 0 ? "dirty" : "clean";
   } catch {
     return "unknown";
   }

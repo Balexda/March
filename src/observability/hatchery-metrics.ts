@@ -121,7 +121,7 @@ function hatcheryInstruments(meter: Meter): HatcheryInstruments {
         const sample = sampleReadiness();
         if (sample) result.observe(sample.consecutiveFailures);
       });
-    // Parked failed spawns by profile and kept-worktree state (handoff 06):
+    // Parked failed spawns by profile and kept-worktree state:
     // `worktree="dirty"` counts parks holding uncommitted worker patches. Both
     // labels are bounded (profiles are few; states are a fixed set).
     meter

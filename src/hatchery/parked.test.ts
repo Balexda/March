@@ -162,7 +162,8 @@ describe("parked spawn cap over pre-#752 parks", () => {
     }));
 
     const result = await capParkedSpawns(
-      { repoPath: dir, homeDir: home, profile: "march", sliceId: own, failureClass: "worker_exit", sweepBudget: 1 }, noDocker,
+      { repoPath: dir, homeDir: home, profile: "march", sliceId: own, failureClass: "worker_exit", sweepBudget: 1, sweepOffset: 0 },
+      noDocker,
     );
     // Own pool: 3 removed. Legacy pool: only one of its three, the oldest middle.
     expect(result.removed).toEqual(["20261129-000001", "20261129-000002", "20261129-000003", legacy[1].spawnId]);
@@ -173,6 +174,37 @@ describe("parked spawn cap over pre-#752 parks", () => {
     expect((await capParkedSpawns(
       { repoPath: dir, homeDir: home, profile: "march", sliceId: own, failureClass: "worker_exit" }, noDocker,
     )).removed.sort()).toEqual([legacy[2].spawnId, legacy[3].spawnId].sort());
+  });
+
+  it("bounds inspection of other pools, and a later sweep starting elsewhere gets past kept parks", async () => {
+    const dir = repo();
+    const home = tmpDir("parked-home-");
+    const parent = tmpDir("parked-wt-");
+    // Two other pools of four: two middles each. The first pool's middles are dirty.
+    const a = [0, 1, 2, 3].map((i) => legacyPark(dir, home, parent, {
+      spawnId: `20260705-5555${i}0`, sliceId: "a-us1-s1-forge", mtime: new Date(Date.UTC(2026, 6, 5, i)), dirty: i === 1 || i === 2,
+    }));
+    const b = [0, 1, 2, 3].map((i) => legacyPark(dir, home, parent, {
+      spawnId: `20260705-6666${i}0`, sliceId: "b-us1-s1-forge", mtime: new Date(Date.UTC(2026, 6, 5, i)),
+    }));
+    const input = { repoPath: dir, homeDir: home, profile: "march", sliceId: "z", failureClass: "worker_exit", sweepInspectBudget: 2 };
+
+    // From the start: the budget is spent on the two dirty parks and nothing is removed.
+    expect(await capParkedSpawns({ ...input, sweepOffset: 0 }, noDocker))
+      .toEqual({ removed: [], kept: [a[1].spawnId, a[2].spawnId] });
+    // Starting elsewhere reaches the removable ones.
+    expect((await capParkedSpawns({ ...input, sweepOffset: 2 }, noDocker)).removed)
+      .toEqual([b[1].spawnId, b[2].spawnId]);
+
+    // A slow check spends the time budget: no further inspection starts.
+    let calls = 0;
+    let clock = 0;
+    const slow = await capParkedSpawns(
+      { ...input, sweepInspectBudget: 10, sweepTimeBudgetMs: 1_000, sweepOffset: 0, now: () => clock },
+      { ...noDocker, worktreeState: async () => { calls++; clock += 5_000; return "unknown"; } },
+    );
+    expect(calls).toBe(1);
+    expect(slow.removed).toEqual([]);
   });
 
   it("never removes a park whose worktree belongs to another repo", async () => {
@@ -217,5 +249,24 @@ describe("parked spawn inventory", () => {
 
     const marchOnly = await inventoryParkedSpawns({ homeDir: home, profile: "march", repoPaths: { march: dir } });
     expect(Object.keys(marchOnly.profiles)).toEqual(["march"]);
+  });
+
+  it("treats parks as this repo's when the profile checkout is itself a linked worktree", async () => {
+    const dir = repo();
+    const other = repo();
+    const home = tmpDir("parked-home-");
+    const parent = tmpDir("parked-wt-");
+    // The profile's repoPath is a linked worktree: its `.git` is a pointer file.
+    const profileCheckout = path.join(tmpDir("parked-profile-"), "March");
+    git(dir, "worktree", "add", "-q", "-b", "profile-checkout", profileCheckout);
+    expect(fs.statSync(path.join(profileCheckout, ".git")).isFile()).toBe(true);
+    legacyPark(dir, home, parent, { spawnId: "20260705-400001", sliceId: "a", mtime: new Date("2026-07-05T01:00:00Z"), dirty: true });
+    legacyPark(dir, home, parent, { spawnId: "20260705-400002", sliceId: "b", mtime: new Date("2026-07-05T02:00:00Z") });
+    legacyPark(other, home, parent, { spawnId: "20260705-400003", sliceId: "c", mtime: new Date("2026-07-05T03:00:00Z") });
+
+    const inv = await inventoryParkedSpawns({ homeDir: home, repoPaths: { march: profileCheckout } });
+    expect(inv.parked.map((r) => [r.spawnId, r.worktree])).toEqual([
+      ["20260705-400001", "dirty"], ["20260705-400002", "clean"], ["20260705-400003", "foreign"],
+    ]);
   });
 });
