@@ -370,21 +370,29 @@ export function assess(state: LoopState): BabysitDecision[] {
     const worker = workers.get(sessionId);
     const ext = state.perSlice[sliceId] || {};
     if (!worker) {
-      // A failed verdict is a fact about the work, so the slice is held for a
-      // human even when the Steward that reported it is already gone. Relaunch
-      // does not re-attach a Steward to a failed review, so without this the
-      // slice would sit in `implementing` with nothing acting on it.
-      const failed = ext.stewardReview;
-      if (!slice.pr && slice.stage === "implementing" && failed?.verdict === "failed" && !ext.stewardPublished &&
-          slice.steward_review_escalated_for !== failed.at) {
-        out.push({
-          kind: "steward-review-failed",
-          sliceId,
-          sessionId,
-          reviewAt: failed.at,
-          requestKey: "steward-review-failed:" + sliceId + ":" + failed.at,
-          detail: reviewFailedDetail(failed.summary, slice.worktree_path),
-        });
+      // A review verdict is a fact about the work, so the failed-review hold is
+      // raised and released whether or not the Steward that reported it is
+      // still there. Relaunch does not re-attach a Steward to a failed review
+      // or to an escalated slice, so without this a failed slice would sit in
+      // `implementing` with nothing acting on it, and a hold corrected in the
+      // preserved checkout (a newer verdict) would never be released.
+      const review = ext.stewardReview;
+      const reviewHeld = slice.stage === "escalated" && slice.escalated_reason === "steward_review_failed";
+      if (review && !slice.pr && !ext.stewardPublished && (slice.stage === "implementing" || reviewHeld) &&
+          slice.steward_review_escalated_for !== review.at) {
+        if (review.verdict === "failed") {
+          out.push({
+            kind: "steward-review-failed",
+            sliceId,
+            sessionId,
+            reviewAt: review.at,
+            requestKey: "steward-review-failed:" + sliceId + ":" + review.at,
+            detail: reviewFailedDetail(review.summary, slice.worktree_path),
+          });
+        } else if (reviewHeld) {
+          // Back to `implementing`; relaunch re-attaches a Steward to publish.
+          out.push({ kind: "steward-review-cleared", sliceId, sessionId, verdict: review.verdict });
+        }
       }
       continue;
     }

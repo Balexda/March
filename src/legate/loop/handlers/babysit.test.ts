@@ -1246,6 +1246,28 @@ describe("Steward publication (review verdict → publish prompt → reported PR
     expect(assess(approved)).toEqual([]);
   });
 
+  it("releases a failed-review hold on a newer verdict even when the Steward is gone", async () => {
+    const state = parked({ worktree_path: "/wt/x" }, { stewardReview: review("failed") });
+    const d = deps();
+    await tick(state, d);
+    state.sessions = []; // the session died while the slice was held
+    // A second failed review still reaches the operator.
+    state.perSlice.s!.stewardReview = review("failed", { at: "2026-05-20T00:59:20Z", summary: "still failing" });
+    const again = await tick(state, d);
+    expect(kindsOf(again.decisions)).toEqual(["steward-review-failed"]);
+    expect(d.requestJudgement).toHaveBeenCalledTimes(2);
+    // The operator corrects the preserved checkout and reports a new verdict.
+    state.perSlice.s!.stewardReview = review("passed", { at: "2026-05-20T00:59:30Z" });
+    const cleared = await tick(state, d);
+    expect(cleared.decisions).toEqual([{ kind: "steward-review-cleared", sliceId: "s", sessionId: "w", verdict: "passed" }]);
+    expect(state.slices.s).toMatchObject({ stage: "implementing", implementing_started_at: NOW });
+    expect(state.slices.s.escalated_reason).toBeUndefined();
+    expect(cleared.c.emitTransition).toHaveBeenCalledWith({ type: "slice.stage.changed", sliceId: "s", stage: "implementing" });
+    // Released: the slice is relaunch's now, and babysit sends nothing to a missing session.
+    expect(assess(state)).toEqual([]);
+    expect(d.sendMessage).not.toHaveBeenCalled();
+  });
+
   it("acts on nothing while the Steward is still running", () => {
     expect(assess(parked({}, { stewardReview: review("passed") }, "running"))).toEqual([]);
     expect(assess(parked({}, { stewardReview: review("failed") }, "running"))).toEqual([]);
