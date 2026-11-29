@@ -17,7 +17,7 @@ import {
 import { parseExtractionResult } from "./extraction.js";
 import { registerIntegrationRoutes } from "./integration-routes.js";
 import { workspaceReclaimActive } from "./teardown-deadline.js";
-import { isExpectDiscard } from "../../shared/branch-discard.js";
+import { isExpectDiscard, toExpectDiscard } from "../../shared/branch-discard.js";
 import { WORKSPACE_RECLAIMING_CODE } from "./types.js";
 import { extractionReadiness } from "./extraction-readiness.js";
 import {
@@ -632,7 +632,7 @@ export async function registerRoutes(
     // Herald accepts on `slice.requeue.requested`.
     if (body.expectDiscard !== undefined && !isExpectDiscard(body.expectDiscard)) {
       reply.code(400);
-      return { error: "expectDiscard must be {branch: string (1-256 chars), headSha: hex sha (7-64) | null}." };
+      return { error: "expectDiscard must be {branch: string (1-256 chars), headSha: hex sha (7-64) | null, commitCount?: integer}." };
     }
     const traceparent = inboundTraceparent(request.headers);
     try {
@@ -643,7 +643,7 @@ export async function registerRoutes(
           kill: body.kill === true,
           reason: asString(body.reason),
           ...(body.expectDiscard !== undefined
-            ? { expectDiscard: { branch: body.expectDiscard.branch, headSha: body.expectDiscard.headSha } }
+            ? { expectDiscard: toExpectDiscard(body.expectDiscard) }
             : {}),
         },
         traceparent,

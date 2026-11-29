@@ -57,7 +57,14 @@ re-attaching to its just-killed steward). `recovery` runs **after** `castra-reco
 *prepares* a stuck slice — un-escalates it — for the gentle owner to heal next
 tick, and descends a rung once that owner's budget is spent) and **before**
 `dispatch` (so its last-resort rung-3 nuke frees the still-ready item for a fresh
-re-dispatch this same tick).
+re-dispatch this same tick). For a slice with no PR, rung 3 first reclaims the
+workspace through the requeue handler's Brood teardown (`teardownIncarnation`),
+and refuses when that would lose unpushed commits (launch-failure recovery step
+3: "Start over" folds into requeue). An operator recover on an `agent_declined`
+hold is **Retry now** (re-arm once, no teardown).
+
+`GET /escalations` serves one engine-chosen `remediation` per escalated slice
+(`pure/remediation.ts`); the console renders it and derives nothing itself.
 
 | Handler | What it does |
 |---------|--------------|

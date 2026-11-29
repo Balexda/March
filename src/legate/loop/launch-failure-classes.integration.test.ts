@@ -22,10 +22,11 @@ import {
   recoverDispatch,
 } from "./handlers/dispatch-ops.js";
 import type { DispatchIoDeps } from "./handlers/dispatch-io.js";
-import { dispatchSliceId } from "./pure/dispatch-id.js";
+import { dispatchBranch, dispatchSliceId } from "./pure/dispatch-id.js";
 import { rebuildWorkingState } from "./state/sense.js";
 import { foldEvents, type HeraldEvent } from "../../herald/events.js";
 import type { LaunchFailure } from "../../hatchery/launch-failure.js";
+import { escalationsForWorkingState } from "./http.js";
 
 const GROUP = "legate-workers";
 const T0 = Date.parse("2026-11-27T00:00:00Z");
@@ -37,7 +38,8 @@ const ITEM = {
   next_action: { command: "smithy.forge", arguments: [TASKS, "1"] },
 };
 const SLICE = dispatchSliceId(ITEM);
-const BRANCH = "feature/smithy/forge/x-us1-s1";
+/** The local branch agent-deck creates for the slice (what Brood tears down). */
+const BRANCH = "feature/" + dispatchBranch(ITEM);
 
 /** The stateful world the fake Hatchery and Herald read. */
 interface World {
@@ -60,6 +62,14 @@ interface World {
   sessions: { id: string; status: string; group: string }[];
   emitted: any[];
   blobReads: number;
+  /** Brood's registry: incarnation id → the branch it owns (teardown deletes it). */
+  brood: Map<string, string>;
+  /** A pending operator requeue (the fold's `requeueRequested`) and its seq. */
+  requeue?: { seq: number; closePr: boolean; expectDiscard?: { branch: string; headSha: string | null } };
+  /** Operator recover requests to drain on the next tick. */
+  recoverRequests: string[];
+  /** Wall time between ticks (default an hour, so any backoff elapses). */
+  tickMs: number;
 }
 
 function makeWorld(over: Partial<World> = {}): World {
@@ -77,11 +87,14 @@ function makeWorld(over: Partial<World> = {}): World {
     sessions: [],
     emitted: [],
     blobReads: 0,
+    brood: new Map(),
+    recoverRequests: [],
+    tickMs: 60 * 60 * 1000,
     ...over,
   };
 }
 
-const nowIso = (world: World) => new Date(T0 + world.tick * 60 * 60 * 1000).toISOString();
+const nowIso = (world: World) => new Date(T0 + world.tick * world.tickMs).toISOString();
 
 /** The fake Hatchery's verdict on one spawn request, against the world NOW. */
 function runSpawn(world: World, request: any): any {
@@ -97,12 +110,20 @@ function runSpawn(world: World, request: any): any {
     });
   }
   const unpushed = world.branches.get(BRANCH);
+  if (unpushed && unpushed.length === 0) {
+    // A leftover branch with nothing unpushed that Hatchery did not clean (the
+    // #745 shape): agent-deck refuses to create it again. Retried with backoff.
+    return fail(`agent-deck launch failed: branch '${BRANCH}' already exists`, {
+      class: "branch_collision", retry: "auto", reason: "branch_collision",
+      evidence: { branch: BRANCH, verdict: "safe:orphan-ref" },
+    });
+  }
   if (unpushed) {
     return fail(`branch '${BRANCH}' already exists\n\nOrphan branch ${BRANCH} was NOT auto-removed: unsafe to remove (diverged).`, {
       class: "branch_collision", retry: "operator", reason: "branch_collision",
       evidence: {
         branch: BRANCH, verdict: "unsafe:diverged", worktreePath: "/wt/x",
-        commits: unpushed, commitCount: unpushed.length, touchedFileCount: 13,
+        commits: [...unpushed].reverse(), commitCount: unpushed.length, touchedFileCount: 13,
       },
     });
   }
@@ -159,6 +180,8 @@ function senseFrom(world: World): LoopState {
     perSlice: pr !== undefined
       ? { [SLICE]: { pr: { number: pr, url: "u/" + pr, state: "OPEN" } } }
       : {},
+    requeueRequests: world.requeue ? [{ sliceId: SLICE, ...world.requeue }] : [],
+    recoveryRequests: world.recoverRequests.splice(0),
   } as any;
 }
 
@@ -172,8 +195,18 @@ function makeCtx(world: World): HandlerContext {
       async removeSession() { return { removed: true }; },
       async recoverSessions() { return { recovered: [] }; },
     } as any,
-    broodTeardown: vi.fn(async () => ({ ok: true, notTracked: false, detail: "" })),
-    broodRegister: vi.fn(async () => ({ ok: true, detail: "" })),
+    // Brood's exact-path teardown: removes the branch the incarnation owns.
+    broodTeardown: vi.fn(async (id: string) => {
+      const branch = world.brood.get(id);
+      if (branch === undefined) return { ok: false, notTracked: true, detail: "not tracked" };
+      world.branches.delete(branch);
+      world.brood.delete(id);
+      return { ok: true, notTracked: false, detail: "" };
+    }),
+    broodRegister: vi.fn(async (input: any) => {
+      world.brood.set(input.id, input.branch);
+      return { ok: true, detail: "" };
+    }),
     broodRetire: vi.fn(async () => ({ ok: true, notTracked: false, detail: "" })),
     emitTransition: (e: any) => world.emitted.push(e),
     emit: vi.fn(),
@@ -199,13 +232,43 @@ function deps(world: World): CoordinatorDeps {
       },
     },
     relaunch: { worktreeExists: () => true, ensureWorktree: async () => {} },
+    requeue: {
+      closePr: async () => {},
+      deleteRemoteBranch: async () => false,
+      findWorktreeForBranch: (_repo, branch) => (world.branches.has(branch) ? "/wt/x" : undefined),
+      // What deleting the branch would lose, from the world's git.
+      lostWork: (_repo, branch) => {
+        const commits = world.branches.get(branch);
+        return commits === undefined
+          ? { exists: false, commitCount: 0, commits: [] }
+          : { exists: true, commitCount: commits.length, commits: [...commits].reverse(), touchedFileCount: 13 };
+      },
+    },
   };
 }
 
 /** Run one tick an hour after the last (so any backoff window can elapse). */
 async function tick(world: World) {
   world.tick++;
-  return runTick(deps(world));
+  const before = world.emitted.length;
+  const out = await runTick(deps(world));
+  // The fold clears a pending requeue once its tombstone or refusal drains back.
+  if (world.requeue && world.emitted.slice(before).some((e) =>
+    e.sliceId === SLICE && (e.type === "slice.requeue.refused" || (e.type === "slice.recovery.requested" && e.rung === 3)))) {
+    world.requeue = undefined;
+  }
+  return out;
+}
+
+/** What `GET /escalations` serves for the slice right now. */
+const served = (world: World) => escalationsForWorkingState(world.raw).find((e) => e.task === SLICE);
+
+let seq = 1000;
+/** The operator presses the served remediation's requeue (with its confirmation). */
+function requeueAsServed(world: World): void {
+  const remediation = served(world)?.remediation;
+  expect(remediation?.action).toBe("requeue");
+  world.requeue = { seq: ++seq, closePr: false, ...(remediation?.expectDiscard ? { expectDiscard: remediation.expectDiscard } : {}) };
 }
 
 async function ticks(world: World, n: number) {
@@ -354,5 +417,116 @@ describe("launch-failure classes — multi-tick", () => {
     await ticks(world, 2);
     expect(world.spawns).toHaveLength(2);
     expect(slice(world).stage).toBe("implementing");
+  });
+});
+
+describe("one remediation per escalation — multi-tick (step 3)", () => {
+  const ADA = "ada24ade" + "0".repeat(32);
+  const NEXT = "c0ffee00" + "0".repeat(32);
+
+  it("diverged collision: serves Discard and requeue naming the SHA; a confirmed requeue deletes it and the next dispatch succeeds", async () => {
+    const world = makeWorld({ branches: new Map([[BRANCH, [ADA]]]) });
+    await ticks(world, 3);
+    expect(world.spawns).toHaveLength(1);
+
+    const remediation = served(world)?.remediation;
+    expect(remediation).toMatchObject({
+      action: "requeue",
+      destructive: true,
+      title: "Discard and requeue",
+      discards: { branch: BRANCH, commits: [ADA], commitCount: 1, filesTouched: 13 },
+      expectDiscard: { branch: BRANCH, headSha: ADA },
+    });
+    expect(remediation?.explanation).toContain("`ada24ade`");
+
+    requeueAsServed(world);
+    await tick(world);
+    // Brood's teardown removed the branch; the same tick re-dispatched the item.
+    expect(world.branches.has(BRANCH)).toBe(false);
+    expect(world.emitted).toContainEqual({ type: "slice.recovery.requested", sliceId: SLICE, rung: 3 });
+    for (let i = 0; i < 3 && slice(world)?.stage !== "implementing"; i++) await tick(world);
+    expect(slice(world).stage).toBe("implementing");
+    expect(slice(world).worker_session_id).toMatch(/^steward-/);
+    expect(world.spawns).toHaveLength(2);
+  });
+
+  it("the branch gains a commit between view and confirm: the requeue is refused and nothing is deleted", async () => {
+    const world = makeWorld({ branches: new Map([[BRANCH, [ADA]]]) });
+    await ticks(world, 2);
+    requeueAsServed(world); // confirmed against head ada24ade
+    world.branches.set(BRANCH, [ADA, NEXT]); // someone commits before the tick acts
+
+    await tick(world);
+    expect(world.branches.get(BRANCH)).toEqual([ADA, NEXT]);
+    expect(world.emitted).toContainEqual(expect.objectContaining({ type: "slice.requeue.refused", sliceId: SLICE }));
+    expect(world.emitted).not.toContainEqual({ type: "slice.recovery.requested", sliceId: SLICE, rung: 3 });
+    expect(slice(world).stage).toBe("escalated");
+    expect(world.spawns).toHaveLength(1);
+    // The remediation now names what is really there.
+    expect(served(world)?.remediation).toMatchObject({
+      action: "requeue", destructive: true,
+      discards: { commits: [NEXT, ADA], commitCount: 2 },
+      expectDiscard: { branch: BRANCH, headSha: NEXT },
+    });
+
+    // Confirming the new set goes through.
+    requeueAsServed(world);
+    await ticks(world, 2);
+    expect(world.branches.has(BRANCH)).toBe(false);
+    expect(slice(world).stage).toBe("implementing");
+  });
+
+  it("no-PR slice, nothing to lose: recover's rung 3 reclaims the workspace and the next dispatch does not collide", async () => {
+    // The #745 gap through the ladder: a leftover branch with nothing unpushed.
+    // Ticks a minute apart, like the live loop: between auto-retries (backoff
+    // >= 2 min) the slice sits escalated, colliding on every attempt.
+    const world = makeWorld({ branches: new Map([[BRANCH, []]]), tickMs: 60 * 1000 });
+    for (let i = 0; i < 8 && slice(world)?.stage !== "escalated"; i++) await tick(world);
+    expect(world.spawns.length).toBeGreaterThanOrEqual(2); // it keeps colliding
+    expect(slice(world)).toMatchObject({ stage: "escalated", launch_failure: { class: "branch_collision", retry: "auto" } });
+    const attempts = world.spawns.length;
+
+    world.recoverRequests.push(SLICE);
+    await tick(world);
+    expect(world.branches.has(BRANCH)).toBe(false);
+    for (let i = 0; i < 3 && slice(world)?.stage !== "implementing"; i++) await tick(world);
+    expect(slice(world).stage).toBe("implementing");
+    expect(world.spawns.length).toBe(attempts + 1);
+  });
+
+  it("no-PR slice with unpushed commits: recover's rung 3 refuses, the commits stay, the remediation is Discard and requeue", async () => {
+    const world = makeWorld({ branches: new Map([[BRANCH, [ADA]]]) });
+    await ticks(world, 2);
+
+    world.recoverRequests.push(SLICE);
+    const out = await tick(world);
+    expect(out.results.recovery.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unpushed_work" }));
+    expect(world.branches.get(BRANCH)).toEqual([ADA]);
+    expect(world.emitted).not.toContainEqual({ type: "slice.recovery.requested", sliceId: SLICE, rung: 3 });
+    expect(slice(world).stage).toBe("escalated");
+    expect(slice(world).recovery_rung).toBeUndefined();
+    expect(served(world)?.remediation).toMatchObject({
+      action: "requeue", destructive: true, title: "Discard and requeue", expectDiscard: { headSha: ADA },
+    });
+    await ticks(world, 3);
+    expect(world.spawns).toHaveLength(1);
+    expect(world.branches.get(BRANCH)).toEqual([ADA]);
+  });
+
+  it("agent_declined: Retry now (recover) dispatches exactly once, then holds again on a second decline", async () => {
+    const world = makeWorld();
+    world.declineAt = new Set(["aaaaaaa1"]);
+    await ticks(world, 3);
+    expect(world.spawns).toHaveLength(1);
+    expect(served(world)?.remediation).toMatchObject({ action: "retry_now", destructive: false, title: "Retry now" });
+
+    world.recoverRequests.push(SLICE);
+    await ticks(world, 5);
+    // Exactly one more spawn, which declined again: held, no loop, nothing torn down.
+    expect(world.spawns).toHaveLength(2);
+    expect(slice(world)).toMatchObject({ stage: "escalated", launch_failure: { class: "agent_declined" } });
+    expect(slice(world).operator_rearm).toBeUndefined();
+    expect(world.emitted).not.toContainEqual({ type: "slice.recovery.requested", sliceId: SLICE, rung: 3 });
+    expect(served(world)?.remediation?.action).toBe("retry_now");
   });
 });

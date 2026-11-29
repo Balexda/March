@@ -229,6 +229,7 @@ describe("escalationsForWorkingState (pure)", () => {
         detail: 'Steward is parked on an interactive prompt awaiting your selection: "How should I resolve …?".',
         escalated_at: "2026-06-14T08:00:00.000Z",
         failure: null,
+        remediation: expect.objectContaining({ action: "respond", destructive: false }),
       },
     ]);
   });
@@ -490,6 +491,26 @@ describe("POST /slices/:sliceId/requeue (#588)", () => {
       expect(res.statusCode).toBe(202);
       expect(res.json()).toMatchObject({ ok: true, requested: true });
       expect(seen).toEqual({ profile: "march", sliceId: "s1", closePr: false, operator: "jb", reason: "asked then died" });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("passes a confirmed expectDiscard through and 400s a malformed one (step 3)", async () => {
+    let seen: RequeueInput | null = null;
+    const app = buildLoopServer(ctxWithRequeue((i) => (seen = i), { ok: true, profile: "march", sliceId: "s1", requested: true, closesPr: null }));
+    try {
+      const sha = "ada24ade" + "0".repeat(32);
+      const ok = await app.inject({
+        method: "POST", url: "/slices/s1/requeue",
+        payload: { profile: "march", expectDiscard: { branch: "feature/b", headSha: sha, commitCount: 2 } },
+      });
+      expect(ok.statusCode).toBe(202);
+      expect(seen).toMatchObject({ expectDiscard: { branch: "feature/b", headSha: sha, commitCount: 2 } });
+      for (const expectDiscard of [{ branch: "" }, { branch: "b", headSha: "zz" }, { branch: "b", headSha: sha, commitCount: 1.5 }, ["b"], "b"]) {
+        const bad = await app.inject({ method: "POST", url: "/slices/s1/requeue", payload: { profile: "march", expectDiscard } });
+        expect(bad.statusCode).toBe(400);
+      }
     } finally {
       await app.close();
     }

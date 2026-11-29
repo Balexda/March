@@ -5,6 +5,7 @@ import type { LoopSnapshot } from "./runtime.js";
 import { releasableArchive } from "./pure/slice.js";
 import { buildInfo } from "../../shared/build-info.js";
 import { parseLaunchFailure, type LaunchFailure } from "../../hatchery/launch-failure.js";
+import { remediationFor, type ExpectDiscard, type Remediation } from "./pure/remediation.js";
 
 /**
  * HTTP API for the profile-agnostic Legate service, built on Fastify. The
@@ -140,6 +141,13 @@ export interface RequeueInput {
   operator?: string;
   /** Why (attribution; also the PR-close comment). */
   reason?: string;
+  /**
+   * The discard set the operator confirmed (launch-failure recovery step 3): the
+   * escalation's `remediation.expectDiscard`, echoed verbatim. The requeue is
+   * refused (nothing deleted) when the branch's unpushed head no longer matches.
+   * Omitted = unconfirmed: today's behavior, attributed as such.
+   */
+  expectDiscard?: ExpectDiscard;
 }
 
 /** Result of a requeue request (also the HTTP response body). */
@@ -216,6 +224,23 @@ export function readOperatorFields(body: Record<string, unknown>): { ok: true; f
   const operator = typeof body.operator === "string" ? body.operator.trim() : "";
   const reason = typeof body.reason === "string" ? body.reason.trim() : "";
   return { ok: true, fields: { ...(operator ? { operator } : {}), ...(reason ? { reason } : {}) } };
+}
+
+/** Parse the optional requeue `expectDiscard: {branch, headSha}` (step 3). */
+export function readExpectDiscard(raw: unknown): { ok: true; value?: ExpectDiscard } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true };
+  const bad = { ok: false as const, error: "expectDiscard must be {branch: string, headSha: commit sha | null, commitCount?: integer}." };
+  if (typeof raw !== "object" || Array.isArray(raw)) return bad;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.branch !== "string" || r.branch.length === 0 || r.branch.length > 256) return bad;
+  const headSha = r.headSha === undefined ? null : r.headSha;
+  if (headSha !== null && (typeof headSha !== "string" || !/^[0-9a-f]{7,64}$/i.test(headSha))) return bad;
+  const count = r.commitCount;
+  if (count !== undefined && (typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > 1_000_000)) return bad;
+  return {
+    ok: true,
+    value: { branch: r.branch, headSha: headSha as string | null, ...(typeof count === "number" ? { commitCount: count } : {}) },
+  };
 }
 
 /** HTTP status for a lever result: 202 on success, else its hint (404 for unknowns). */
@@ -345,6 +370,14 @@ export interface EscalationEntry {
    * Null when the escalation carries none.
    */
   failure: LaunchFailure | null;
+  /**
+   * The ONE action the engine chose for this escalation (launch-failure recovery
+   * step 3): a bounded `action`, whether it is `destructive`, server-owned
+   * `title` / `explanation` copy, what it `discards`, the `expectDiscard` to
+   * send back with a requeue, and `nextAttemptAt` for auto-retried launches. The
+   * console renders it and never derives its own.
+   */
+  remediation: Remediation | null;
 }
 
 /** Extract the escalated slices from a profile's working state (pure; testable) —
@@ -367,6 +400,7 @@ export function escalationsForWorkingState(workingState: any): EscalationEntry[]
       detail: typeof s.last_action_note === "string" ? s.last_action_note : null,
       escalated_at: s.steward_awaiting_input_at ?? s.steward_stuck_at ?? s.last_action ?? null,
       failure: parseLaunchFailure(s.launch_failure) ?? null,
+      remediation: remediationFor({ sliceId, slice: s, raw: workingState, nowMs: Date.now() }),
     });
   }
   return out;
@@ -699,6 +733,11 @@ export function buildLoopServer(ctx: LoopHttpContext): FastifyInstance {
         return { ok: false, error: `${field} must be a boolean.` };
       }
     }
+    const expect = readExpectDiscard(body.expectDiscard);
+    if (!expect.ok) {
+      reply.code(400);
+      return { ok: false, error: expect.error };
+    }
     const attribution = readOperatorFields(body);
     if (!attribution.ok) {
       reply.code(400);
@@ -713,6 +752,7 @@ export function buildLoopServer(ctx: LoopHttpContext): FastifyInstance {
       sliceId,
       closePr: body.closePr === true,
       ...(body.releaseMerged === true ? { releaseMerged: true } : {}),
+      ...(expect.value ? { expectDiscard: expect.value } : {}),
       ...attribution.fields,
     });
     reply.code(leverStatus(result));

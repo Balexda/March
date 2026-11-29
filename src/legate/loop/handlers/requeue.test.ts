@@ -2,7 +2,7 @@
  * @l0 @deterministic @ci
  */
 import { describe, expect, it, vi } from "vitest";
-import { apply, assess, MAX_REQUEUE_ATTEMPTS, type RequeueDeps } from "./requeue.js";
+import { apply, assess, checkConfirmedDiscard, MAX_REQUEUE_ATTEMPTS, type RequeueDeps } from "./requeue.js";
 import type { HandlerContext, LoopState, RequeueRequest } from "../state/types.js";
 import { classifyReady } from "../pure/slice.js";
 import { dispatchSliceId } from "../pure/dispatch-id.js";
@@ -315,5 +315,176 @@ describe("releasing an archived hold frees the plan row (#592 end to end)", () =
     expect(classifyReady(state.raw, [item])[0]).toMatchObject({ decision: "archived_closed", heldBy: { sliceId: sid, prNumber: 333 } });
     await apply(assess(state), ctx(), state, deps());
     expect(classifyReady(state.raw, [item])[0].decision).toBe("dispatch");
+  });
+});
+
+describe("requeue: confirmed discard (launch-failure recovery step 3)", () => {
+  const SHA = "ada24ade" + "0".repeat(32);
+  const NEW = "c0ffee00" + "0".repeat(32);
+  const BRANCH = "feature/smithy/forge/x";
+  const failed = () => loopState({
+    raw: { slices: { s1: { stage: "escalated", escalated_reason: "hatchery_dispatch_failed", branch: "smithy/forge/x", worker_session_id: null } } },
+  });
+  const loss = (commits: string[]) => ({ exists: true, commitCount: commits.length, commits, touchedFileCount: 3 });
+
+  it("checkConfirmedDiscard: matches the confirmed head, refuses a moved or unconfirmed one, allows fewer", () => {
+    expect(checkConfirmedDiscard({ branch: BRANCH, headSha: SHA }, BRANCH, loss([SHA]))).toEqual({ ok: true });
+    expect(checkConfirmedDiscard({ branch: BRANCH, headSha: SHA.slice(0, 8) }, BRANCH, loss([SHA]))).toEqual({ ok: true });
+    expect(checkConfirmedDiscard({ branch: BRANCH, headSha: SHA }, BRANCH, { exists: false, commitCount: 0, commits: [] })).toEqual({ ok: true });
+    expect(checkConfirmedDiscard({ branch: BRANCH, headSha: SHA }, BRANCH, loss([]))).toEqual({ ok: true });
+    expect(checkConfirmedDiscard({ branch: BRANCH, headSha: SHA }, BRANCH, loss([NEW, SHA]))).toMatchObject({ ok: false, refuse: true });
+    expect(checkConfirmedDiscard({ branch: BRANCH, headSha: null }, BRANCH, loss([SHA]))).toMatchObject({ ok: false, refuse: true });
+    expect(checkConfirmedDiscard({ branch: "feature/other", headSha: null }, BRANCH, loss([]))).toMatchObject({ ok: false, refuse: true });
+    expect(checkConfirmedDiscard({ branch: BRANCH, headSha: SHA }, BRANCH, undefined)).toMatchObject({ ok: false, refuse: false });
+  });
+
+  it("refuses when the branch moved: no teardown, unpushed work recorded, refusal emitted", async () => {
+    const s = failed();
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const c = ctx();
+    const res = await apply(assess(s), c, s, deps({ lostWork: () => loss([NEW, SHA]) }));
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(c.broodRegister).not.toHaveBeenCalled();
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-refused" }));
+    expect(emitted(c)).toContainEqual(expect.objectContaining({ type: "slice.requeue.refused", sliceId: "s1" }));
+    expect(emitted(c)).not.toContainEqual(expect.objectContaining({ type: "slice.recovery.requested" }));
+    expect(s.raw.slices.s1.unpushed_work).toMatchObject({ branch: BRANCH, commits: [NEW, SHA], commitCount: 2 });
+  });
+
+  it("proceeds when the confirmation matches, and records the requeue as confirmed", async () => {
+    const s = failed();
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const c = ctx();
+    const res = await apply(assess(s), c, s, deps({ lostWork: () => loss([SHA]) }));
+    expect(c.broodTeardown).toHaveBeenCalled();
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-done", confirmed: true }));
+    expect(c.broodTeardown).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      expectDiscard: { branch: BRANCH, headSha: SHA },
+    }));
+  });
+
+  it("refuses when Brood's re-check finds a commit ours missed: branch kept, work recorded, no tombstone", async () => {
+    const s = failed();
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({
+        ok: false, notTracked: false, deferred: true, detail: "teardown x: tearing-down",
+        refusal: { reason: "discard_moved", branch: BRANCH, observedHead: NEW, commitCount: 2, detail: "discard refused: branch moved" },
+      }),
+    });
+    const lostWork = vi.fn().mockReturnValueOnce(loss([SHA])).mockReturnValueOnce(loss([NEW, SHA]));
+    const d = deps({ lostWork });
+    const res = await apply(assess(s), c, s, d);
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-refused", detail: expect.stringContaining("discard refused") }));
+    expect(res.failures).toEqual([]);
+    expect(d.deleteRemoteBranch).not.toHaveBeenCalled();
+    expect(emitted(c)).toContainEqual(expect.objectContaining({ type: "slice.requeue.refused", sliceId: "s1" }));
+    expect(emitted(c)).not.toContainEqual(expect.objectContaining({ type: "slice.recovery.requested" }));
+    expect(s.raw.slices.s1.unpushed_work).toMatchObject({ branch: BRANCH, commits: [NEW, SHA], commitCount: 2 });
+    expect(s.raw.slices.s1).toBeDefined();
+  });
+
+  it("keeps Brood's observed head as evidence when the fresh read fails", async () => {
+    const s = failed();
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({
+        ok: false, notTracked: false, deferred: true, detail: "teardown x: tearing-down",
+        refusal: { reason: "discard_moved", branch: BRANCH, observedHead: NEW, commitCount: 2, detail: "discard refused" },
+      }),
+    });
+    const lostWork = vi.fn().mockReturnValueOnce(loss([SHA])).mockReturnValueOnce(undefined);
+    const res = await apply(assess(s), c, s, deps({ lostWork }));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-refused" }));
+    expect(s.raw.slices.s1.unpushed_work).toMatchObject({ branch: BRANCH, commits: [NEW], commitCount: 2 });
+  });
+
+  it("retries a discard_moved refusal that names no commit, instead of completing it without evidence", async () => {
+    const s = failed();
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({
+        ok: false, notTracked: false, deferred: true, detail: "teardown x: tearing-down",
+        refusal: { reason: "discard_moved", branch: BRANCH, detail: "discard refused" },
+      }),
+    });
+    const lostWork = vi.fn().mockReturnValueOnce(loss([SHA])).mockReturnValueOnce(undefined);
+    const res = await apply(assess(s), c, s, deps({ lostWork }));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-failed", attempts: 1 }));
+    expect(emitted(c)).not.toContainEqual(expect.objectContaining({ type: "slice.requeue.refused" }));
+  });
+
+  it("an unverified Brood refusal retries like any failed teardown", async () => {
+    const s = failed();
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({
+        ok: false, notTracked: false, deferred: true, detail: "teardown x: tearing-down",
+        refusal: { reason: "unverified", branch: BRANCH, detail: "discard refused: git timed out" },
+      }),
+    });
+    const res = await apply(assess(s), c, s, deps({ lostWork: () => loss([SHA]) }));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-failed", attempts: 1 }));
+    expect(emitted(c)).not.toContainEqual(expect.objectContaining({ type: "slice.requeue.refused" }));
+  });
+
+  it("stops a live steward BEFORE reading what the delete would lose, so it cannot commit in between", async () => {
+    const s = failed();
+    s.raw.slices.s1.worker_session_id = "live-1";
+    s.sessionsById.set("live-1", { id: "live-1", status: "running" } as any);
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const order: string[] = [];
+    const c = ctx({
+      castra: { removeSession: vi.fn(async () => { order.push("stop"); return { removed: true }; }) } as any,
+    });
+    const res = await apply(assess(s), c, s, deps({ lostWork: () => { order.push("check"); return loss([SHA]); } }));
+    expect(order).toEqual(["stop", "check"]);
+    expect(c.castra.removeSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "live-1", pruneWorktree: false }));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-done", confirmed: true }));
+  });
+
+  it("also stops a live steward re-keyed onto the same worktree (different session id)", async () => {
+    const s = failed();
+    s.raw.slices.s1.worktree_path = "/wt/x";
+    s.sessions = [{ id: "relaunched-2", worktree_path: "/wt/x", status: "running" }, { id: "other", worktree_path: "/wt/y" }] as any;
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const order: string[] = [];
+    const c = ctx({
+      castra: { removeSession: vi.fn(async (a: any) => { order.push("stop:" + a.sessionId); return { removed: true }; }) } as any,
+    });
+    await apply(assess(s), c, s, deps({ lostWork: () => { order.push("check"); return loss([SHA]); } }));
+    expect(order).toEqual(["stop:relaunched-2", "check"]);
+  });
+
+  it("a failed steward stop deletes nothing and retries", async () => {
+    const s = failed();
+    s.raw.slices.s1.worker_session_id = "live-1";
+    s.sessionsById.set("live-1", { id: "live-1", status: "running" } as any);
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const lostWork = vi.fn(() => loss([SHA]));
+    const c = ctx({ castra: { removeSession: vi.fn().mockRejectedValue(new Error("castra down")) } as any });
+    const res = await apply(assess(s), c, s, deps({ lostWork }));
+    expect(lostWork).not.toHaveBeenCalled();
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-failed", attempts: 1 }));
+  });
+
+  it("an unreadable git leaves the request pending (retry path), deleting nothing", async () => {
+    const s = failed();
+    s.requeueRequests = [req("s1", { expectDiscard: { branch: BRANCH, headSha: SHA } })];
+    const c = ctx();
+    const res = await apply(assess(s), c, s, deps({ lostWork: () => undefined }));
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-failed", attempts: 1 }));
+  });
+
+  it("a legacy requeue without expectDiscard keeps today's behavior, marked unconfirmed", async () => {
+    const s = failed();
+    s.requeueRequests = [req("s1")];
+    const c = ctx();
+    const res = await apply(assess(s), c, s, deps({ lostWork: () => loss([SHA]) }));
+    expect(c.broodTeardown).toHaveBeenCalled();
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "requeue-done", confirmed: false, detail: expect.stringContaining("unconfirmed") }));
+    expect((c.broodTeardown as any).mock.calls[0][1]).not.toHaveProperty("expectDiscard");
   });
 });

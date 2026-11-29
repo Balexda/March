@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import { isExpectDiscard } from "../../shared/branch-discard.js";
 import { isFinderAvailable, isOnPath } from "../../shared/deps.js";
 import { bearerMatches } from "../../shared/bearer.js";
 import {
@@ -334,6 +335,13 @@ export function validateEvent(rawBody: Record<string, unknown>): EventValidation
   }
   if (type === "slice.requeue.requested" && body.releaseMerged !== undefined && typeof body.releaseMerged !== "boolean") {
     return { ok: false, error: `event "slice.requeue.requested" releaseMerged must be a boolean.` };
+  }
+  // The confirmed discard set (launch-failure recovery step 3): a bounded branch
+  // name and a full or abbreviated commit SHA, or null for "nothing to lose".
+  if (type === "slice.requeue.requested" && body.expectDiscard !== undefined) {
+    if (!isExpectDiscard(body.expectDiscard)) {
+      return { ok: false, error: `event "slice.requeue.requested" expectDiscard must be {branch: string, headSha: sha | null, commitCount?: integer}.` };
+    }
   }
   if (type === "slice.requeue.requested" || type === "slice.requeue.refused") {
     for (const field of type === "slice.requeue.requested" ? ["operator", "reason"] : ["reason"]) {

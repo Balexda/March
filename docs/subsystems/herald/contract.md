@@ -197,6 +197,14 @@ The operator levers add these event types:
 | `dispatch.paused {reason?}` / `dispatch.resumed {reason?}` | Sets or clears the profile's `dispatchPaused` (`seq`, `ts`, `reason`). |
 | `legate.tick.requested {reason?}` | None (history only). |
 
+`slice.requeue.requested` (#588) also accepts an optional `expectDiscard:
+{branch, headSha}` (launch-failure recovery step 3): the discard set the operator
+confirmed, a non-empty branch of at most 256 characters and a 7–64 character hex
+commit SHA or `null` ("nothing to lose"); any other shape or extra key is
+rejected. The fold copies it onto the pending `requeueRequested`. Legate refuses
+the requeue (`slice.requeue.refused`) when the branch's unpushed head no longer
+matches it.
+
 ## Dispatch action key
 
 `POST /events` accepts optional `command` (non-empty string), `arguments` (array

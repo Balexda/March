@@ -427,3 +427,238 @@ describe("recovery: exhausted relaunch rung with a listed dead session (#587)", 
     expect(d.action).toBe("complete");
   });
 });
+
+describe("recovery rung 3 reclaims a no-PR workspace (launch-failure recovery step 3)", () => {
+  const SHA = "ada24ade" + "0".repeat(32);
+  const noPr = (over: Record<string, unknown> = {}) => loopState({
+    raw: { transient_retry_counts: {}, slices: { s1: { stage: "escalated", escalated_reason: "needs_human", branch: "smithy/forge/x", worker_session_id: null, ...over } } },
+    recoveryRequests: ["s1"],
+  });
+  const tearCtx = () => ctx({
+    broodTeardown: vi.fn().mockResolvedValue({ ok: true, notTracked: false, detail: "ok" }),
+    broodRegister: vi.fn().mockResolvedValue({ ok: true, detail: "ok" }),
+  });
+  const requeueDeps = (lostWork: any) => ({ closePr: vi.fn(), deleteRemoteBranch: vi.fn(), lostWork });
+
+  it("tears the workspace down through Brood, then tombstones", async () => {
+    const s = noPr();
+    const c = tearCtx();
+    const res = await apply(assess(s), c, s, requeueDeps(() => ({ exists: true, commitCount: 0, commits: [] })));
+    expect(c.broodRegister).toHaveBeenCalledWith(expect.objectContaining({ branch: "feature/smithy/forge/x" }));
+    expect(c.broodTeardown).toHaveBeenCalled();
+    expect(res.actions.map((a: any) => a.action)).toEqual(["recovery-reclaim", "recovery-nuke"]);
+    expect(emitted(c)).toContainEqual({ type: "slice.recovery.requested", sliceId: "s1", rung: 3 });
+    // Brood re-checks "nothing unpushed" itself after stopping every writer.
+    expect(c.broodTeardown).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      expectDiscard: { branch: "feature/smithy/forge/x", headSha: null },
+    }));
+  });
+
+  it("refuses when Brood's re-check finds a commit ours missed: still escalated, commits recorded, no tombstone", async () => {
+    const s = noPr();
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({
+        ok: false, notTracked: false, deferred: true, detail: "teardown x: tearing-down",
+        refusal: { reason: "discard_moved", branch: "feature/smithy/forge/x", commitCount: 1, detail: "discard refused: 1 unpushed commit" },
+      }),
+      broodRegister: vi.fn().mockResolvedValue({ ok: true, detail: "ok" }),
+    });
+    const lostWork = vi.fn()
+      .mockReturnValueOnce({ exists: true, commitCount: 0, commits: [] })
+      .mockReturnValueOnce({ exists: true, commitCount: 1, commits: [SHA] });
+    const res = await apply(assess(s), c, s, requeueDeps(lostWork));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unpushed_work" }));
+    expect(emitted(c)).not.toContainEqual(expect.objectContaining({ type: "slice.recovery.requested" }));
+    expect(s.raw.slices.s1).toMatchObject({ stage: "escalated", unpushed_work: { commits: [SHA], commitCount: 1 } });
+    expect(s.raw.slices.s1.recovery_rung).toBeUndefined();
+  });
+
+  it("refuses as unverified when Brood cannot read git", async () => {
+    const s = noPr();
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({
+        ok: false, notTracked: false, deferred: true, detail: "teardown x: tearing-down",
+        refusal: { reason: "unverified", branch: "feature/smithy/forge/x", detail: "discard refused: git timed out" },
+      }),
+      broodRegister: vi.fn().mockResolvedValue({ ok: true, detail: "ok" }),
+    });
+    const res = await apply(assess(s), c, s, requeueDeps(() => ({ exists: true, commitCount: 0, commits: [] })));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unverified" }));
+    expect(emitted(c)).not.toContainEqual(expect.objectContaining({ type: "slice.recovery.requested" }));
+  });
+
+  it("refuses over unpushed commits: nothing torn down, still escalated, commits recorded", async () => {
+    const s = noPr();
+    const c = tearCtx();
+    const res = await apply(assess(s), c, s, requeueDeps(() => ({ exists: true, commitCount: 1, commits: [SHA], touchedFileCount: 13 })));
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unpushed_work" }));
+    expect(emitted(c)).not.toContainEqual(expect.objectContaining({ type: "slice.recovery.requested" }));
+    expect(s.raw.slices.s1).toMatchObject({ stage: "escalated", unpushed_work: { commits: [SHA], commitCount: 1 } });
+    expect(s.raw.slices.s1.recovery_rung).toBeUndefined();
+  });
+
+  it("refuses when git cannot say what would be lost", async () => {
+    const s = noPr();
+    const c = tearCtx();
+    const res = await apply(assess(s), c, s, requeueDeps(() => undefined));
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unverified" }));
+  });
+
+  it("a failed teardown keeps the walk at rung 3 and gives up after the budget", async () => {
+    const s = noPr();
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({ ok: false, notTracked: false, detail: "brood down" }),
+      broodRegister: vi.fn().mockResolvedValue({ ok: true, detail: "ok" }),
+    });
+    const d = requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] }));
+    let res = await apply(assess(s), c, s, d);
+    expect(res.actions[0]).toMatchObject({ action: "recovery-reclaim-failed" });
+    expect(s.raw.slices.s1.recovery_rung).toBe(3);
+    s.recoveryRequests = [];
+    res = await apply(assess(s), c, s, d);
+    res = await apply(assess(s), c, s, d);
+    expect(res.actions[0]).toMatchObject({ action: "recovery-refused", refusal: "teardown_failed" });
+    expect(s.raw.slices.s1.recovery_rung).toBeUndefined();
+    expect(emitted(c)).not.toContainEqual(expect.objectContaining({ type: "slice.recovery.requested" }));
+  });
+
+  it("a PR-bearing slice keeps the plain tombstone (no workspace teardown)", async () => {
+    const s = noPr({ pr: { number: 7 } });
+    (s.raw.slices.s1 as any).recovery_rung = 2;
+    s.raw.transient_retry_counts[relaunchRetryKey("s1")] = 99;
+    s.recoveryRequests = [];
+    const c = tearCtx();
+    const lostWork = vi.fn();
+    await apply(assess(s), c, s, requeueDeps(lostWork));
+    expect(lostWork).not.toHaveBeenCalled();
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(emitted(c)).toContainEqual({ type: "slice.recovery.requested", sliceId: "s1", rung: 3 });
+  });
+
+  it("a retained PR number whose PR has closed still reclaims the workspace", async () => {
+    const s = noPr({ pr: { number: 7 }, recovery_rung: 2 });
+    s.perSlice = { s1: { pr: { number: 7, state: "CLOSED" } } } as any;
+    s.recoveryRequests = [];
+    const c = tearCtx();
+    const lostWork = vi.fn(() => ({ exists: true, commitCount: 0, commits: [] }));
+    const res = await apply([{ sliceId: "s1", action: "nuke" } as any], c, s, requeueDeps(lostWork));
+    expect(lostWork).toHaveBeenCalled();
+    expect(res.actions.map((a: any) => a.action)).toEqual(["recovery-reclaim", "recovery-nuke"]);
+  });
+
+  it("an open observed PR keeps the plain tombstone even when the warm record lost it", async () => {
+    const s = noPr({ recovery_rung: 2 });
+    s.perSlice = { s1: { pr: { number: 7, state: "OPEN" } } } as any;
+    s.recoveryRequests = [];
+    const c = tearCtx();
+    const lostWork = vi.fn();
+    await apply([{ sliceId: "s1", action: "nuke" } as any], c, s, requeueDeps(lostWork));
+    expect(lostWork).not.toHaveBeenCalled();
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+  });
+
+  it("agent_declined hold → retry-now re-arms once and tears nothing down", async () => {
+    const s = noPr({
+      escalated_reason: "hatchery_dispatch_failed",
+      launch_failure: { class: "agent_declined", retry: "until_input_changes", reason: "agent_declined" },
+    });
+    const c = tearCtx();
+    const res = await apply(assess(s), c, s, requeueDeps(vi.fn()));
+    expect(res.actions[0]).toMatchObject({ action: "recovery-retry-now" });
+    expect(s.raw.slices.s1.operator_rearm).toBe(true);
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(emitted(c)).toEqual([]);
+  });
+
+  it("open-PR collision hold → touches nothing", async () => {
+    const s = noPr({
+      escalated_reason: "hatchery_dispatch_failed",
+      launch_failure: { class: "branch_collision", retry: "adopt", reason: "branch_collision" },
+    });
+    const c = tearCtx();
+    const res = await apply(assess(s), c, s, requeueDeps(vi.fn()));
+    expect(res.actions[0]).toMatchObject({ action: "recovery-hold-adopt" });
+    expect(s.raw.slices.s1.stage).toBe("escalated");
+    expect(emitted(c)).toEqual([]);
+  });
+
+  it("defers while a spawn is in flight, then continues the walk once it lands", async () => {
+    const s = noPr({ stage: "hatchery-pending" });
+    const c = tearCtx();
+    const res = await apply(assess(s), c, s, requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] })));
+    expect(res.actions[0]).toMatchObject({ action: "recovery-deferred" });
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(s.raw.slices.s1.recovery_rung).toBe(0);
+    // The spawn failed: next tick the walk continues to rung 3.
+    s.raw.slices.s1.stage = "escalated";
+    s.recoveryRequests = [];
+    const next = await apply(assess(s), c, s, requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] })));
+    expect(next.actions.map((a: any) => a.action)).toEqual(["recovery-reclaim", "recovery-nuke"]);
+  });
+
+  it("rung 3 refuses a recorded workspace with no branch to check: nothing deleted", async () => {
+    const s = noPr({ branch: undefined, actual_branch: null, worktree_path: "/wt/orphan", recovery_rung: 3 });
+    s.recoveryRequests = [];
+    const c = tearCtx();
+    const res = await apply([{ sliceId: "s1", action: "nuke" } as any], c, s, requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] })));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unverified" }));
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+  });
+
+  it("rung 3 refuses a branchless slice that still holds a session: Brood would tear it down unguarded", async () => {
+    const s = noPr({ branch: undefined, actual_branch: null, worker_session_id: "w1", recovery_rung: 3 });
+    s.recoveryRequests = [];
+    const c = tearCtx();
+    const res = await apply([{ sliceId: "s1", action: "nuke" } as any], c, s, requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] })));
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unverified" }));
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(c.castra.removeSession).not.toHaveBeenCalled();
+  });
+
+  it("a Brood discard_moved that names no commit retries rather than refusing without evidence", async () => {
+    const s = noPr();
+    const c = ctx({
+      broodTeardown: vi.fn().mockResolvedValue({
+        ok: false, notTracked: false, deferred: true, detail: "teardown x: tearing-down",
+        refusal: { reason: "discard_moved", branch: "feature/smithy/forge/x", detail: "discard refused" },
+      }),
+      broodRegister: vi.fn().mockResolvedValue({ ok: true, detail: "ok" }),
+    });
+    const lostWork = vi.fn().mockReturnValueOnce({ exists: true, commitCount: 0, commits: [] }).mockReturnValueOnce(undefined);
+    const res = await apply(assess(s), c, s, requeueDeps(lostWork));
+    expect(res.actions[0]).toMatchObject({ action: "recovery-reclaim-failed" });
+    expect(s.raw.slices.s1.recovery_rung).toBe(3);
+  });
+
+  it("rung 3 stops a steward still on the workspace before its check, and refuses if that fails", async () => {
+    const s = noPr({ worktree_path: "/wt/x" });
+    s.sessions = [{ id: "lingering", worktree_path: "/wt/x", status: "error" }] as any;
+    const c = tearCtx();
+    c.castra = { removeSession: vi.fn().mockRejectedValue(new Error("castra down")) } as any;
+    const lostWork = vi.fn(() => ({ exists: false, commitCount: 0, commits: [] }));
+    const res = await apply([{ sliceId: "s1", action: "nuke" } as any], c, s, requeueDeps(lostWork));
+    expect(lostWork).not.toHaveBeenCalled();
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: "recovery-refused", refusal: "unverified" }));
+  });
+
+  it("a request deferred under a spawn that then lands in a hold gets the hold's remedy, not the nuke", async () => {
+    const s = noPr({ stage: "hatchery-pending" });
+    const c = tearCtx();
+    await apply(assess(s), c, s, requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] })));
+    expect(s.raw.slices.s1.recovery_rung).toBe(0);
+    // The spawn landed as an agent_declined hold; the operator request was consumed.
+    Object.assign(s.raw.slices.s1, {
+      stage: "escalated",
+      escalated_reason: "hatchery_dispatch_failed",
+      launch_failure: { class: "agent_declined", retry: "until_input_changes", reason: "agent_declined" },
+    });
+    s.recoveryRequests = [];
+    const next = await apply(assess(s), c, s, requeueDeps(() => ({ exists: false, commitCount: 0, commits: [] })));
+    expect(next.actions.map((a: any) => a.action)).toEqual(["recovery-retry-now"]);
+    expect(s.raw.slices.s1.operator_rearm).toBe(true);
+    expect(c.broodTeardown).not.toHaveBeenCalled();
+  });
+});

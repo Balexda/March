@@ -12,7 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { agentDeclinedFailure, artifactBlobs, collisionFailure, unpushedCommitEvidence } from "./launch-failure-evidence.js";
+import { agentDeclinedFailure, artifactBlobs, collisionFailure, lostWorkOnDelete, unpushedCommitEvidence } from "./launch-failure-evidence.js";
 import { NO_COMMIT_MARKER } from "./launch-failure.js";
 import { parkedManifestDir, pruneParkedSpawns, writeParkedSpawnManifest } from "./spawn-handoff.js";
 
@@ -166,5 +166,32 @@ describe("parked spawn cap", () => {
     // Idempotent: a second sweep has nothing left to remove.
     expect(pruneParkedSpawns({ repoPath: dir, homeDir: home, profile: "march", sliceId, failureClass: "agent_declined" },
       { removeContainer: () => {}, removeImage: () => {} })).toEqual([]);
+  });
+});
+
+describe("lostWorkOnDelete", () => {
+  it("reads the tip, then counts and lists the unpushed commits in one rev-list", () => {
+    const sha = (c: string) => c.repeat(40);
+    const calls: string[][] = [];
+    const run = (_cmd: string, args: string[]) => {
+      calls.push(args);
+      if (args[0] === "rev-parse") return { code: 0, stdout: sha("b") + "\n", stderr: "" };
+      if (args[0] === "symbolic-ref") return { code: 1, stdout: "", stderr: "" };
+      if (args[0] === "show-ref") return { code: 1, stdout: "", stderr: "" };
+      if (args[0] === "rev-list") return { code: 0, stdout: sha("b") + "\n" + sha("a") + "\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    expect(lostWorkOnDelete("/repo", "feature/x", run as any))
+      .toMatchObject({ exists: true, head: sha("b"), commitCount: 2, commits: [sha("b"), sha("a")] });
+    expect(calls.filter((a) => a[0] === "rev-list")).toHaveLength(1);
+  });
+
+  it("returns undefined when the rev-list fails", () => {
+    const run = (_cmd: string, args: string[]) => {
+      if (args[0] === "rev-parse") return { code: 0, stdout: "b".repeat(40) + "\n", stderr: "" };
+      if (args[0] === "rev-list") return { code: 128, stdout: "", stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
+    };
+    expect(lostWorkOnDelete("/repo", "feature/x", run as any)).toBeUndefined();
   });
 });
