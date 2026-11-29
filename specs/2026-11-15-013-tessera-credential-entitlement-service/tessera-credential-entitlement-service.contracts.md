@@ -228,7 +228,7 @@ gh <args…>
 git push / fetch (github.com remotes, ssh or https)
   → rewritten to https
   → credential helper: march tessera git-credential get
-  → commit identity per the spec's SD-004 (bot commit_identity is available)
+  → commits: bot commit_identity as author + committer, operator as Co-authored-by (spec SD-004)
 ```
 
 #### Inputs

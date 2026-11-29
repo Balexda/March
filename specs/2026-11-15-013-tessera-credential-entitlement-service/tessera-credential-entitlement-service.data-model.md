@@ -2,8 +2,9 @@
 <!-- applicability: code-shaped features only -->
 
 Tessera owns every entity below. Nothing here is stored in Herald, Brood, or the
-event log. The only durable state is the secret store and the two operator-owned
-config files; everything else is in memory or a log event.
+event log. The only durable state is the secret store (the `march-tessera-secrets`
+volume), the operator-owned policy file, and the client-keys file of digests that
+`march up` rewrites on every run; everything else is in memory or a log event.
 
 ```mermaid
 erDiagram
@@ -26,7 +27,7 @@ erDiagram
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
 | `client` | string | Yes | Stable caller name: `herald`, `brood`, `hatchery`, `legate`, `statio`, `steward`. |
-| `key_sha256` | hex string | Yes | SHA-256 of the client's bearer key. The plaintext key is never stored by Tessera. |
+| `key_sha256` | hex string | Yes | SHA-256 of the client's bearer key. The plaintext key is never stored by Tessera; `march up` mints fresh keys and rewrites these digests on every run (spec SD-002). |
 
 Validation rules:
 - `client` matches `^[a-z][a-z0-9-]{0,31}$` and is unique in the file.
@@ -40,7 +41,7 @@ Validation rules:
 | `client` | string | Yes | Must name a Client Registration. |
 | `identities` | `("app" \| "user")[]` | Yes | Identities the client may request. |
 | `repos` | string[] | Yes for `app` | Allowlist of `owner/name` entries; `owner/*` allows every repo of one owner. No bare `*`. |
-| `max_access` | `"read" \| "write"` | Yes | Ceiling for the `app` identity (level set pending SD-005). |
+| `max_access` | `"read" \| "write"` | Yes | Ceiling for the `app` identity. |
 
 Validation rules:
 - A client with no rule, or a request outside its rule, is denied (default deny).
@@ -66,7 +67,7 @@ Suggested v1 policy (example):
 | `write` | everything in `read`, plus `contents:write`, `pull_requests:write`, `issues:write` |
 
 Validation rules:
-- `write` does not include `administration` or `members`. Whether `workflows` is excluded, offered as a separate opt-in level, or included is open as spec SD-005; the v1 default excludes it pending that decision.
+- `write` does not include `administration` or `members`. `write` also excludes `workflows` (spec SD-005): a push touching `.github/workflows/*` fails closed.
 - The profile is the only source of the `permissions` object sent to GitHub; callers cannot name permissions.
 
 ### 4) Entitlement Request (transient)
@@ -75,7 +76,7 @@ Validation rules:
 |-------|------|----------|-------|
 | `identity` | `"app" \| "user"` | Yes | Which credential to issue. |
 | `repo` | `owner/name` | Yes for `app` | Single repository. Ignored for scoping on `user` (the PAT cannot be downscoped) but recorded in the audit record when present. |
-| `access` | `"read" \| "write"` | Yes | Requested level; must not exceed the client's `max_access` (level set pending SD-005). |
+| `access` | `"read" \| "write"` | Yes | Requested level; must not exceed the client's `max_access`. |
 | `refresh` | boolean | No | Evicts the matching cache entry before issuing. Default `false`. |
 | `subject` | string | No | Reserved for the per-spawn ticket seam. Accepted and audited, never used for a decision in v1. |
 
