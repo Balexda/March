@@ -69,7 +69,7 @@ flowchart LR
   end
   subgraph Legate["Legate (parallel merge checks)"]
     CAP{"Change-request<br/>round cap reached?"}
-    CHK{"All checks pass?<br/>CI · mergeable · permitted · approvals<br/>every human thread addressed<br/>no open blocking bot finding<br/>bot Minors/nits within threshold"}
+    CHK{"All checks pass?<br/>CI · mergeable · permitted · approvals<br/>every human thread addressed<br/>no open blocking bot finding<br/>no open eligible-bot Minor or nit finding"}
     M["merge"]
     DEF["defer Minors<br/>file issue, reply, resolve threads"]
     BF["batched fix<br/>one /smithy.fix dispatch"]
@@ -79,8 +79,8 @@ flowchart LR
   LED --> CAP
   CAP -->|yes| ES
   CAP -->|no| CHK
-  CHK -->|"all pass, no open eligible-bot Minor or nit findings"| M
-  CHK -->|"all pass except open eligible-bot Minors/nits within threshold<br/>(or only an eligible bot's Minor/nit-only change request fails approvals)"| DEF
+  CHK -->|"all pass"| M
+  CHK -->|"only open eligible-bot Minors/nits fail, within threshold<br/>(or only an eligible bot's Minor/nit-only change request fails approvals)"| DEF
   CHK -->|"blocking bot finding or eligible-bot Minors/nits over threshold"| BF
   DEF --> DIS
   BF --> DIS
