@@ -54,7 +54,7 @@
 **User-Facing Value**: The operator gets a validated, structured result from the spawn — including the code changes as a git patch — without needing to interact with the container directly.
 
 **Scope Boundaries**:
-- Includes: Sequential handoff enforcement (LLM stopped before extraction begins), JSON retrieval from stopped container, JSON structure validation, git patch parsing, treating all spawn output as untrusted input (defense against A6: output manipulation)
+- Includes: Sequential handoff enforcement (LLM stopped before extraction begins), JSON retrieval from stopped container (realized by Feature 7), JSON structure validation, git patch parsing, treating all spawn output as untrusted input (defense against A6: output manipulation)
 - Excludes: Applying the patch to the worktree (Feature 6), streaming or real-time output observation (future capability)
 
 ### Feature 6: PR Integration
@@ -67,6 +67,16 @@
 - Includes: Patch application to the spawn's worktree/branch, branch push to remote, GitHub PR creation with spawn metadata (prompt summary, backend used, execution stats), CLI output confirming the PR URL
 - Excludes: PR review workflows, merge automation, CI/CD integration, worktree cleanup after merge (M3 Brood)
 
+### Feature 7: Spawn Result Handoff
+
+**Description**: When the agent ends, the spawn worker writes a typed, versioned result and its patch to a designated location in the container. Hatchery retrieves both from the stopped container and classifies the spawn from the result. The container's standard output becomes the agent's transcript only.
+
+**User-Facing Value**: The operator gets a spawn whose ending is classified from what the worker reported. A decline is held until its inputs change, a real failure is retried, and a worker that never finished is told apart from both. Nothing March classifies or applies is parsed out of text the agent controls.
+
+**Scope Boundaries**:
+- Includes: Typed worker result with a closed outcome set, the agent's own exit code and a stopped-by-signal flag; patch handed off as a file beside the result; retrieval from the stopped container with size, time and file-type bounds; launch-failure classification from the outcome, with a distinct class for an absent or unusable result; the retrieved result kept with the spawn's evidence. This feature realizes the retrieval from the stopped container that Feature 5 names and produces the patch Feature 5 validates.
+- Excludes: Changes to Feature 5's extraction result or to Brood's teardown archive, deriving the result on the trusted side, changes to the container's exit codes, the legacy dispatch command's handling of the result, one event schema across backends (#137), any network callback from the worker
+
 ## Dependency Order
 
 | ID | Title                              | Depends On | Artifact                                     |
@@ -77,6 +87,7 @@
 | F4 | Spawn Sandbox Security             | F2         | `specs/2026-05-12-004-spawn-sandbox-security/` |
 | F5 | Spawn Output Extraction            | F2         | `specs/2026-05-21-005-spawn-output-extraction/` |
 | F6 | PR Integration                     | F5         | `specs/2026-05-24-006-pr-integration/`       |
+| F7 | Spawn Result Handoff               | F2         | `specs/2026-11-29-021-spawn-result-handoff/` |
 
 ## Cross-Milestone Dependencies
 

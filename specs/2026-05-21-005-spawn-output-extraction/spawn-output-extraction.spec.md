@@ -16,6 +16,10 @@
 - Spawn output is untrusted input. Feature 5 implements F4's A6 contract by validating backend JSON before processing, rejecting malformed payloads, and validating patch paths before any handoff.
 - Multi-backend support is live with Claude Code and Codex. Gemini references in older specs are historical and must not drive new acceptance criteria.
 
+### Session 2026-11-29
+
+- User Story 2's premise, a patch parsed out of the backend's JSON envelope, was retired by commit-based capture (PR #278). The live patch comes from the worker's own commit, and the absolute-path and parent-directory checks run in the live Hatchery handoff. Feature 7 (`specs/2026-11-29-021-spawn-result-handoff/`) owns what remained: producing the patch, its bounds, the symbolic-link check and fail-closed retrieval from the stopped container. User Story 2's one slice (`02-validate-patch-payload.tasks.md`) is closed by supersession and was not built as written. Statements in this spec's contracts and data model that describe a patch parsed from the backend envelope no longer describe the handoff.
+
 ## Artifact Hierarchy
 
 RFC -> Milestone -> Feature -> User Story -> Slice -> Tasks
@@ -150,6 +154,7 @@ Recommended implementation sequence:
 |----|-------------|-----------------|--------|------------|--------|------------|
 | SD-001 | Initial draft was uncertain whether the source feature map and RFC were available; both are present in the repo, and the F5 scope (sequential handoff, JSON retrieval, structure validation, patch parsing, untrusted-input/A6 defense) was reconciled against `docs/rfcs/2026-001-march-orchestration-platform/01-spawn.features.md`. | Constraints | High | Medium | resolved | Spec confirmed against the present feature map and RFC; dependency wording matches the F5 row. |
 | SD-002 | The exact storage location for `ExtractionResult` must be reconciled with the live Brood registry and any legacy SpawnRecord JSON compatibility expectations before cutting implementation tasks. | Domain & Data Model | Medium | Medium | resolved | Resolved by the US3 cut (`03-persist-extraction-result.tasks.md`): Brood owns the current persisted `ExtractionResult` on the spawn lifecycle row; legacy `~/.march/spawns/<id>.json` compatibility remains read-through/fallback only. |
+| SD-003 | User Story 2's tasks describe parsing a patch out of the backend JSON envelope, a premise retired by commit-based capture (PR #278), so its one slice could only build an obsolete parser. | Functional Scope | Medium | High | resolved | Closed by supersession on 2026-11-29. Feature 7 (`specs/2026-11-29-021-spawn-result-handoff/`) owns patch production, bounds, the symbolic-link check and fail-closed retrieval; path checks are live in the Hatchery handoff. The slice was not built as written and is not to be requeued. |
 
 ## Out of Scope
 
