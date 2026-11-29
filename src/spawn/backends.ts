@@ -36,7 +36,9 @@ function shellQuote(value: string): string {
  *   3. if the agent failed (non-zero), exit with its code — no patch.
  *   4. if `HEAD == base` but the tree is dirty, capture the uncommitted work so
  *      nothing is lost; if `HEAD == base` and the tree is clean, fail clearly
- *      (a real no-op): print the `NO_COMMIT_LINE` on stdout and exit 3.
+ *      (a real no-op): print the `NO_COMMIT_LINE` on stdout and exit 3. If
+ *      that capture commit failed and the changes are still there, exit 4
+ *      without the line: the worker failed, it did not decline.
  *   5. print `__MARCH_PATCH_B64__:<base64 of git diff base..HEAD>` last.
  *
  * Both outcomes (4's no-op line, 5's sentinel) are reported on STDOUT, each on
@@ -110,9 +112,18 @@ function composeGitScaffoldedEntrypoint(
     // `docker logs` only (a container's stderr is replayed on a stream the
     // read drops). The leading newline keeps the line whole when the agent's
     // last output did not end in one.
+    //
+    // The verdict holds the slice until its plan changes, so it is given only
+    // when git itself reports a clean tree. Edits the capture commit above
+    // could not record (a commit hook rejected it, or `git add` failed) are a
+    // failed worker, not a decline: exit 4, which Hatchery retries.
     `if [ "$__march_head" = "$__march_base" ]; then`,
-    `  printf '\\n%s\\n' ${shellQuote(NO_COMMIT_LINE)}`,
-    `  exit 3`,
+    `  if __march_dirty=$(git status --porcelain) && [ -z "$__march_dirty" ]; then`,
+    `    printf '\\n%s\\n' ${shellQuote(NO_COMMIT_LINE)}`,
+    `    exit 3`,
+    `  fi`,
+    `  printf '\\n%s\\n' 'march-spawn: worker left changes that could not be committed'`,
+    `  exit 4`,
     `fi`,
     `__march_patch=$(git diff "$__march_base".."$__march_head" | base64 | tr -d '\\n')`,
     `# Lead with a newline so the sentinel always starts its own line even when`,

@@ -205,6 +205,25 @@ describe.skipIf(!canRunSpawnScaffold).each([
     }
   });
 
+  it("keeps worker_exit for a worker whose changes could not be committed", async () => {
+    // No commit was made, but the tree is not clean: a commit hook rejected
+    // the scaffold's capture commit. The agent did not decline, so the spawn
+    // is retried, not held.
+    useAgent([
+      "cat > /dev/null",
+      "echo change > change.txt",
+      "printf '#!/bin/sh\\nexit 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+      agentMessage("Implemented slice 1."),
+    ].join("\n"));
+    spans();
+
+    const err = await spawnFailure();
+
+    expect(err.message).toMatch(/exited 4; manager prompt was not sent/);
+    expect(launchFailureOf(err)).toEqual({ class: "worker_exit", retry: "auto", reason: "worker_exit" });
+    expect(spawnOutputLog()).not.toContain(NO_COMMIT_LINE);
+  });
+
   it("keeps the agent's own failure class when a failed turn also leaves the tree clean", async () => {
     // An expired credential makes codex exit 0 with nothing changed, so the
     // scaffold still reports a no-op. The recognized failure wins.

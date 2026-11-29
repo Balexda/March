@@ -333,6 +333,22 @@ describe.skipIf(!hasSetsid).each([
     expect(isAgentDeclined(3, stdout())).toBe(true);
     expect(emittedStatus(root)).toBe(telemetry ? "3" : undefined);
   }, 20_000);
+
+  // The no-op verdict holds a slice until its plan changes. Work the scaffold
+  // could not commit is a failed worker, which is retried.
+  it("does not report a no-op when the agent's changes could not be committed", async () => {
+    // A commit hook (as an install step can add) rejects the capture commit.
+    const { root, exited, stdout } = setup([
+      `echo change > change.txt`,
+      `printf '#!/bin/sh\\nexit 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit`,
+    ].join("\n"), { telemetry });
+
+    expect(await exited).toEqual({ code: 4, signal: null });
+    expect(stdout()).not.toContain(NO_COMMIT_LINE);
+    expect(stdout()).not.toContain(PATCH_SENTINEL);
+    expect(stdout()).toContain("march-spawn: worker left changes that could not be committed");
+    expect(emittedStatus(root)).toBe(telemetry ? "4" : undefined);
+  }, 20_000);
 });
 
 describe.skipIf(!hasSetsid).each([

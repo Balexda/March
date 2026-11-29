@@ -138,7 +138,9 @@ Steward-specific public interface details.
 - The spawn entrypoint reports its own outcome on the container's stdout, on a
   line by itself: the patch sentinel after a commit, or
   `march-spawn: worker produced no commit and the worktree is clean` followed
-  by exit 3 when the agent changed nothing. Terminal log capture returns the
+  by exit 3 when the agent changed nothing. The no-commit line is printed only
+  when git reports a clean tree: changes that could not be committed end the
+  worker with exit 4 and no such line. Terminal log capture returns the
   container's stdout only, so an outcome a consumer classifies is never
   reported on stderr.
 - Validated handoff eligibility only states that Spawn produced an eligible
