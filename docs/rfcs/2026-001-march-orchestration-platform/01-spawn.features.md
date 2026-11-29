@@ -69,6 +69,10 @@
 
 ### Feature 7: Spawn Result Handoff
 
+```yaml
+kind: backend
+```
+
 **Description**: When the agent ends, the spawn worker writes a typed, versioned result and its patch to a designated location in the container. Hatchery retrieves both from the stopped container and classifies the spawn from the result. The container's standard output becomes the agent's transcript only.
 
 **User-Facing Value**: The operator gets a spawn whose ending is classified from what the worker reported. A decline is held until its inputs change, a real failure is retried, and a worker that never finished is told apart from both. Nothing March classifies or applies is parsed out of text the agent controls.

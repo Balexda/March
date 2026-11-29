@@ -19,6 +19,7 @@
 ### Session 2026-11-29
 
 - User Story 2's premise, a patch parsed out of the backend's JSON envelope, was retired by commit-based capture (PR #278). The live patch comes from the worker's own commit, and the absolute-path and parent-directory checks run in the live Hatchery handoff. Feature 7 (`specs/2026-11-29-021-spawn-result-handoff/`) owns what remained: producing the patch, its bounds, the symbolic-link check and fail-closed retrieval from the stopped container. User Story 2's one slice (`02-validate-patch-payload.tasks.md`) is closed by supersession and was not built as written. Statements in this spec's contracts and data model that describe a patch parsed from the backend envelope no longer describe the handoff.
+- FR-005 and User Story 2's acceptance scenarios 1 and 2 are read through the point above. The patch is not taken from backend output. "Exactly one usable patch" is met by the worker's own commit today and by Feature 7's patch file once that is built. No parser that reads a patch out of backend JSON is to be built from them. Scenarios 3 to 6 stay as the description of the path checks, which run in the live Hatchery handoff.
 
 ## Artifact Hierarchy
 
@@ -124,7 +125,7 @@ Recommended implementation sequence:
 - **FR-002**: The extraction flow MUST read the selected backend from the spawn record or Brood session state before parsing output.
 - **FR-003**: The extraction flow MUST use backend-specific adapters for Claude Code and Codex output envelopes.
 - **FR-004**: The extraction flow MUST reject malformed backend JSON without throwing an uncaught exception.
-- **FR-005**: The extraction flow MUST reject output that does not contain exactly one usable git patch payload.
+- **FR-005**: The extraction flow MUST reject output that does not contain exactly one usable git patch payload. *(Read with the 2026-11-29 clarification: the patch no longer comes from backend output.)*
 - **FR-006**: The extraction flow MUST treat all backend output as untrusted input.
 - **FR-007**: The extraction flow MUST reject patch paths that are absolute, contain parent-directory traversal, or resolve outside the spawn worktree.
 - **FR-008**: The extraction flow MUST reject no-op or empty patches before Steward handoff.

@@ -71,7 +71,7 @@ Owned by the Spawn subsystem. A file beside the WorkerResult. It has no fields.
 |----------|-------|
 | Content | The worker's diff from `scaffoldBaseCommit` to `scaffoldHeadCommit`, as git produced it, with no encoding added. |
 | Presence | Present only when `outcome` is `patch_produced`. From User Story 2. Until then the patch bytes travel on the transcript's marker line. |
-| Size | Bounded on actual bytes. The value is open (spec SD-001). The size the result claims is not trusted. |
+| Size | Bounded at 16 MiB on actual bytes (spec FR-015). The size the result claims is not trusted. |
 | Digest | SHA-256 of the actual bytes, compared with `patch.sha256`. |
 | Trust | Untrusted. It passes Feature 5's path-safety checks before anything is applied. |
 
@@ -153,7 +153,7 @@ flowchart LR
 
 | From | To | Cardinality | Rule |
 |------|----|-------------|------|
-| Spawn container | WorkerResult | one to zero or one | A container holds at most one result. None when the scaffold never finished. |
+| Spawn container | WorkerResult | one to zero or one | A container holds at most one result. The scaffold leaves none when it never finished. |
 | WorkerResult | WorkerPatch | one to zero or one | From User Story 2, a usable result states `patch_produced` exactly when the scaffold wrote a patch. Before it there is no patch file. |
 | Spawn | ResultRetrieval | one to zero or one | None when the wait timed out. |
 | ResultRetrieval | LaunchFailure | one to zero or one | Through the mapping. None when `outcome` is `patch_produced`. |
@@ -183,9 +183,9 @@ flowchart TD
 | Transition | Trigger | Effect |
 |------------|---------|--------|
 | Running → result written | The agent process ends, or a graceful stop arrives while the agent runs | The scaffold clears the location, writes the patch if any, then the result. |
-| Running → no result | Hard kill, out-of-memory kill, or a stop that ends the scaffold after the agent has ended | The location is empty or partial. |
+| Running → no result | Hard kill, out-of-memory kill, or a stop that ends the scaffold after the agent has ended | The scaffold wrote no result. The location is empty or partial, or holds only what the agent itself wrote there, which Hatchery reads as any untrusted result (spec FR-011). |
 | Stopped → retrieved | Hatchery reads a valid, consistent result within bounds | Status `retrieved`. The outcome goes to the mapping. |
-| Stopped → not retrieved | Absent, malformed, unknown version, oversized, not a regular file, or inconsistent | The matching status. Class `result_missing`. |
+| Stopped → not retrieved | Absent, malformed, unknown version, oversized, not a regular file, or inconsistent | The matching status. Class `result_missing`, unless an earlier condition in the order above decided the class. |
 | Retrieved → extraction | `outcome` is `patch_produced` and the patch passes size, digest and type checks | Feature 5 validation and recording proceed as today. |
 | Retrieved → rejected patch | A patch check fails | Class `extraction_rejected` and a failed extraction result. |
 

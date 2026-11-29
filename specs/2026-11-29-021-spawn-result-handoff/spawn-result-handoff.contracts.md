@@ -39,14 +39,14 @@ interface WorkerResult {
 | Rule | Contract |
 |------|----------|
 | Location properties | Readable from a stopped container. Not memory-backed, not a bind mount, not a named volume. Persists the same way the workspace does, so a later change to the container's filesystem settings keeps both writable together. |
-| Write order | After the agent ends, the scaffold clears the location, writes the patch when there is one, then writes the result. A result's presence means the scaffold finished. |
+| Write order | After the agent ends, the scaffold clears the location, writes the patch when there is one, then writes the result. A result the scaffold wrote means the scaffold finished. Presence alone proves nothing, because the agent can write to the location too (spec FR-011). |
 | Graceful stop | A stop received while the agent runs still yields a result: `agent_failed` with `stoppedBySignal` true, and no patch. A stop received after the agent has ended may leave no result. |
 | Entrypoint form | The entrypoint stays a shell command with one script argument, the form in-container telemetry wraps. |
 | Transcript | The scaffold prints no patch marker from User Story 2. Any note it prints for a human reader is not a contract. |
 
 | Error condition | What Hatchery sees |
 |-----------------|--------------------|
-| Hard kill or out-of-memory kill before the result is written | No result. Retrieval status `absent`. |
+| Hard kill or out-of-memory kill before the result is written | No result from the scaffold. Retrieval status `absent`, unless the agent itself wrote a result to the location before the kill. Hatchery reads that one as any untrusted result (spec FR-011). |
 | The scaffold fails after writing the patch and before writing the result | A patch with no result. Retrieval status `absent`. |
 
 ### Result retrieval
@@ -64,7 +64,7 @@ interface WorkerResult {
 | Result size bound | 64 KiB. |
 | Result nesting bound | Depth 4. A valid result has depth 2. |
 | Time bound | 15 seconds for each file, the bound the transcript read uses today. |
-| Patch size bound | Open (spec SD-001). Enforced on actual bytes. |
+| Patch size bound | 16 MiB, enforced on actual bytes (spec FR-015). |
 
 | Output | Contract |
 |--------|----------|
@@ -156,7 +156,7 @@ In-container telemetry and the legacy `march spawn dispatch` command keep readin
 | Signal | Trigger | Payload |
 |--------|---------|---------|
 | `march.spawn_outcome` on the `hatchery.spawn` span | Retrieval status is `retrieved` | One of the four outcomes. Absent otherwise. |
-| `march.failure_class`, `march.retry_policy`, `march.failure_stage` on the `hatchery.spawn` span | Any failed spawn | As today, with `result_missing` and `auto` when retrieval did not succeed. The span is errored. |
+| `march.failure_class`, `march.retry_policy`, `march.failure_stage` on the `hatchery.spawn` span | Any failed spawn | As today: the class and retry policy that the classification contract selected. They are `result_missing` and `auto` when retrieval did not succeed and no earlier condition in the precedence order decided the class. The span is errored. |
 | `march.failure_class` on the `hatchery.spawn` span | A patch check fails | `extraction_rejected`, at the patch-extraction failure stage as today. The span is errored. |
 | `reason` label on `march_hatchery_dispatches_total` | A failed dispatch | Gains the six `result_*` reasons and the five `patch_*` reasons. The set is fixed. |
 | Launch failure on the job and the slice's escalation event | A failed spawn | The class and retry from the classification contract. |
