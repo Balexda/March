@@ -124,13 +124,57 @@ function codeRabbitGuidelineMap(yaml) {
 }
 
 /**
+ * The lines nested under `key:` (a mapping, or a `|` or `>` block of text) in
+ * `.coderabbit.yaml`, or `undefined` when the key is absent. Read by
+ * indentation, like the path map.
+ */
+function yamlBlock(yaml, key) {
+  const lines = yaml.split(/\r?\n/);
+  const start = lines.findIndex((line) => new RegExp(`^\\s*${key}:\\s*[|>]?[-+]?\\s*$`).test(line));
+  if (start < 0) return undefined;
+  const indent = lines[start].search(/\S/);
+  const end = lines.findIndex((line, i) => i > start && line.trim() !== "" && line.search(/\S/) <= indent);
+  return lines.slice(start + 1, end < 0 ? undefined : end).join("\n");
+}
+
+/**
+ * Problems with CodeRabbit's check of a pull request's title and description.
+ * It is the one place `.coderabbit.yaml` holds rule text: CodeRabbit reads
+ * those criteria from `reviews.pre_merge_checks` and nowhere else. With no
+ * `requirements` the title check reports "Inconclusive", and in `warning`
+ * mode a failure sits in a collapsed section of an approved pull request.
+ */
+function checkPreMergeChecks(yaml) {
+  const checks = yamlBlock(yaml.replace(/^\s*#.*$/gm, ""), "pre_merge_checks");
+  if (checks === undefined) {
+    return [".coderabbit.yaml: no reviews.pre_merge_checks — CodeRabbit does not judge a title or description"];
+  }
+  const problems = [];
+  const title = yamlBlock(checks, "title") ?? "";
+  if (!/^\s*mode:\s*error\s*$/m.test(title)) {
+    problems.push(".coderabbit.yaml: the title check is not `mode: error` — a placeholder title is approved");
+  }
+  if (!yamlBlock(title, "requirements")?.trim()) {
+    problems.push(".coderabbit.yaml: the title check has no requirements block — CodeRabbit reports it as inconclusive");
+  }
+  const custom = yamlBlock(checks, "custom_checks") ?? "";
+  if (!/^\s*mode:\s*error\s*$/m.test(custom) || !yamlBlock(custom, "instructions")?.trim()) {
+    problems.push(".coderabbit.yaml: no `mode: error` custom check with instructions — a metadata-only description is approved");
+  }
+  return problems;
+}
+
+/**
  * Problems with the CodeRabbit path map, given the rule files it should
  * cover. `instructions` and `skills` map a file or directory name to its
  * content.
  */
 function checkCodeRabbitConfig(yaml, instructions, skills) {
   const problems = [];
-  const config = yaml.replace(/^\s*#.*$/gm, "");
+  // The pre-merge checks are judged by `checkPreMergeChecks`; everywhere else
+  // the file holds no rule text.
+  const uncommented = yaml.replace(/^\s*#.*$/gm, "");
+  const config = uncommented.replace(yamlBlock(uncommented, "pre_merge_checks") ?? "", "");
   const entries = codeRabbitGuidelineMap(config);
   const mapped = new Map(entries.map(({ files, applyTo }) => [files, applyTo]));
   if ((config.match(/^\s*- files:/gm) ?? []).length !== entries.length) {
@@ -339,5 +383,67 @@ describe("reviewer instructions — the CodeRabbit path map", () => {
   it("detects planted inline instruction text", () => {
     const inline = `reviews:\n  path_instructions:\n    - path: "src/**"\n${plantYaml(cleanEntries)}`;
     expect(checkCodeRabbitConfig(inline, plantInstructions, plantSkills)).toHaveLength(1);
+  });
+
+  it("detects planted instruction text placed after the pre-merge checks", () => {
+    const inline = `${plantChecks()}  path_instructions:\n    - path: "src/**"\n      instructions: "x"\n${plantYaml(cleanEntries)}`;
+    expect(checkCodeRabbitConfig(inline, plantInstructions, plantSkills)).toHaveLength(1);
+  });
+});
+
+/** A `.coderabbit.yaml` `reviews` block with the title and description checks set as given. */
+function plantChecks({ titleMode = "error", requirements = "|\n        Says what the change does.", customMode = "error", instructions = "|\n          Fail an empty description." } = {}) {
+  return [
+    "reviews:",
+    "  pre_merge_checks:",
+    "    title:",
+    `      mode: ${titleMode}`,
+    `      requirements: ${requirements}`,
+    "    custom_checks:",
+    '      - name: "Description states the change"',
+    `        mode: ${customMode}`,
+    `        instructions: ${instructions}`,
+    "",
+  ].join("\n");
+}
+
+describe("reviewer instructions — CodeRabbit judges the title and description", () => {
+  const yaml = fs.readFileSync(path.join(repoRoot, ".coderabbit.yaml"), "utf8");
+
+  it("fails a placeholder title and a metadata-only description instead of approving them", () => {
+    expect(checkPreMergeChecks(yaml)).toEqual([]);
+  });
+
+  it("states the same rule for the reviewers that do not read .coderabbit.yaml", () => {
+    const agents = fs.readFileSync(path.join(repoRoot, "AGENTS.md"), "utf8");
+    const rules = agents.slice(agents.indexOf("## Code Review Rules"), agents.indexOf("## Verification"));
+    expect(rules).toMatch(/title and description are part of the review/);
+  });
+
+  it("accepts a clean planted block and leaves the path map checks unaffected by it", () => {
+    expect(checkPreMergeChecks(plantChecks())).toEqual([]);
+    expect(checkCodeRabbitConfig(plantChecks(), {}, {})).toEqual([]);
+  });
+
+  it("detects a planted file with no pre-merge checks", () => {
+    expect(checkPreMergeChecks('inheritance: true\nknowledge_base:\n  code_guidelines:\n    enabled: true\n')).toHaveLength(1);
+  });
+
+  it("detects a planted title check left as a warning", () => {
+    expect(checkPreMergeChecks(plantChecks({ titleMode: "warning" }))).toHaveLength(1);
+  });
+
+  it("detects a planted title check with no requirements", () => {
+    expect(checkPreMergeChecks(plantChecks({ requirements: '""' }))).toHaveLength(1);
+  });
+
+  it("detects a planted description check left as a warning, or with no instructions", () => {
+    expect(checkPreMergeChecks(plantChecks({ customMode: "warning" }))).toHaveLength(1);
+    expect(checkPreMergeChecks(plantChecks({ instructions: '""' }))).toHaveLength(1);
+  });
+
+  it("does not count a commented-out block", () => {
+    const commented = plantChecks().split("\n").map((line) => (line ? `# ${line}` : line)).join("\n");
+    expect(checkPreMergeChecks(commented)).toHaveLength(1);
   });
 });

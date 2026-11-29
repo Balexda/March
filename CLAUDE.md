@@ -14,7 +14,8 @@ Quick pointers:
 - **Automated reviewer rules (Copilot, Codex, CodeRabbit):** path-scoped files
   under `.github/instructions/`, review skills under `.github/skills/`, and the
   `## Code Review Rules` section of `AGENTS.md`; `.coderabbit.yaml` maps those
-  files to paths for CodeRabbit and holds no rule text; layout and evidence in
+  files to paths for CodeRabbit and holds no rule text except its pull request
+  title and description checks; layout and evidence in
   [`docs/reviewer-instructions.md`](docs/reviewer-instructions.md).
 - **Subsystem contract docs are kept current at edit time, not by a gate.** When a
   change alters a subsystem's public surface, update that subsystem's `contract.md`
