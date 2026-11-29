@@ -34,6 +34,9 @@
     "deploy:local": "npm run build && npm run build:images && node dist/cli.js upgrade",
     "start": "node dist/cli.js",
     "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "lint:baseline": "eslint . --suppress-all",
+    "lint:prune": "eslint . --prune-suppressions",
     "test:work-module-package": "npm run build && node scripts/test-work-module-package.mjs"
   },
   "repository": {
@@ -71,9 +74,12 @@
     "pino": "^10.4.0"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.6",
+    "eslint": "^10.16.0",
     "tsup": "^9.0.0",
     "typescript": "^6.0.3",
+    "typescript-eslint": "^8.74.0",
     "vitest": "^5.1.0"
   },
   "exports": {
