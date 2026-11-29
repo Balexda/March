@@ -44,22 +44,24 @@ function shellQuote(value: string): string {
  */
 function composeGitScaffoldedEntrypoint(
   agentCommand: string,
-  options: { readonly compound?: boolean } = {},
+  options: { readonly prelude?: string } = {},
 ): readonly string[] {
-  // No stop may be swallowed between setsid and the agent starting.
-  // A simple command is exec'd: it keeps the setsid pid and leads its group,
-  // so a stop before the exec ends the inner shell (default handling) and one
-  // after reaches the agent. A compound command (e.g. a credential prelude
-  // chained with `&&`) cannot be exec'd, so the inner shell traps TERM with
-  // `exit $?`: dash runs a trap only between commands, so a stop before the
-  // agent starts exits before launching it, and a stop while the agent runs
-  // reaches the agent through the group and is acted on only after the agent
-  // exits. `$?` in the trap is the last command's status, so the agent's own
-  // code (e.g. 137 if it was killed) is what the wait sees; a prelude that
-  // finished with 0 maps to 143 below because a stop was requested.
-  const agentScript = options.compound
-    ? `trap 'exit $?' TERM; ${agentCommand}`
-    : `exec ${agentCommand}`;
+  // No stop may be swallowed between setsid and the agent starting, so the
+  // agent is always exec'd: it keeps the setsid pid and leads its group. A
+  // stop before the exec ends the inner shell (default handling) and one
+  // after reaches the agent, whose own status is what the wait sees. A
+  // prelude (e.g. a credential copy) is chained with `&&` ahead of the exec;
+  // a stop during it kills the prelude command and the inner shell alike.
+  //
+  // The inner shell must NOT trap TERM. A child forked by a trapping dash
+  // still carries the shell's catching handler until it resets its traps on
+  // the way to exec; a group-wide TERM landing in that window is recorded in
+  // a shell flag the exec then discards, so the agent starts having never
+  // seen the stop while the shell defers its own trap until the agent exits
+  // — a stop that hangs until the hard kill.
+  const agentScript = options.prelude === undefined
+    ? `exec ${agentCommand}`
+    : `${options.prelude} && exec ${agentCommand}`;
   const script = [
     `cd ${CONTAINER_WORKDIR}`,
     `git init -q`,
@@ -169,12 +171,12 @@ export const codexBackend: SpawnBackend = {
     },
   ],
   buildEntrypoint(promptFilePath: string): readonly string[] {
-    // The credential-mount `cp` prelude makes this a compound command.
+    // The credential-mount copy runs as a prelude; codex itself is exec'd.
     // `--skip-git-repo-check` is now harmless (the scaffold creates a real
     // repo) but left in so the codex command is unchanged.
     return composeGitScaffoldedEntrypoint(
-      `cp -R /march/codex-auth/. /march/codex-home/ && chmod -R u+rwX /march/codex-home && codex exec --json --ephemeral --ignore-rules --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --cd ${CONTAINER_WORKDIR} - < ${promptFilePath}`,
-      { compound: true },
+      `codex exec --json --ephemeral --ignore-rules --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --cd ${CONTAINER_WORKDIR} - < ${promptFilePath}`,
+      { prelude: `cp -R /march/codex-auth/. /march/codex-home/ && chmod -R u+rwX /march/codex-home` },
     );
   },
   allowedEgressHosts: ["chatgpt.com"],

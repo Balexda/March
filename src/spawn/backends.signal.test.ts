@@ -110,9 +110,9 @@ interface SetupOptions {
   /** Delay before the real `setsid` runs, widening the pre-group window. */
   readonly setsidDelay?: number;
   /**
-   * Which backend's entrypoint to run. `codex` is the compound command (a
-   * credential copy chained before the agent), with its credential paths
-   * moved under the test root.
+   * Which backend's entrypoint to run. `codex` has a prelude (a credential
+   * copy chained before the agent), with its credential paths moved under
+   * the test root.
    */
   readonly backend?: "claude" | "codex";
 }
@@ -324,8 +324,34 @@ describe.skipIf(!hasSetsid).each([
 describe.skipIf(!hasSetsid).each([
   { label: "bare", telemetry: false },
   { label: "telemetry-wrapped", telemetry: true },
-])("codex compound entrypoint signal handling ($label)", ({ telemetry }) => {
+])("codex prelude entrypoint signal handling ($label)", ({ telemetry }) => {
   const publishPid = `echo $$ > "$MARCH_TEST_ROOT/agent.tmp" && mv "$MARCH_TEST_ROOT/agent.tmp" "$MARCH_TEST_ROOT/agent.pid"`;
+
+  // A shell left between the group and the agent would have to trap TERM to
+  // keep the agent's status, and a child forked by a trapping dash can lose a
+  // group-wide TERM that lands before its exec: the stop then hangs. Leading
+  // the group proves the agent was exec'd in place of that shell.
+  it("runs the codex agent as the leader of the signaled process group", async () => {
+    const { root } = setup([
+      publishPid,
+      `while :; do sleep 0.05; done`,
+    ].join("\n"), { telemetry, backend: "codex" });
+    const agentPid = await waitForPid(path.join(root, "agent.pid"));
+
+    const pgid = Number(spawnSync("ps", ["-o", "pgid=", "-p", String(agentPid)], { encoding: "utf8" }).stdout.trim());
+    expect(pgid).toBe(agentPid);
+    const members = runPids(root).filter((pid) => (
+      spawnSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim() === String(agentPid)
+    ));
+    // Only the agent and at most its own transient `sleep` share the group.
+    expect(members).toContain(agentPid);
+    for (const pid of members) {
+      if (pid === agentPid) continue;
+      const ppid = spawnSync("ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
+      // Exited between the scan and this lookup, or a child of the agent.
+      expect(["", String(agentPid)]).toContain(ppid);
+    }
+  }, 20_000);
 
   it("reports a codex agent killed during the stop as 137, not a graceful 143", async () => {
     const { root, child, exited } = setup([
