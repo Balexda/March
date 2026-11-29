@@ -135,6 +135,12 @@ Steward-specific public interface details.
   later validation boundary accepts or rejects it.
 - Missing, malformed, ambiguous, unsafe, failed, or no-op output prevents
   Steward handoff.
+- The spawn entrypoint reports its own outcome on the container's stdout, on a
+  line by itself: the patch sentinel after a commit, or
+  `march-spawn: worker produced no commit and the worktree is clean` followed
+  by exit 3 when the agent changed nothing. Terminal log capture returns the
+  container's stdout only, so an outcome a consumer classifies is never
+  reported on stderr.
 - Validated handoff eligibility only states that Spawn produced an eligible
   patch for the downstream manager or Steward boundary. Steward-specific role
   inputs, review behavior, and PR workflow remain outside this contract.

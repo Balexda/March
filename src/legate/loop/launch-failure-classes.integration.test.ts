@@ -26,6 +26,9 @@ import { dispatchBranch, dispatchSliceId } from "./pure/dispatch-id.js";
 import { rebuildWorkingState } from "./state/sense.js";
 import { foldEvents, type HeraldEvent } from "../../herald/events.js";
 import type { LaunchFailure } from "../../hatchery/launch-failure.js";
+import { workerExitFailure } from "../../hatchery/launch-failure-evidence.js";
+import { codexBackend } from "../../spawn/backends.js";
+import { canRunSpawnScaffold, captureSpawnRun } from "../../testing/fake-docker.js";
 import { escalationsForWorkingState } from "./http.js";
 
 const GROUP = "legate-workers";
@@ -57,6 +60,11 @@ interface World {
   outage: boolean;
   /** The agent declines while the task file is at one of these blobs. */
   declineAt: Set<string>;
+  /**
+   * A REAL worker run for a decline (its exit code and captured log). When set,
+   * the fake Hatchery classifies it as Hatchery does, not with a canned class.
+   */
+  worker?: () => { exitCode: number; logs: string };
   jobs: Map<string, any>;
   spawns: any[];
   sessions: { id: string; status: string; group: string }[];
@@ -126,6 +134,10 @@ function runSpawn(world: World, request: any): any {
         commits: [...unpushed].reverse(), commitCount: unpushed.length, touchedFileCount: 13,
       },
     });
+  }
+  if (world.declineAt.has(world.blobs[TASKS]) && world.worker) {
+    const { exitCode, logs } = world.worker();
+    return fail(`Spawn 20261127-abcdef exited ${exitCode}; manager prompt was not sent.`, workerExitFailure({ exitCode, logs }));
   }
   if (world.declineAt.has(world.blobs[TASKS])) {
     return fail("Spawn 20261127-abcdef exited 3; manager prompt was not sent.", {
@@ -366,6 +378,40 @@ describe("launch-failure classes — multi-tick", () => {
     world.blobs[TASKS] = "aaaaaaa3";
     await ticks(world, 2);
     expect(world.spawns).toHaveLength(3);
+    expect(slice(world).stage).toBe("implementing");
+  });
+
+  // The scenario above hands the legate a class the fake Hatchery wrote by
+  // hand. Live, Hatchery never produced it: the scaffold's no-commit marker went
+  // to the container's stderr, the capture reads stdout, so every decline was
+  // `worker_exit` and retried forever. Here the decline is a real worker run:
+  // the real scaffold around an agent that changes nothing, in a container
+  // whose stdout and stderr are separate streams, read back and classified by
+  // the code Hatchery runs.
+  it.skipIf(!canRunSpawnScaffold)("agent_declined from a real worker run: the exit-3 no-op is held, not retried, and re-arms on a plan change", async () => {
+    const world = makeWorld();
+    world.declineAt = new Set(["aaaaaaa1"]);
+    world.worker = () => captureSpawnRun({
+      backend: codexBackend,
+      agentScript: [
+        "cat > /dev/null",
+        `printf '%s\\n' '${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Slice 1 is blocked on SD-001 and SD-006. No commit was made." } })}'`,
+      ].join("\n"),
+    });
+    const outs = await ticks(world, 6);
+
+    expect(world.spawns).toHaveLength(1);
+    expect(slice(world).launch_failure).toMatchObject({
+      class: "agent_declined", retry: "until_input_changes",
+      evidence: { agentMessage: expect.stringContaining("SD-001") },
+    });
+    expect(decision(outs.at(-1))).toBe("held_until_input_changes");
+    expect(served(world)?.remediation?.action).not.toBe("requeue");
+
+    // The gate is resolved on the default branch → exactly one re-dispatch, which builds.
+    world.blobs[TASKS] = "aaaaaaa2";
+    await ticks(world, 3);
+    expect(world.spawns).toHaveLength(2);
     expect(slice(world).stage).toBe("implementing");
   });
 

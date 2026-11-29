@@ -19,6 +19,7 @@ import {
   resolveCredentialMounts,
   type SpawnBackend,
 } from "./backends.js";
+import { NO_COMMIT_LINE } from "../hatchery/launch-failure.js";
 
 const expectedBackendKeys = [
   "allowedEgressHosts",
@@ -127,8 +128,10 @@ describe("spawn backends", () => {
       // Emit the patch on the sentinel line, base64-encoded.
       expect(script).toContain("__MARCH_PATCH_B64__");
       expect(script).toContain("base64");
-      // A clean no-op fails clearly; a forgotten commit is captured.
-      expect(script).toContain("worker produced no commit");
+      // A clean no-op fails clearly, on stdout (the stream Hatchery reads
+      // back), never on stderr; a forgotten commit is captured.
+      expect(script).toContain(`printf '\\n%s\\n' '${NO_COMMIT_LINE}'`);
+      expect(script).not.toMatch(/worker produced no commit.*>&2/);
       expect(script).toContain("spawn: capture uncommitted changes");
       // The worker never pushes or opens a PR — no `gh` anywhere.
       expect(script).not.toMatch(/\bgh\b/);

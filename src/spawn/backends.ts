@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { NO_COMMIT_LINE } from "../hatchery/launch-failure.js";
 
 /**
  * In-container working directory declared by the generated spawn Dockerfile.
@@ -35,8 +36,12 @@ function shellQuote(value: string): string {
  *   3. if the agent failed (non-zero), exit with its code — no patch.
  *   4. if `HEAD == base` but the tree is dirty, capture the uncommitted work so
  *      nothing is lost; if `HEAD == base` and the tree is clean, fail clearly
- *      (a real no-op) with exit 3.
+ *      (a real no-op): print the `NO_COMMIT_LINE` on stdout and exit 3.
  *   5. print `__MARCH_PATCH_B64__:<base64 of git diff base..HEAD>` last.
+ *
+ * Both outcomes (4's no-op line, 5's sentinel) are reported on STDOUT, each on
+ * its own line. Stdout is the only stream Hatchery reads back from the
+ * container; stderr is for a person running `docker logs`.
  *
  * `.gitignore` ships as a tracked file, so `git add -A` already excludes
  * `node_modules/`, `dist/`, etc. Both backends compose through this so the
@@ -100,8 +105,13 @@ function composeGitScaffoldedEntrypoint(
     `  git add -A && git commit -q -m "spawn: capture uncommitted changes"`,
     `fi`,
     `__march_head=$(git rev-parse HEAD)`,
+    // The no-op verdict goes to STDOUT, like the patch sentinel: Hatchery
+    // classifies the exit from the log it captures, and that is the stdout of
+    // `docker logs` only (a container's stderr is replayed on a stream the
+    // read drops). The leading newline keeps the line whole when the agent's
+    // last output did not end in one.
     `if [ "$__march_head" = "$__march_base" ]; then`,
-    `  echo "march-spawn: worker produced no commit and the worktree is clean" >&2`,
+    `  printf '\\n%s\\n' ${shellQuote(NO_COMMIT_LINE)}`,
     `  exit 3`,
     `fi`,
     `__march_patch=$(git diff "$__march_base".."$__march_head" | base64 | tr -d '\\n')`,
