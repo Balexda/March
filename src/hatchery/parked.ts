@@ -165,6 +165,44 @@ export async function parkedWorktreeState(worktreePath: string | undefined, repo
   }
 }
 
+/**
+ * Remove one parked worktree and its parked branch by EXACT path and name, for
+ * the parking cap only. Unlike the shared teardown remover it never forces:
+ * `git worktree remove` without `--force` refuses a worktree with modified or
+ * untracked files, so a park that became dirty after it was classified is kept.
+ * Every git call has a timeout, and nothing is ever pruned (#155). Never throws.
+ */
+export async function removeParkedWorktree(
+  repoPath: string,
+  target: { readonly worktreePath?: string; readonly branch?: string },
+): Promise<{ worktreeRemoved: boolean; branchDeleted: boolean }> {
+  let worktreeRemoved = true;
+  if (target.worktreePath && fs.existsSync(target.worktreePath)) {
+    try {
+      await gitAsync(repoPath, ["worktree", "remove", path.resolve(target.worktreePath)]);
+    } catch {
+      // Dirty, locked, or git could not tell: keep it.
+    }
+    worktreeRemoved = !fs.existsSync(target.worktreePath);
+  }
+  let branchDeleted = true;
+  if (worktreeRemoved && target.branch) {
+    try {
+      await gitAsync(repoPath, ["rev-parse", "--verify", "--quiet", "refs/heads/" + target.branch]);
+      try {
+        await gitAsync(repoPath, ["branch", "-D", "--", target.branch]);
+      } catch {
+        branchDeleted = false;
+      }
+    } catch {
+      // No such branch: already gone.
+    }
+  } else if (target.branch) {
+    branchDeleted = false;
+  }
+  return { worktreeRemoved, branchDeleted };
+}
+
 /** One row of the parked-spawn inventory (`GET /parked`, `march hatchery parked`). */
 export interface ParkedSpawnRow {
   readonly spawnId: string;

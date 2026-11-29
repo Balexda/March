@@ -52,15 +52,18 @@ import {
   removeSpawnImage,
   writeSpawnDockerfile,
 } from "../spawn/snapshot-build.js";
-import { generateSpawnId, parkSpawnWorktree, removeSpawnWorktree, removeSpawnWorktreeExact } from "../brood/worktree.js";
+import { generateSpawnId, parkSpawnWorktree, removeSpawnWorktree } from "../brood/worktree.js";
 import {
   parkBelongsTo,
   parkedManifestDir,
   parkedWorktreeState,
   readParkedManifests,
+  removeParkedWorktree,
   type ParkedSpawn,
   type ParkedWorktreeState,
 } from "./parked.js";
+
+type ParkedRemoveResult = { worktreeRemoved: boolean; branchDeleted: boolean };
 
 export { parkedManifestDir } from "./parked.js";
 import {
@@ -327,9 +330,10 @@ export function parkedFailureClass(err: unknown): string {
 
 /** Removers {@link pruneParkedSpawns} uses; injectable so tests run without docker. */
 export interface ParkedSpawnRemovers {
-  readonly removeWorktree?: (repoPath: string, target: { worktreePath?: string; branch?: string }) => {
-    worktreeRemoved: boolean; branchDeleted: boolean;
-  };
+  /** Defaults to {@link removeParkedWorktree}: non-forced, so a park that became
+   *  dirty after it was classified is refused, and every git call is time-bound. */
+  readonly removeWorktree?: (repoPath: string, target: { worktreePath?: string; branch?: string }) =>
+    ParkedRemoveResult | Promise<ParkedRemoveResult>;
   readonly removeContainer?: (spawnId: string) => void;
   readonly removeImage?: (spawnId: string) => void;
   /** The kept worktree's state; only a `clean` or `missing` one may be removed. */
@@ -385,7 +389,7 @@ export async function capParkedSpawns(
   },
   removers: ParkedSpawnRemovers = {},
 ): Promise<ParkedCapResult> {
-  const removeWorktree = removers.removeWorktree ?? removeSpawnWorktreeExact;
+  const removeWorktree = removers.removeWorktree ?? removeParkedWorktree;
   const removeContainer = removers.removeContainer ?? removeSpawnContainer;
   const removeImage = removers.removeImage ?? removeSpawnImage;
   const worktreeState = removers.worktreeState ?? parkedWorktreeState;
@@ -417,10 +421,15 @@ export async function capParkedSpawns(
           kept.push(entry.spawnId);
           return false;
         }
-        const result = removeWorktree(input.repoPath, {
+        const result = await removeWorktree(input.repoPath, {
           worktreePath: entry.parkedWorktreePath, branch: entry.parkedBranch,
         });
-        if (!(result.worktreeRemoved && result.branchDeleted)) return false;
+        if (!result.worktreeRemoved) {
+          // Refused: it changed since it was classified. Keep it, and report it.
+          kept.push(entry.spawnId);
+          return false;
+        }
+        if (!result.branchDeleted) return false;
         removeContainer(entry.spawnId);
         removeImage(entry.spawnId);
         fs.rmSync(entry.file, { force: true });

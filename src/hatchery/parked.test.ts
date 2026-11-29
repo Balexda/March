@@ -207,6 +207,24 @@ describe("parked spawn cap over pre-#752 parks", () => {
     expect(slow.removed).toEqual([]);
   });
 
+  it("keeps a park that became dirty after it was classified clean", async () => {
+    const dir = repo();
+    const home = tmpDir("parked-home-");
+    const parent = tmpDir("parked-wt-");
+    // All three look clean when classified; the middle one is dirty by removal time.
+    const parks = [0, 1, 2].map((i) => legacyPark(dir, home, parent, {
+      spawnId: `20260705-7777${i}0`, sliceId: "r-us1-s1-forge", mtime: new Date(Date.UTC(2026, 6, 5, i)), dirty: i === 1,
+    }));
+    const result = await capParkedSpawns(
+      { repoPath: dir, homeDir: home, profile: "march", sliceId: "z", failureClass: "worker_exit", sweepOffset: 0 },
+      { ...noDocker, worktreeState: async () => "clean" },
+    );
+    expect(result).toEqual({ removed: [], kept: [parks[1].spawnId] });
+    expect(exists(dir, parks[1])).toBe(true);
+    expect(fs.existsSync(parks[1].file)).toBe(true);
+    expect(fs.readFileSync(path.join(parks[1].worktree, "a.ts"), "utf-8")).toBe("applied worker patch\n");
+  });
+
   it("never removes a park whose worktree belongs to another repo", async () => {
     const dir = repo();
     const other = repo();
