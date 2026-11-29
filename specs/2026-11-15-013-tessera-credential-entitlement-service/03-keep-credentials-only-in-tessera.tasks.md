@@ -68,15 +68,19 @@ Both slices follow [March's vision](../../docs/vision.md) and [operating philoso
 
 | ID | Title | Source Category | Impact | Confidence | Origin |
 |----|-------|-----------------|--------|------------|--------|
-| SD-001 | Provider secret store | Non-Functional Quality | High | Medium | spec:SD-001 |
-| SD-002 | Plaintext service key persistence | Domain & Data Model | High | Medium | spec:SD-002 |
-| SD-003 | Steward key delivery | Interaction & UX | Medium | Low | spec:SD-003 |
-| SD-004 | Steward commit identity | Domain & Data Model | High | Medium | spec:SD-004 |
-| SD-005 | Steward workflow-file permissions | Integration | Medium | Medium | spec:SD-005 |
-| SD-006 | Mandatory stdin import conflicts with open SD-001 | plan-review:Internal contradiction | Important | Low | spec:SD-006 |
-| SD-007 | Per-service key isolation conflicts with open SD-002 | plan-review:Internal contradiction | Important | Low | spec:SD-007 |
+| SD-003 | Steward key delivery | Interaction & UX | High | Low | spec:SD-003 |
 
-The parent spec recorded the resolution of SD-001 through SD-007 on 2026-11-29, so both slices may be forged. Slice 1 stores provider secrets in the `march-tessera-secrets` named volume, filled by `march tessera secrets import` (SD-001, SD-006), and migrates off the interim `~/.march/tessera` host directory. Slice 2 keeps only key digests in Tessera and has `march up` mint and inject fresh per-service keys on every run (SD-002, SD-007).
+SD-003 belongs to US5 and gates neither slice here. Slice 2's isolation covers the per-service keys only, until SD-003 is resolved.
+
+### Resolved
+
+The parent spec resolved these on 2026-11-29; see its Specification Debt section.
+
+- **SD-001, SD-006** (provider secret store): the `march-tessera-secrets` named volume, filled by `march tessera secrets import`. Slice 1 migrates off the interim `~/.march/tessera` host directory.
+- **SD-002, SD-007** (service key persistence and isolation): Tessera keeps only key digests, and `march up` mints and injects fresh per-service keys on every run.
+- **SD-004** (steward commit identity) and **SD-005** (workflow-file pushes): US5 concerns, recorded in the parent spec.
+
+These resolutions lift only the debt gates. Slice 2 still waits for US2 production authorization, as its task says.
 
 ## Open Implementation Questions
 <!-- audience: builder; mode: reference; length: one table row per question; diagram: optional; examples: discouraged -->

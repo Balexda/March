@@ -43,7 +43,7 @@
 
 **Justification**: Enable both credential paths and scrub their launch environment in one rollout so the default steward path has no gap where it can use ambient GitHub auth.
 
-**Addresses**: FR-025–FR-028, FR-042; AS 5.1–5.6 through the steward launch path.
+**Addresses**: FR-025–FR-028, FR-042, FR-044; AS 5.1–5.7 through the steward launch path.
 
 ### Tasks
 
@@ -66,6 +66,15 @@
   - Neither token reaches new steward panes via a newly created anchor, an existing session environment or the running server's global environment. Later tmux environment imports cannot reintroduce the variables.
   - Verify AS 5.5 for cold startup and an already-running server. Verify that shell startup re-exports still cannot affect either shim. Surface scrub failures in startup diagnostics and an errored span without token values.
 
+- [ ] **Commit as the bot with the operator as co-author**
+
+  Apply the SD-004 decision in the steward launch path: steward commits use the bot's `commit_identity` from Tessera as author and committer and add a `Co-authored-by:` trailer for the operator, taken from the host Git `user.name` and `user.email`.
+
+  _Acceptance criteria_
+
+  - A real commit made in a steward worktree has the bot's name and noreply email as author and committer, and its message ends with a `Co-authored-by:` trailer naming the operator (AS 5.7). The operator's global Git configuration and non-steward sessions stay untouched.
+  - If Tessera cannot supply the bot identity, or the host Git `user.name` or `user.email` is unset, the commit fails with a one-line reason and is not made under another identity.
+
 ## Implementation Boundaries
 
 Follow March's [vision](../../docs/vision.md) and [operating philosophy](../../docs/operating-philosophy.md) for unattended launches, scoped access and bounded failures. Use fake Tessera and GitHub in CI. Run the repository's typecheck, build, tests and CLI spot-checks where the CLI changes.
@@ -75,13 +84,17 @@ Follow March's [vision](../../docs/vision.md) and [operating philosophy](../../d
 
 | ID | Title | Source Category | Impact | Confidence | Origin |
 |----|-------|-----------------|--------|------------|--------|
-| SD-001 | Provider secret storage | Non-Functional Quality | High | Medium | spec:SD-001 |
-| SD-002 | Service client-key storage | Domain & Data Model | High | Medium | spec:SD-002 |
-| SD-003 | Steward client-key delivery | Interaction & UX | Medium | Low | spec:SD-003 |
-| SD-004 | Steward commit identity | Domain & Data Model | High | Low | spec:SD-004 |
-| SD-005 | Workflow write permission | Integration | Medium | Medium | spec:SD-005 |
+| SD-003 | Steward client-key delivery | Interaction & UX | High | Low | spec:SD-003 |
 
-SD-003 and SD-004 apply to S2. SD-005 governs the provider permission profile. The shims surface GitHub's permission errors without requesting broader access.
+SD-003 applies to S2: the steward key file under `~/.march/steward` is readable by HOME-mounting service containers, and the parent spec keeps the delivery decision open.
+
+### Resolved
+
+The parent spec resolved these on 2026-11-29; see its Specification Debt section.
+
+- **SD-001, SD-002** (provider secret and service key storage): no US5 change.
+- **SD-004** (steward commit identity): the bot as author and committer, with the operator as `Co-authored-by:`. The S2 commit-identity task applies it.
+- **SD-005** (workflow write permission): the `write` profile excludes `workflows`, so such pushes fail closed. The shims surface GitHub's permission errors without requesting broader access.
 
 ## Open Implementation Questions
 <!-- audience: builder; mode: reference; length: one table row per question; diagram: optional; examples: discouraged -->
