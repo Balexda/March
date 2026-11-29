@@ -163,20 +163,25 @@ describe.skipIf(!sqliteAvailable || skipWithoutDocker(probe))("hatchery service 
   });
 
   afterEach(async () => {
-    await app?.close();
-    app = undefined;
-    await castraApp?.close();
-    castraApp = undefined;
-    await brood?.app.close();
-    brood?.store.close();
-    brood = undefined;
-    for (const key of MANAGED_KEYS) {
-      const value = savedKeys[key];
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
+    try {
+      await app?.close();
+      await castraApp?.close();
+      await brood?.app.close();
+      brood?.store.close();
+    } finally {
+      app = undefined;
+      castraApp = undefined;
+      brood = undefined;
+      // Always restore, so a failed close cannot leave DOCKER_HOST aimed at
+      // the disposable daemon for the rest of the run.
+      for (const key of MANAGED_KEYS) {
+        const value = savedKeys[key];
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      // Spawn containers and images live in the disposable daemon and go with it.
+      fs.rmSync(caseDir, { recursive: true, force: true });
     }
-    // Spawn containers and images live in the disposable daemon and go with it.
-    fs.rmSync(caseDir, { recursive: true, force: true });
   });
 
   const GIT_ENV = {
@@ -187,7 +192,9 @@ describe.skipIf(!sqliteAvailable || skipWithoutDocker(probe))("hatchery service 
   };
 
   function git(cwd: string, ...args: string[]): string {
-    return execFileSync("git", args, { cwd, env: { ...process.env, ...GIT_ENV }, encoding: "utf-8", stdio: "pipe" }).trim();
+    return execFileSync("git", args, {
+      cwd, env: { ...process.env, ...GIT_ENV }, encoding: "utf-8", stdio: "pipe", timeout: 30_000, killSignal: "SIGKILL",
+    }).trim();
   }
 
   function makeRealRepo(): string {

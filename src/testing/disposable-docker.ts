@@ -92,13 +92,17 @@ export async function startDisposableDocker(options: StartDisposableDockerOption
   fs.mkdirSync(dockerConfig, { recursive: true });
   const clientEnv = { DOCKER_HOST: dockerHost, DOCKER_CONFIG: dockerConfig };
   const env: NodeJS.ProcessEnv = { ...(options.env ?? { PATH: process.env.PATH }), ...clientEnv };
-  const outer = (args: readonly string[], timeout?: number) => run(args, process.env, timeout);
+  // The host daemon's client env, captured now: a test later points
+  // process.env's DOCKER_HOST at THIS daemon, and cleanup must never follow it.
+  const hostEnv: NodeJS.ProcessEnv = { ...process.env };
+  const outer = (args: readonly string[], timeout?: number) => run(args, hostEnv, timeout);
   let closed = false;
   const close = () => {
     if (closed) return;
-    closed = true;
     const owned = outer(["ps", "-aq", "--filter", `label=${label}`]);
     if (owned) outer(["rm", "-f", "-v", ...owned.split("\n")], 30_000);
+    // Only once removal succeeded, so a failed close can be retried.
+    closed = true;
   };
 
   try {
