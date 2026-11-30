@@ -789,6 +789,17 @@ it("fails before extraction when the Brood lookup cannot be confirmed", async ()
   expect(sendPrompt).not.toHaveBeenCalled();
 });
 
+it("reports the recorded persistence outcome's class, not the failure it replaced, when Brood cannot record a failed send", async () => {
+  const brood = integrationFixture();
+  workerPatch.value = ADD_PATCH;
+  sendPrompt.mockRejectedValue(new Error("session not accepting input"));
+  brood.write.mockRejectedValue(new Error("unavailable"));
+  brood.read.mockRejectedValue(new Error("unavailable"));
+  const failure = await runTracked(brood.request).catch((error: unknown) => error);
+  expect(failure).toMatchObject({ outcome: { failureReason: "persistence" } });
+  expect(jobFailure(failure)).toMatchObject({ class: "persistence", reason: "persistence" });
+});
+
 it("returns a typed persistence failure with the applied patch if Brood is unavailable", async () => {
   const brood = integrationFixture();
   workerPatch.value = ADD_PATCH;

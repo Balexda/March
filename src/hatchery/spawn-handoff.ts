@@ -345,15 +345,18 @@ export function classifyLaunchThrow(err: unknown, stage: SpawnFailureStage): Lau
  * The integration `failureReason` recorded for an error with no outcome of its
  * own. A failure before the worker ran to completion is `spawn_failed` (the
  * class's fixed diagnostic names what failed), including a Steward-target check
- * that fails while pinning the base, since no patch was applied. A worker that
- * exited 0 but whose output yielded no eligible patch (no patch line, an empty
- * patch, or one the eligibility check refused) is `extraction_rejected`.
+ * that fails while pinning the base, since no patch was applied. A spawn-record
+ * write that fails at any stage is also `spawn_failed`, with the `persistence`
+ * class's text: the failure is Hatchery's storage, not the worker's output. A
+ * worker that exited 0 but whose output yielded no eligible patch (no patch
+ * line, an empty patch, or one the eligibility check refused) is
+ * `extraction_rejected`.
  */
 export function integrationFailureReason(
   err: unknown, stage: SpawnFailureStage, timeout: boolean,
 ): IntegrationFailureReason {
   if (timeout) return "timeout";
-  if (PRE_PATCH_STAGES.has(stage)) return "spawn_failed";
+  if (PRE_PATCH_STAGES.has(stage) || err instanceof SpawnRecordError) return "spawn_failed";
   if (err instanceof StewardApplyError) return "patch_conflict";
   return stage === "steward_send" ? "handoff_failed" : "extraction_rejected";
 }
@@ -2371,6 +2374,10 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
         input.homeDir,
       );
     } catch (err) {
+      // The spawn record could not be written: a storage failure, not the
+      // worker's output. Reported as itself (`persistence`), never as a
+      // rejected patch.
+      if (err instanceof SpawnRecordError) throw err;
       const managerPrompt = buildManagerPrompt({
         operatorPrompt: input.prompt,
         mode: handoffMode,
@@ -2550,7 +2557,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
     const timeout = agentFailureReason === "timeout" || stewardDeadlineExpired() || gitTimedOut(err) ||
       (err instanceof LaunchError && /timed out/.test(err.message)) ||
       (err instanceof StewardApplyError && err.application.diagnostic === "timeout");
-    const thrownClass = err instanceof IntegrationOutcomeError ? launchFailureOf(err)
+    let thrownClass = err instanceof IntegrationOutcomeError ? launchFailureOf(err)
       : timeout ? launchFailureOf(err) ?? launchFailureFromReason("timeout")
       : classifyLaunchThrow(err, stage);
     let terminalError: IntegrationOutcomeError | undefined;
@@ -2567,6 +2574,12 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
         } catch (error) {
           if (!(error instanceof IntegrationOutcomeError)) throw error;
           terminalError = error;
+          // Binding or recording the outcome can itself fail (Brood down, the
+          // deadline passed): the job then reports what was recorded, so its
+          // class follows that outcome, not the error it replaced.
+          if (error.outcome.failureReason !== reason) {
+            thrownClass = launchFailureOf(error) ?? launchFailureFromReason(error.outcome.failureReason);
+          }
         }
       }
     }

@@ -53,6 +53,11 @@ describe("integrationFailureReason", () => {
     expect(integrationFailureReason(applyError, "pin_base", false)).toBe("spawn_failed");
   });
 
+  it("is spawn_failed (Hatchery's storage) for a spawn-record write that fails after a valid patch, not extraction_rejected", () => {
+    expect(integrationFailureReason(new SpawnRecordError("x"), "patch_extract", false)).toBe("spawn_failed");
+    expect(classifyLaunchThrow(new SpawnRecordError("x"), "patch_extract")).toMatchObject({ class: "persistence" });
+  });
+
   it("is patch_conflict for an apply failure, handoff_failed for the send, extraction_rejected for a missing or refused patch", () => {
     expect(integrationFailureReason(applyError, "patch_apply", false)).toBe("patch_conflict");
     expect(integrationFailureReason(new Error("?"), "steward_send", false)).toBe("handoff_failed");
