@@ -124,10 +124,11 @@ interface WorkerResult {
 | The patch is not empty | `patch_empty` | `extraction_rejected`, failed extraction result |
 | The patch is within the size bound | `patch_oversized` | `extraction_rejected`, failed extraction result. Nothing past the bound is read. |
 | Actual size and digest equal `patch.byteLength` and `patch.sha256` | `patch_mismatch` | `extraction_rejected`, failed extraction result |
+| The patch's bytes are valid UTF-8 | `patch_not_utf8` | `extraction_rejected`, failed extraction result |
 | The container runtime can copy the patch. A file that is absent counts as `patch_missing`, not as a runtime failure. | none | `docker_error`. No extraction result is written. |
 | No path is absolute or leaves the worktree, and no symbolic link the patch creates resolves outside it | `patch_extraction_failed`, the reason an unsafe path has today | `extraction_rejected`, failed extraction result |
 
-The extraction result keeps its shape. It is written only when the outcome is `patch_produced`. A decline or an agent failure writes none, as today.
+The extraction result keeps its shape. It is written only when the outcome is `patch_produced`. A decline or an agent failure writes none, as today. The text it stores for an accepted patch is the patch file's bytes, unchanged, and that text is what is applied (spec FR-025).
 
 ### Brood patch text bound
 
@@ -140,12 +141,12 @@ The extraction result keeps its shape. It is written only when the outcome is `p
 | Aspect | Today | From User Story 2 |
 |--------|-------|-------------------|
 | Bound on `patch.patchText` | 1 MiB in UTF-8 | 16 MiB in UTF-8 |
-| Request body limit on the routes that accept an extraction result | The server default of 1 MiB | Large enough that a result within the bound is never refused for its size before the check runs |
+| Request body limit on session registration and session update, the two routes that accept an extraction result | The server default of 1 MiB | 100 MiB. JSON escaping can make a patch text up to six times larger in the request, 96 MiB at the bound, and 4 MiB is left for the result's other fields and the rest of the request. A result within the bound is never refused for its size before the check runs. |
 | Where the bound applies | A request that registers or updates a session, a read of a stored row, the teardown archive | Unchanged |
 | A patch text over the bound | The request is refused as an invalid extraction result. A stored row reads as having no extraction result. | Unchanged |
 | Record shape, routes and archive sources | — | Unchanged |
 
-The retrieval bound and Brood's bound are the same number on two forms of the patch. Retrieval measures the file's bytes, and Brood measures the stored text in UTF-8. The two agree for a patch that is valid UTF-8. A patch that is not can be larger as text, and Brood refuses it when it exceeds the bound.
+Retrieval measures the patch file's bytes, and Brood measures the stored text in UTF-8. An accepted patch is valid UTF-8 and is stored unchanged (spec FR-025), so the two measures are equal and Brood can hold every patch the retrieval accepts. A patch that is not valid UTF-8 is rejected before an extraction result with a patch is written, so it never reaches Brood.
 
 ```json
 { "error": "invalid extractionResult." }
@@ -180,7 +181,7 @@ In-container telemetry and the legacy `march spawn dispatch` command keep readin
 | `march.spawn_outcome` on the `hatchery.spawn` span | Retrieval status is `retrieved` | One of the four outcomes. Absent otherwise. |
 | `march.failure_class`, `march.retry_policy`, `march.failure_stage` on the `hatchery.spawn` span | Any failed spawn | As today: the class and retry policy that the classification contract selected. They are `result_missing` and `auto` when retrieval did not succeed and no earlier condition in the precedence order decided the class. The span is errored. |
 | `march.failure_class` on the `hatchery.spawn` span | A patch check fails | `extraction_rejected`, at the patch-extraction failure stage as today. The span is errored. |
-| `reason` label on `march_hatchery_dispatches_total` | A failed dispatch | Gains the six `result_*` reasons and the five `patch_*` reasons. The set is fixed. |
+| `reason` label on `march_hatchery_dispatches_total` | A failed dispatch | Gains the six `result_*` reasons and the six `patch_*` reasons. The set is fixed. |
 | Launch failure on the job and the slice's escalation event | A failed spawn | The class and retry from the classification contract. |
 
 ```text

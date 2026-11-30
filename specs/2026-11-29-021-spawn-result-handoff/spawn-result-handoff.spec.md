@@ -24,7 +24,8 @@
 - The container's exit code keeps today's values and becomes evidence only. In-container telemetry and the legacy dispatch command still read it.
 - Feature 5's extraction result and patch records keep their shape and are still written only when a worker produced a patch. Brood's teardown archive is unchanged.
 - Feature 5's unbuilt User Story 2 slice is closed by supersession in the same change that adds this spec. Its envelope-parsing premise was retired by commit-based capture, and what remained of it is owned here.
-- The bound on a patch's size at retrieval is 16 MiB, decided by the operator on 2026-11-29 (SD-001, resolved). It equals the buffer the transcript read uses today, so no patch the live path accepts today is newly rejected.
+- The bound on a patch's size at retrieval is 16 MiB, decided by the operator on 2026-11-29 (SD-001, resolved). It equals the buffer the transcript read uses today, so no patch the live path accepts today is newly rejected for its size.
+- A patch that is not valid UTF-8 is rejected from User Story 2, decided by the operator on 2026-11-29 (FR-025). The extraction result stores the patch as text, and that text is what is applied. Today such a patch is decoded with a replacement character for each invalid byte, so it either fails to apply or applies content the worker did not write. This is the one case where User Story 2 rejects a patch the live path accepts today.
 - Brood's bound on a stored patch rises from 1 MiB to the same 16 MiB, decided by the operator on 2026-11-29 (FR-024). The 1 MiB bound sits on Brood's registry API. The handoff reads the extraction result from Hatchery's own spawn record, which applies no size limit, and nothing on the live spawn path sends an extraction result to Brood today. So the old bound never blocked a spawn, and raising it changes no live spawn. It removes the mismatch for the first producer that sends one.
 - No engraved decisions, invariants or principles exist at the user or repo level, and no project level is in play.
 
@@ -63,17 +64,17 @@ As an operator and security reviewer, I want the worker's patch to arrive as a f
 
 **Why this priority** — The patch is the one thing a spawn exists to deliver, and today it is an encoded line in the same stream as the agent's own output. Moving it completes the handoff the RFC describes and removes the last control data from the transcript.
 
-**Independent Test** — Run a worker that commits a change through the real scaffold and the real retrieval on both runtimes. Check that the applied patch is byte-identical to the worker's diff, that the saved transcript holds no patch, and that each tampered or missing patch case is rejected. Send Brood one extraction result whose patch text is between 1 MiB and 16 MiB and one whose patch text is over 16 MiB, and check that the first is stored and returned and the second is refused.
+**Independent Test** — Run a worker that commits a change through the real scaffold and the real retrieval on both runtimes. Check that the applied patch is byte-identical to the worker's diff, that the saved transcript holds no patch, and that each tampered or missing patch case is rejected. Send Brood one extraction result whose patch text is just under 16 MiB and full of newlines and quotes, and one whose patch text is just over 16 MiB, and check that the first is stored and returned and the second is refused.
 
 **Acceptance Scenarios**
 
 1. **Given** a worker result that states `patch_produced`, **When** Hatchery retrieves it, **Then** the patch file is read, matches the recorded size and digest, passes the existing path-safety checks, and is applied and recorded as an extraction result as today.
-2. **Given** a consistent `patch_produced` result whose patch file is missing, empty, not a regular file, over the size bound, or different in size or digest from the result, **When** Hatchery retrieves it, **Then** it reports `extraction_rejected`, records a failed extraction result naming the cause, and applies nothing.
+2. **Given** a consistent `patch_produced` result whose patch file is missing, empty, not a regular file, over the size bound, not valid UTF-8, or different in size or digest from the result, **When** Hatchery retrieves it, **Then** it reports `extraction_rejected`, records a failed extraction result naming the cause, and applies nothing.
 3. **Given** a patch that creates a symbolic link whose target resolves outside the worktree, **When** Hatchery checks the patch, **Then** the patch is rejected like any other unsafe path.
 4. **Given** a transcript that contains a line shaped like the old patch marker, **When** Hatchery handles the spawn, **Then** the line has no effect and no patch is taken from the transcript.
 5. **Given** any spawn after this story, **When** its transcript is saved, **Then** the saved transcript contains no encoded copy of the patch.
 6. **Given** a transcript in which the agent CLI reports an authentication failure, a rate limit or token usage, **When** Hatchery handles the spawn, **Then** each is detected as it is today.
-7. **Given** an extraction result whose patch text is larger than 1 MiB and no larger than 16 MiB, **When** it is sent to Brood's registry, read back from it, or archived at teardown, **Then** Brood accepts, returns and archives it as it does a smaller one. A patch text over 16 MiB is refused, as one over 1 MiB is today.
+7. **Given** an extraction result whose patch text is larger than 1 MiB and no larger than 16 MiB, **When** it is sent to Brood's registry, read back from it, or archived at teardown, **Then** Brood accepts, returns and archives it as it does a smaller one, whatever JSON escaping adds to the request that carries it. A patch text over 16 MiB is refused, as one over 1 MiB is today.
 
 ### User Story 3: Keep the Worker Result with the Spawn Evidence (Priority: P2)
 
@@ -102,7 +103,7 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 - A container created by an earlier Hatchery build, such as one parked before the upgrade, holds no worker result. It reads as `result_missing`, and its transcript is not consulted for a verdict.
 - A legate or Herald older than Hatchery receives the new class. The legate keeps retrying the slice as an unclassified failure, and Herald rejects the escalation event. This is why the three are upgraded together.
 - Hatchery restarts while a spawn runs. The job is lost as it is today and nothing is retrieved.
-- A patch within the 16 MiB bound on its bytes is not valid UTF-8. Each invalid byte becomes a longer replacement character in the text an extraction result stores, so that text can exceed 16 MiB. Brood refuses such a result as over its bound.
+- A worker changes a file whose content is not valid UTF-8, so its patch is not valid UTF-8. From User Story 2 the patch is rejected with reason `patch_not_utf8` and nothing is applied. Until then it travels on the marker line and is decoded with replacement characters, as it is today.
 - Brood is rolled back to a build from before this change while its registry holds a patch text over 1 MiB. The older build reads that row as having no extraction result, and the teardown archive carries its existing warning that the result is unavailable.
 
 ## Dependency Order
@@ -133,8 +134,8 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 - **FR-012** (US1) — `result_missing` joins the launch-failure vocabulary that Hatchery, the legate and Herald share, in the same change, with `auto` as its default retry policy. The three are upgraded together, because this feature cannot change how an older legate or Herald treats a class it does not know.
 - **FR-013** (US1, US2) — Telemetry stays in step. The spawn's span carries the failure class, retry policy and failure stage as it does today, plus the outcome as a low-cardinality attribute. `result_missing` and a rejected patch each produce an errored span. Reasons come from the fixed sets in FR-006 and FR-016. The worker's entrypoint keeps the form that in-container telemetry wraps.
 - **FR-014** (US2) — When the outcome is `patch_produced`, the patch is a file beside the worker result. Hatchery reads the patch from that file and checks its actual bytes against the size and digest in the result.
-- **FR-015** (US2) — Hatchery enforces a bound of 16 MiB on the patch's actual size and never reads past it. The bound equals the buffer the transcript read uses today, so no patch the live path accepts today is newly rejected.
-- **FR-016** (US2) — A patch-side failure on a consistent result is reported as `extraction_rejected` and recorded as a failed extraction result, with a reason carried on both the launch failure and the extraction result, from a fixed set: `patch_missing`, `patch_empty`, `patch_not_regular_file`, `patch_oversized`, `patch_mismatch`. Nothing is applied.
+- **FR-015** (US2) — Hatchery enforces a bound of 16 MiB on the patch's actual size and never reads past it. The bound equals the buffer the transcript read uses today, so no patch the live path accepts today is newly rejected for its size.
+- **FR-016** (US2) — A patch-side failure on a consistent result is reported as `extraction_rejected` and recorded as a failed extraction result, with a reason carried on both the launch failure and the extraction result, from a fixed set: `patch_missing`, `patch_empty`, `patch_not_regular_file`, `patch_oversized`, `patch_mismatch`, `patch_not_utf8`. Nothing is applied.
 - **FR-017** (US2) — A patch that creates a symbolic link whose target resolves outside the worktree is rejected, along with the absolute-path and parent-directory cases rejected today.
 - **FR-018** (US2) — The worker no longer prints the patch marker, and Hatchery reads no patch from the transcript. The saved transcript contains no encoded patch. The transcript is used as evidence and by the agent CLI event readers, and for nothing else.
 - **FR-019** (US2) — Feature 5's extraction result and patch records keep their shape, gain only the reasons in FR-016, and are written only when the outcome is `patch_produced`.
@@ -142,7 +143,8 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 - **FR-021** (US3) — The feature adds no path to Brood's teardown archive. The archive keeps its current source, the extraction result held in the registry.
 - **FR-022** (US1, US2) — The legacy `march spawn dispatch` command keeps its exit status and its echo of the transcript.
 - **FR-023** (US1, US2) — The Spawn and Hatchery subsystem contracts change in the same change as the behavior they describe: the handoff payload, the exit-code statements, the error modes and the launch-failure class list. Brood's subsystem contract changes with FR-024, in the bound it states for the patch text.
-- **FR-024** (US2) — Brood's bound on the patch text of an extraction result rises from 1 MiB to 16 MiB, the value in FR-015, measured in UTF-8 as it is today. The one bound applies wherever Brood's check is used: on a request that registers or updates a session, on a read of a stored row, at the teardown archive, and in every other reader that shares the check. The request body limit on the routes that accept an extraction result rises with it, so a result within the bound is never refused for its size before the check runs. A patch text over the bound is refused as it is today. Nothing else in Brood changes.
+- **FR-024** (US2) — Brood's bound on the patch text of an extraction result rises from 1 MiB to 16 MiB, the value in FR-015, measured in UTF-8 as it is today. The one bound applies wherever Brood's check is used: on a request that registers or updates a session, on a read of a stored row, at the teardown archive, and in every other reader that shares the check. The request body limit on the two routes that accept an extraction result, session registration and session update, is 100 MiB. JSON escaping can make a patch text up to six times larger in the request, which is 96 MiB at the bound, and 4 MiB is left for the result's other fields and the rest of the request. So a result within the bound is never refused for its size before the check runs. A patch text over the bound is refused as it is today. Nothing else in Brood changes.
+- **FR-025** (US2) — A patch whose bytes are not valid UTF-8 is rejected with the reason `patch_not_utf8` (FR-016). The text an extraction result stores for an accepted patch is the patch file's bytes, unchanged, and that text is what is applied. So every patch that is applied is byte-identical to the worker's diff, and a patch that could only be stored changed is never applied.
 
 ### Key Entities
 
@@ -161,7 +163,7 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 - Nothing outside March's own code reads the patch marker or the no-commit sentence, so removing them breaks no outside consumer.
 - A spawn that reached container stop without a wait timeout still has its container when Hatchery retrieves, because removal and parking happen after retrieval.
 - Feature 5's extraction result carries its failure reason as free text, so the reasons in FR-016 need no change to the shape of Brood's record.
-- Brood's bound on a stored patch guards its registry against an oversized row and an oversized request. 16 MiB still does both: it is a fixed bound, and Brood's API is published only on localhost and on the stack's own network.
+- Brood's bound on a stored patch guards its registry against an oversized row and an oversized request. The new values still do both: 16 MiB for a row and 100 MiB for a request are fixed bounds, and Brood's API is published only on localhost and on the stack's own network.
 - The stories can be tested against a real container runtime with the same disposable-runtime approach the decline fix used. A standing real-runtime test lane is separate work.
 - [Critical Assumption] The stories of this spec are built by spawn workers that run on the path the feature changes. A story that merges broken, once deployed, turns every spawn into `result_missing`, including the spawn that would fix it. Rolling Hatchery back to the previous build restores the previous handoff.
 
@@ -187,6 +189,7 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 - Making the legacy `march spawn dispatch` command retrieve and save the worker result.
 - Giving Brood's teardown archive a record for endings that produce no extraction result.
 - Sending the extraction result from Hatchery to Brood's registry. Nothing on the live spawn path sends one today, and this feature adds no such traffic.
+- Delivering a change to a file that is not valid UTF-8 text. Its patch is rejected from User Story 2 (FR-025). Carrying such a patch byte for byte needs a patch record that is not text, which is a change to Feature 5's records and to Brood.
 - Rolling out Feature 4's read-only root and no-network settings.
 - A standing real-runtime Hatchery test lane, and saving the worker's standard error as its own artifact.
 - One event schema across agent backends (issue #137, "Unify spawn output format across backends via transformer layer"), and any change to how the agent CLI's own failure and token-usage events are read.
@@ -202,7 +205,7 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 - **SC-002** — Each worker ending in the mapping yields exactly one class. An agent's own exit code of 3 or 4 never yields `agent_declined`.
 - **SC-003** — After User Story 2, no text an agent writes to its output changes the class or the applied patch, apart from the agent CLI's own failure events.
 - **SC-004** — A spawn whose scaffold never finished, whose agent wrote no result of its own, and whose class no earlier condition in FR-007's order decided, is reported as `result_missing`, and telemetry tells it apart from a decline, a worker exit and a rejected patch.
-- **SC-005** — After User Story 2, the applied patch is byte-identical to the worker's diff and the saved transcript contains no patch.
+- **SC-005** — After User Story 2, every applied patch is byte-identical to the worker's diff, and the saved transcript contains no patch. A patch that cannot be applied byte-identically is rejected and never applied changed.
 - **SC-006** — For every spawn that reached container stop without a wait timeout, the spawn's evidence holds either the worker result or a retrieval diagnostic.
 - **SC-007** — The Spawn and Hatchery contracts, Feature 4's handoff statement and Feature 5's records describe one handoff, and none states that a verdict or a patch is read from standard output.
 - **SC-008** — After User Story 2, one bound of 16 MiB applies to a patch from retrieval to Brood's registry. Brood stores and returns a patch text of any size up to that bound, and no check on that path refuses a patch for its size below it.
