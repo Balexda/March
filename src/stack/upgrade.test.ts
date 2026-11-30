@@ -205,6 +205,22 @@ describe("stackUpgrade — waits for the stack to be ready", () => {
     expect(formatUpgradeWait(result.wait!).join("\n")).toContain("! hatchery: ready, degraded");
   });
 
+  it("bounds each read's docker inspections by the remaining budget (sync calls cannot be interrupted)", async () => {
+    const c = clock();
+    const seen: (number | undefined)[] = [];
+    const status = async (o: { dockerTimeoutMs?: number }): Promise<StackStatus> => {
+      seen.push(o.dockerTimeoutMs);
+      await c.sleep(4_000); // a slow read eats budget
+      return { services: [svc("hatchery", { healthy: false })], healthy: false };
+    };
+    const result = await stackUpgrade({ ...recreate, service: "hatchery", wait: { timeoutMs: 10_000, intervalMs: 1_000, status, ...c } });
+    expect(upgradeSucceeded(result)).toBe(false);
+    expect(seen[0]).toBe(Math.floor(10_000 / (2 * MARCH_SERVICES.length)));
+    // Later reads get smaller shares, never below the 250 ms floor.
+    expect(seen.every((t, i) => i === 0 || t! <= seen[i - 1]!)).toBe(true);
+    expect(Math.min(...(seen as number[]))).toBeGreaterThanOrEqual(250);
+  });
+
   it("waits only for the services it recreated, and a 0 bound checks once", async () => {
     const c = clock();
     const status = vi.fn(async (): Promise<StackStatus> => ({

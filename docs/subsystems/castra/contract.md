@@ -13,7 +13,7 @@ Castra exposes open process-health/status routes and a bearer-token-protected `/
 |-------|----------|
 | Method and path | `GET /healthz` |
 | Request envelope | No headers, params, query, or body required. |
-| Response envelope | `200` with `{ "status": "ok" }`. |
+| Response envelope | `200` with `{ "status": "ok", "build": { "service": "castra", "version", "describe", "commit", "built_at", "started_at" } }`. `build` is the shared service build stamp (see the Hatchery contract); `describe`, `commit` and `built_at` are `null` when the image was built without them. |
 | Authentication behavior | Open; bearer token is not required. |
 | Visible status or error behavior | Pure liveness only; this route does not report agent-deck reachability or session state. Docker's healthcheck uses it. Readiness is `GET /readyz`. |
 

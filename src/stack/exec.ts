@@ -64,10 +64,15 @@ export function readTmuxServerHost(env?: NodeJS.ProcessEnv): string | null {
 }
 
 /** True when a local Docker image exists (`docker image inspect` exits 0). */
-export function imageExists(image: string): boolean {
+/** Bound on one `docker` inspection, so a hung daemon cannot block a CLI command forever. */
+export const DOCKER_INSPECT_TIMEOUT_MS = 5_000;
+
+export function imageExists(image: string, timeoutMs: number = DOCKER_INSPECT_TIMEOUT_MS): boolean {
   try {
     execFileSync("docker", ["image", "inspect", image], {
       stdio: ["ignore", "ignore", "pipe"],
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
     });
     return true;
   } catch {

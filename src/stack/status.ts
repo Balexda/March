@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { CASTRA_TOKEN_ENV } from "../castra/config.js";
-import { imageExists } from "./exec.js";
+import { DOCKER_INSPECT_TIMEOUT_MS, imageExists } from "./exec.js";
 import {
   MARCH_SERVICES,
   containerName,
@@ -104,6 +104,8 @@ export interface StatusOptions {
   readonly readToken?: () => string | null;
   /** Per-probe HTTP timeout in ms (default 3000). */
   readonly timeoutMs?: number;
+  /** Bound on each default `docker inspect` / `docker image inspect` (default {@link DOCKER_INSPECT_TIMEOUT_MS}). */
+  readonly dockerTimeoutMs?: number;
   /** Base env (defaults to `process.env`). */
   readonly env?: NodeJS.ProcessEnv;
 }
@@ -146,13 +148,14 @@ export function resolveServicePort(
 }
 
 /** Default container-state probe via `docker inspect`. */
-export function dockerContainerState(name: string): ContainerState {
+export function dockerContainerState(name: string, timeoutMs: number = DOCKER_INSPECT_TIMEOUT_MS): ContainerState {
   let out: string;
   try {
     out = execFileSync(
       "docker",
       ["inspect", "-f", "{{.State.Status}}", name],
-      { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] },
+      // Bounded: a hung daemon reads as "unknown" instead of blocking the command.
+      { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs, killSignal: "SIGKILL" },
     ).trim();
   } catch (err) {
     const stderr = ((err as { stderr?: Buffer | string }).stderr ?? "")
@@ -364,8 +367,9 @@ export async function stackStatus(
   opts: StatusOptions = {},
 ): Promise<StackStatus> {
   const env = opts.env ?? process.env;
-  const containerState = opts.containerState ?? dockerContainerState;
-  const imagePresent = opts.imagePresent ?? imageExists;
+  const dockerTimeoutMs = opts.dockerTimeoutMs ?? DOCKER_INSPECT_TIMEOUT_MS;
+  const containerState = opts.containerState ?? ((name: string) => dockerContainerState(name, dockerTimeoutMs));
+  const imagePresent = opts.imagePresent ?? ((image: string) => imageExists(image, dockerTimeoutMs));
   const timeoutMs = opts.timeoutMs ?? 3000;
   const probeHttp =
     opts.probeHttp ?? ((url, token) => fetchProbe(url, token, timeoutMs));

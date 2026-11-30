@@ -1,5 +1,5 @@
 import { CASTRA_TOKEN_ENV } from "../castra/config.js";
-import { runCommand, describeExecError, type CommandRunner } from "./exec.js";
+import { DOCKER_INSPECT_TIMEOUT_MS, runCommand, describeExecError, type CommandRunner } from "./exec.js";
 import { MARCH_SERVICES, locateCompose, type MarchService } from "./services.js";
 import { resolveCastraToken, type ResolvedToken } from "./up.js";
 import { stackStatus, type ServiceBuild, type StackStatus, type StatusOptions } from "./status.js";
@@ -227,7 +227,12 @@ async function waitForReady(
   const start = now();
   let results: ServiceReadinessResult[] = [];
   for (;;) {
-    const status = await read({ env });
+    // The default reader's docker inspections are synchronous, so no outer
+    // timer can interrupt them: give each a share of what is left (two per
+    // service), so one read cannot run far past the deadline when the daemon hangs.
+    const remaining = Math.max(0, timeoutMs - (now() - start));
+    const dockerTimeoutMs = Math.min(DOCKER_INSPECT_TIMEOUT_MS, Math.max(250, Math.floor(remaining / (2 * MARCH_SERVICES.length))));
+    const status = await read({ env, dockerTimeoutMs, timeoutMs: Math.min(3_000, Math.max(500, remaining)) });
     results = names.map((name): ServiceReadinessResult => {
       const s = status.services.find((x) => x.service === name);
       if (!s) return { service: name, ready: false, issues: ["not reported by march status"] };
