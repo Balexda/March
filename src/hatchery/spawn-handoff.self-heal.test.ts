@@ -69,6 +69,7 @@ vi.mock("../spawn/snapshot-build.js", () => {
 import { runHatcherySpawn } from "./spawn-handoff.js";
 import { classifyBranchSafety } from "./orphan-branch.js";
 import { HatcheryGitHubError } from "./github-read.js";
+import { BroodClient } from "../brood/service/client.js";
 
 const backend: SpawnBackend = {
   name: "codex",
@@ -178,6 +179,19 @@ describe("runHatcherySpawn manager.launch orphan-branch self-heal (#243)", () =>
     expect(err.launchFailure).toMatchObject({
       class: "branch_collision", retry: "adopt", evidence: { prNumbers: [7] },
     });
+  });
+
+  it("reports the recorded persistence class when Brood cannot record the collision, and still removes a safe orphan", async () => {
+    vi.spyOn(BroodClient.prototype, "registerIntegrationAttempt").mockRejectedValue(new Error("unavailable"));
+    vi.spyOn(BroodClient.prototype, "readIntegrationAttempt").mockRejectedValue(new Error("unavailable"));
+    const err: any = await runHatcherySpawn({
+      repoPath: "/repo", prompt: "do the thing", backend, agentDeckProfile: "march",
+      branch: "smithy/mark/m1-f6", homeDir: makeHome(),
+      attemptId: "collision-attempt", stewardDeadline: new Date(Date.now() + 60_000).toISOString(),
+    }).catch((e) => e);
+    expect(err.outcome).toMatchObject({ failureReason: "persistence" });
+    expect(err.launchFailure).toMatchObject({ class: "persistence", retry: "auto" });
+    expect(removeSpawnWorktreeSpy).toHaveBeenCalledTimes(1);
   });
 
   it("classifies a safe orphan it removed as an auto-retry collision (step 2)", async () => {

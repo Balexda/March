@@ -2561,6 +2561,9 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       : timeout ? launchFailureOf(err) ?? launchFailureFromReason("timeout")
       : classifyLaunchThrow(err, stage);
     let terminalError: IntegrationOutcomeError | undefined;
+    // Set when recording the outcome replaced the failure: the job then
+    // reports what was recorded, ahead of any class derived later.
+    let outcomeReplaced = false;
     if (attempt) {
       if (err instanceof StewardApplyError) Object.assign(attempt.artifacts, { application: err.application });
       const artifactsDir = hatcherySpawnLogDir(spawnId, input.homeDir);
@@ -2578,6 +2581,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
           // deadline passed): the job then reports what was recorded, so its
           // class follows that outcome, not the error it replaced.
           if (error.outcome.failureReason !== reason) {
+            outcomeReplaced = true;
             thrownClass = launchFailureOf(error) ?? launchFailureFromReason(error.outcome.failureReason);
           }
         }
@@ -2728,8 +2732,10 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
     }
     // The structured class the legate's retry policy follows. A collision is
     // classified from the self-heal's verdict (carried, not re-derived); every
-    // other failure keeps the class its throw site attached.
-    const launchFailure: LaunchFailure | undefined = selfHeal
+    // other failure keeps the class its throw site attached. When the recorded
+    // outcome replaced the failure (Brood could not record the collision), the
+    // recorded outcome's class wins; the self-heal still ran.
+    const launchFailure: LaunchFailure | undefined = selfHeal && !outcomeReplaced
       ? collisionFailure({
           repoPath: input.repoPath,
           branch: selfHeal.orphanBranch,
