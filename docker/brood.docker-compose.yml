@@ -11,7 +11,7 @@
 #   export MARCH_BROOD_URL=http://localhost:9748
 #
 # HOST-SPECIFIC CONFIG (override via env or a .env file next to this compose):
-#   MARCH_HOST_HOME   host HOME, bind-mounted at the IDENTICAL path so repos,
+#   MARCH_HOST_HOME   host HOME (default: $HOME), bind-mounted at the IDENTICAL path so repos,
 #                     worktrees and ~/.march resolve to the same absolute paths
 #                     inside the container (required — teardown removes the EXACT
 #                     worktree path recorded at registration).
@@ -81,7 +81,7 @@ services:
       - MARCH_BROOD_LOG_DIR=/march/logs
       # os.homedir() resolves from HOME -> the registry (~/.march/brood) and the
       # exact worktree paths land on the mounted host HOME at identical paths.
-      - HOME=${MARCH_HOST_HOME:-/home/jmbattista}
+      - HOME=${MARCH_HOST_HOME:-${HOME}}
       # Steward teardown is delegated to castra (#153/#165) — brood does NOT
       # mount agent-deck. Reach castra over the shared `march` network; the
       # bearer token must match castra's. (CASTRA_URL / CASTRA_API_TOKEN are the
@@ -91,7 +91,7 @@ services:
       # Tessera app/read for the `march brood sweep` orphan gate (#304) — the
       # PR-state read uses a scoped entitlement, never an ambient token.
       - MARCH_TESSERA_URL=${MARCH_TESSERA_URL:-http://tessera:${MARCH_TESSERA_PORT:-9477}}
-      - MARCH_TESSERA_CLIENT_KEY_FILE=${MARCH_BROOD_TESSERA_CLIENT_KEY_FILE:-${MARCH_HOST_HOME:-/home/jmbattista}/.march/tessera/keys/brood.key}
+      - MARCH_TESSERA_CLIENT_KEY_FILE=${MARCH_BROOD_TESSERA_CLIENT_KEY_FILE:-${MARCH_HOST_HOME:-${HOME}}/.march/tessera/keys/brood.key}
       # Break-glass admin endpoint (#304): UNSET by default so POST /admin/sweep
       # 404s and is invisible. Set it ONLY while an operator is reaping leaked
       # stewards (`march brood sweep`), then unset it and recreate the container.
@@ -109,7 +109,7 @@ services:
       # Whole HOME at the identical path: repos, worktrees, ~/.march/brood (the
       # sqlite registry + teardown archive). No agent-deck/tmux mounts — castra
       # owns interactive sessions.
-      - ${MARCH_HOST_HOME:-/home/jmbattista}:${MARCH_HOST_HOME:-/home/jmbattista}
+      - ${MARCH_HOST_HOME:-${HOME}}:${MARCH_HOST_HOME:-${HOME}}
       # Durable service log file (also shipped to otel-lgtm via OTLP logs).
       - march-brood-logs:/march/logs
     healthcheck:

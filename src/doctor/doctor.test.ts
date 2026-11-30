@@ -107,6 +107,12 @@ function ctx(opts: FakeOpts = {}): DoctorContext {
       },
     },
     tessera: { reachable: async () => false, key: async () => "unverifiable", ambient: async () => null },
+    hatchery: {
+      readyz: async () => ({
+        answered: true, status: 200,
+        body: { state: "ok", docker: true, castra: true, github: { ok: true }, dispatch_backend: "codex", backends: {} },
+      }),
+    },
     castraAuthProbe: async () => opts.castraAuth ?? "accepted",
     brood: {
       async list() {

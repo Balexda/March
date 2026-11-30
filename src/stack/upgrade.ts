@@ -1,7 +1,8 @@
 import { CASTRA_TOKEN_ENV } from "../castra/config.js";
-import { runCommand, describeExecError, type CommandRunner } from "./exec.js";
+import { DOCKER_INSPECT_TIMEOUT_MS, runCommand, describeExecError, type CommandRunner } from "./exec.js";
 import { MARCH_SERVICES, locateCompose, type MarchService } from "./services.js";
 import { resolveCastraToken, type ResolvedToken } from "./up.js";
+import { stackStatus, type ServiceBuild, type StackStatus, type StatusOptions } from "./status.js";
 
 /**
  * `march upgrade` — recreate the running service containers so they adopt the
@@ -34,6 +35,12 @@ import { resolveCastraToken, type ResolvedToken } from "./up.js";
  *
  * Best-effort and per-service: a recreate failure marks that service failed but
  * the remaining services still upgrade.
+ *
+ * With {@link StackUpgradeOptions.wait}, it then waits (up to a bound) for every
+ * recreated service to be healthy and ready — the same per-service judgment
+ * `march status` makes, including Hatchery's and Brood's `/readyz` — and
+ * reports each one with the build it is now running. A service that is not
+ * ready by the deadline fails the upgrade ({@link upgradeSucceeded}).
  */
 
 export type UpgradeOutcome = "upgraded" | "failed";
@@ -42,6 +49,23 @@ export interface ServiceUpgradeResult {
   readonly service: string;
   readonly outcome: UpgradeOutcome;
   readonly detail?: string;
+}
+
+/** One recreated service's state once the wait ended. */
+export interface ServiceReadinessResult {
+  readonly service: string;
+  /** Healthy, and its readiness (where it has one) is not `down`. */
+  readonly ready: boolean;
+  readonly readiness?: "ok" | "degraded" | "down";
+  readonly build?: ServiceBuild;
+  readonly issues: readonly string[];
+}
+
+export interface UpgradeWaitResult {
+  /** How long the wait ran, in ms. */
+  readonly waitedMs: number;
+  readonly timeoutMs: number;
+  readonly services: ServiceReadinessResult[];
 }
 
 export interface StackUpgradeResult {
@@ -60,6 +84,23 @@ export interface StackUpgradeResult {
    */
   readonly partialUpgradeTokenError?: string;
   readonly services: ServiceUpgradeResult[];
+  /** Set when the upgrade waited for readiness. */
+  readonly wait?: UpgradeWaitResult;
+}
+
+/** Default readiness bound: long enough for the legate's first tick after a recreate. */
+export const UPGRADE_WAIT_TIMEOUT_MS = 120_000;
+/** How often the wait re-reads the stack. */
+export const UPGRADE_WAIT_INTERVAL_MS = 2_000;
+
+export interface UpgradeWaitOptions {
+  /** Bound on the wait; 0 checks once without waiting. Default {@link UPGRADE_WAIT_TIMEOUT_MS}. */
+  readonly timeoutMs?: number;
+  readonly intervalMs?: number;
+  /** Injected stack reader (defaults to {@link stackStatus}). */
+  readonly status?: (opts: StatusOptions) => Promise<StackStatus>;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly now?: () => number;
 }
 
 export interface StackUpgradeOptions {
@@ -73,6 +114,8 @@ export interface StackUpgradeOptions {
   readonly resolveToken?: () => ResolvedToken;
   /** Base env for compose interpolation (defaults to `process.env`). */
   readonly env?: NodeJS.ProcessEnv;
+  /** Wait for the recreated services to be ready (the CLI always does). Omitted: no wait. */
+  readonly wait?: UpgradeWaitOptions;
 }
 
 /**
@@ -162,5 +205,82 @@ export async function stackUpgrade(
     services.push(recreateService(svc, { run, locate, env }));
   }
 
-  return { token, services };
+  if (!opts.wait) return { token, services };
+  const recreated = services.filter((s) => s.outcome === "upgraded").map((s) => s.service);
+  return { token, services, wait: await waitForReady(recreated, env, opts.wait) };
+}
+
+/**
+ * Re-read the stack until every named service is ready or the bound runs out.
+ * Always reads at least once, so a 0 bound is a single check.
+ */
+async function waitForReady(
+  names: readonly string[],
+  env: NodeJS.ProcessEnv,
+  opts: UpgradeWaitOptions,
+): Promise<UpgradeWaitResult> {
+  const timeoutMs = Math.max(0, opts.timeoutMs ?? UPGRADE_WAIT_TIMEOUT_MS);
+  // Nothing was recreated (every recreate failed): there is nothing to wait for.
+  if (names.length === 0) return { waitedMs: 0, timeoutMs, services: [] };
+  const intervalMs = opts.intervalMs ?? UPGRADE_WAIT_INTERVAL_MS;
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const read = opts.status ?? stackStatus;
+  const start = now();
+  let results: ServiceReadinessResult[] = [];
+  for (;;) {
+    // The default reader's docker inspections are synchronous, so no outer
+    // timer can interrupt them: give each a share of what is left (two per
+    // service), so one read cannot run far past the deadline when the daemon hangs.
+    const remaining = Math.max(0, timeoutMs - (now() - start));
+    const dockerTimeoutMs = Math.min(DOCKER_INSPECT_TIMEOUT_MS, Math.max(250, Math.floor(remaining / (2 * MARCH_SERVICES.length))));
+    const status = await read({ env, dockerTimeoutMs, timeoutMs: Math.min(3_000, Math.max(500, remaining)) });
+    results = names.map((name): ServiceReadinessResult => {
+      const s = status.services.find((x) => x.service === name);
+      if (!s) return { service: name, ready: false, issues: ["not reported by march status"] };
+      return {
+        service: name,
+        ready: s.healthy,
+        ...(s.readiness !== undefined ? { readiness: s.readiness } : {}),
+        ...(s.build ? { build: s.build } : {}),
+        issues: [...s.issues],
+      };
+    });
+    if (results.every((r) => r.ready) || now() - start >= timeoutMs) break;
+    await sleep(Math.min(intervalMs, Math.max(0, timeoutMs - (now() - start))));
+  }
+  return { waitedMs: now() - start, timeoutMs, services: results };
+}
+
+/** True when every recreate succeeded and every waited-for service is ready. */
+export function upgradeSucceeded(result: StackUpgradeResult): boolean {
+  if (result.unknownService || result.partialUpgradeTokenError) return false;
+  if (result.services.some((s) => s.outcome === "failed")) return false;
+  return !result.wait || result.wait.services.every((s) => s.ready);
+}
+
+function describeBuild(build: ServiceBuild | undefined): string {
+  if (!build) return "";
+  const parts = [build.version ? `v${build.version}` : null, build.commit ? build.commit.slice(0, 8) : null].filter(Boolean);
+  return parts.length > 0 ? ` (${parts.join(", ")})` : "";
+}
+
+/** The per-service readiness lines `march upgrade` prints after the wait. */
+export function formatUpgradeWait(wait: UpgradeWaitResult): string[] {
+  const lines: string[] = [];
+  for (const s of wait.services) {
+    if (s.ready) {
+      const degraded = s.readiness === "degraded";
+      lines.push(`${degraded ? "!" : "✓"} ${s.service}: ${degraded ? "ready, degraded" : "ready"}${describeBuild(s.build)}`);
+      if (degraded) for (const issue of s.issues) lines.push(`    ⚠ ${issue}`);
+    } else {
+      lines.push(`✗ ${s.service}: not ready after ${Math.round(wait.waitedMs / 1000)}s${describeBuild(s.build)}`);
+      for (const issue of s.issues) lines.push(`    ⚠ ${issue}`);
+    }
+  }
+  const notReady = wait.services.filter((s) => !s.ready).length;
+  lines.push(notReady === 0
+    ? `Stack: READY (${wait.services.length}/${wait.services.length} recreated services ready)`
+    : `Stack: NOT READY (${notReady} of ${wait.services.length} recreated service(s) not ready within ${Math.round(wait.timeoutMs / 1000)}s)`);
+  return lines;
 }

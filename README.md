@@ -71,7 +71,8 @@ the rest are container entrypoints and internals covered in
 | `march init [profile]` | First run bootstraps the CLI install (manifest at `~/.march/march-manifest.json` + base skills under `~/.claude/`); with a `<profile>` it also brings the stack up, registers the profile, and onboards the repo. The single entry point for standing March up. |
 | `march up` / `march down` | Bring the March service stack up (in dependency order) / stop it. |
 | `march status` | Report stack health: per-service state, HTTP reachability, and token wiring. |
-| `march doctor` | Diagnose the local environment and prerequisites. |
+| `march upgrade` | Recreate the service containers onto the latest local `march-*` images, then wait for each to be healthy and ready (`--wait-timeout`, default 120 s) and report its build; exits non-zero if one is not ready. |
+| `march doctor` | Diagnose the local environment and prerequisites, including whether Hatchery could start a spawn now (Docker daemon, spawn images, agent credentials), with the fix for each failure. |
 | `march self update` | Update the March CLI installation to match the current CLI version (prompts on downgrade unless `--yes`). |
 
 **Handle escalations** — the operator's deliberate intervention surface, for the rare slice that genuinely needs judgment

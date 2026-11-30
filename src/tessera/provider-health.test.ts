@@ -52,7 +52,7 @@ it("checks expiry without traffic and reports only safe provider status and boun
     vi.advanceTimersByTime(60_000);
     expect(warnings).toHaveLength(1);
     expect(measure()).toEqual([[remaining, 14 * 86_400, labels], [warning, 1, labels]]);
-    expect((await app.inject("/healthz")).json()).toEqual({ status: "ok" });
+    expect((await app.inject("/healthz")).json()).toMatchObject({ status: "ok", build: { service: "tessera" } });
     const status = (await app.inject("/status")).json();
     expect(status).toMatchObject({
       providers: [

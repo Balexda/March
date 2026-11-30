@@ -24,6 +24,7 @@ import type { CastraStewardGateway, OrphanGate } from "./steward-removal.js";
 import { BroodConflictError, BroodNotFoundError, teardownSession, type TeardownDeps } from "./teardown.js";
 import type { TeardownRequest, TeardownResult } from "./types.js";
 import type { LogReaderDeps } from "./logs.js";
+import type { DockerProbeResult } from "../../shared/docker-daemon.js";
 
 const apps: FastifyInstance[] = [];
 const stores: SessionStore[] = [];
@@ -37,6 +38,7 @@ async function buildApp(
     containerObserver?: ContainerObserver;
     logReader?: LogReaderDeps;
     logger?: FastifyInstance["log"];
+    dockerProbe?: () => Promise<DockerProbeResult>;
   } = {},
 ): Promise<{
   app: FastifyInstance;
@@ -52,6 +54,7 @@ async function buildApp(
     containerObserver: extra.containerObserver,
     logReader: extra.logReader,
     env: extra.env,
+    dockerProbe: extra.dockerProbe,
   });
   apps.push(app);
   stores.push(store);
@@ -87,17 +90,30 @@ describe.skipIf(!sqliteAvailable)("brood routes", () => {
     const { app } = await buildApp();
     const res = await app.inject({ method: "GET", url: "/healthz" });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "ok" });
+    expect(res.json()).toMatchObject({ status: "ok", build: { service: "brood" } });
   });
 
   it("GET /readyz reports dependency presence", async () => {
-    const { app } = await buildApp();
+    const { app } = await buildApp(undefined, undefined, {
+      dockerProbe: async () => ({ daemon: { ok: true, server_version: "28.0.0", error: null }, images: null }),
+    });
     const res = await app.inject({ method: "GET", url: "/readyz" });
     expect([200, 503]).toContain(res.statusCode);
     const body = res.json();
-    expect(body).toHaveProperty("docker");
+    expect(body).toHaveProperty("docker", true);
     expect(body).toHaveProperty("git");
     expect(body).toHaveProperty("castra");
+    expect(body.daemon).toEqual({ ok: true, server_version: "28.0.0", error: null });
+  });
+
+  it("GET /readyz is 503 down when the Docker daemon does not answer (a docker binary is not enough)", async () => {
+    const { app } = await buildApp(undefined, undefined, {
+      dockerProbe: async () => ({ daemon: { ok: false, server_version: null, error: "unreachable" }, images: null }),
+    });
+    const res = await app.inject({ method: "GET", url: "/readyz" });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ ready: false, state: "down", docker: false });
+    expect(res.json().reasons).toContainEqual(expect.stringContaining("Docker daemon is not reachable"));
   });
 
   it("POST /sessions registers and returns 201", async () => {

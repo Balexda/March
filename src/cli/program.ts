@@ -52,7 +52,7 @@ import { StatioValidationError } from "../statio/types.js";
 import { initMarch, isMarchInstalled, InitError } from "../bootstrap/init.js";
 import { stackDown } from "../stack/down.js";
 import { stackUp, stackUpFailed } from "../stack/up.js";
-import { stackUpgrade } from "../stack/upgrade.js";
+import { formatUpgradeWait, stackUpgrade, upgradeSucceeded, UPGRADE_WAIT_TIMEOUT_MS } from "../stack/upgrade.js";
 import { MARCH_SERVICES } from "../stack/services.js";
 import { runLogs, LOG_SERVICES } from "../logs/logs.js";
 import { createBuildContext, SnapshotError } from "../spawn/snapshot.js";
@@ -805,10 +805,24 @@ program
     "--service <name>",
     `Upgrade a single service (${MARCH_SERVICES.map((s) => s.name).join(", ")})`,
   )
-  .action(async (opts: { service?: string }) => {
+  .option(
+    "--wait-timeout <seconds>",
+    `How long to wait for the recreated services to be healthy and ready (0 checks once; default ${UPGRADE_WAIT_TIMEOUT_MS / 1000})`,
+  )
+  .action(async (opts: { service?: string; waitTimeout?: string }) => {
     commandHandled = true;
     try {
-      const result = await stackUpgrade({ service: opts.service?.trim() || undefined });
+      let timeoutMs = UPGRADE_WAIT_TIMEOUT_MS;
+      if (opts.waitTimeout !== undefined) {
+        const seconds = Number(opts.waitTimeout);
+        if (!Number.isFinite(seconds) || seconds < 0) {
+          process.stderr.write(`--wait-timeout must be a number of seconds >= 0 (got "${opts.waitTimeout}").\n`);
+          process.exitCode = USAGE_ERROR;
+          return;
+        }
+        timeoutMs = Math.round(seconds * 1000);
+      }
+      const result = await stackUpgrade({ service: opts.service?.trim() || undefined, wait: { timeoutMs } });
 
       if (result.unknownService) {
         process.stderr.write(
@@ -825,7 +839,6 @@ program
         return;
       }
 
-      let failed = false;
       for (const svc of result.services) {
         if (svc.outcome === "upgraded") {
           console.log(`${svc.service}: upgraded (recreated container)`);
@@ -834,9 +847,12 @@ program
             `${svc.service}: ${svc.outcome}${svc.detail ? ` — ${svc.detail}` : ""}`,
           );
         }
-        if (svc.outcome === "failed") failed = true;
       }
-      process.exitCode = failed ? ERROR : SUCCESS;
+      if (result.wait) {
+        console.log("");
+        for (const line of formatUpgradeWait(result.wait)) console.log(line);
+      }
+      process.exitCode = upgradeSucceeded(result) ? SUCCESS : ERROR;
     } catch (err) {
       process.stderr.write((err instanceof Error ? err.message : String(err)) + "\n");
       process.exitCode = ERROR;

@@ -47,6 +47,7 @@ import {
   decreaseDispatchRecoveryRate,
   increaseDispatchRecoveryRate,
 } from "../pure/slice.js";
+import { LEGATE_DISPATCH_BACKEND } from "../../../spawn/backends.js";
 import { parseMs } from "../pure/self-heal.js";
 import { backoffUntil } from "../pure/self-heal-pacer.js";
 import {
@@ -259,7 +260,7 @@ export async function launchHatcheryDispatch(item: any, sliceId: string, deps: D
   const dispatchIdent = dispatchIdentity(item);
   const spawnRequest = {
     prompt: buildSmithySpawnPrompt(item),
-    backend: "codex",
+    backend: LEGATE_DISPATCH_BACKEND,
     repoPath,
     agentDeckProfile: deps.meta.profile,
     managerGroup: deps.meta.worker_group,
@@ -363,7 +364,7 @@ export async function launchDispatch(state: any, ts: string, item: any, sliceId:
       command: action.command,
       arguments: actionArguments(action),
       artifact_path: item.path || null,
-      hatchery: { backend: "codex" },
+      hatchery: { backend: LEGATE_DISPATCH_BACKEND },
       last_action: ts,
       last_action_note: "Queued Hatchery codex spawn for " + actionCommandLine(action),
     };

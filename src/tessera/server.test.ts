@@ -56,7 +56,7 @@ describe("Tessera HTTP contract", () => {
       expect((await app.inject({method:"POST",url:"/v1/github/token",payload})).statusCode).toBe(400);
     }
     expect((await app.inject({method:"POST",url:"/v1/github/token",payload:body})).json().error.code).toBe("provider_unconfigured");
-    expect((await app.inject({url:"/healthz"})).json()).toEqual({status:"ok"});
+    expect((await app.inject({url:"/healthz"})).json()).toMatchObject({status:"ok",build:{service:"tessera"}});
     expect((await app.inject({url:"/status"})).json().providers).toHaveLength(2); await app.close();
   });
 });

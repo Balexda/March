@@ -18,10 +18,17 @@ writes to the Steward worktree. The `branch` field keeps the dispatch branch nam
 
 ### Health and readiness
 
-`GET /healthz` takes no inputs and returns 200 with `{ status: "ok" }`.
-`GET /readyz` takes no inputs and returns `{ ready, docker, git, castra }`, all
-booleans. It returns 200 when Docker and Git are available on PATH and 503
-otherwise. The best-effort Castra reachability probe does not gate readiness.
+`GET /healthz` takes no inputs and returns 200 with `{ status: "ok", build }`,
+where `build` is the shared service build stamp (`service`, `version`,
+`describe`, `commit`, `built_at`, `started_at`; see the Hatchery contract).
+`GET /readyz` takes no inputs and returns
+`{ ready, state, docker, daemon, git, castra, reasons }`. `docker` is true when
+the Docker daemon answers (`docker version` with a 1.5 s timeout, cached for
+5 s; the same check as Hatchery's `/readyz`), not when a binary is on PATH;
+`daemon` is `{ ok, server_version, error }`. `git` is true when git is on PATH.
+It returns 200 with `state: "ok"` when both are true, and 503 with
+`state: "down"` and one sentence per failure in `reasons` otherwise. The
+best-effort Castra reachability probe does not gate readiness.
 
 ### Registry
 

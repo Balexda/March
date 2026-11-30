@@ -8,7 +8,8 @@ import { BroodClient } from "../brood/service/client.js";
 import { HeraldClient } from "../herald/service/client.js";
 import { ProfileClient } from "../herald/profiles/client.js";
 import type { ProfileRecord } from "../herald/profiles/types.js";
-import type { CastraAuthVerdict, DoctorContext } from "./context.js";
+import { resolveHatcheryUrl } from "../hatchery/service/client.js";
+import type { CastraAuthVerdict, DoctorContext, HatcheryReadyzAnswer } from "./context.js";
 import type { Finding } from "./types.js";
 import { createTesseraProbes } from "./tessera-probes.js";
 import {
@@ -82,6 +83,7 @@ export async function wireDoctorContext(
     brood: new BroodClient({ env }),
     herald: new HeraldClient({ env }),
     tessera: createTesseraProbes(env),
+    hatchery: { readyz: () => fetchHatcheryReadyz(resolveHatcheryUrl(env)) },
     containerEnv: dockerContainerEnv,
     containerState: dockerContainerState,
     castraAuthProbe: (token) => probeCastraAuthHttp(baseUrl, token),
@@ -138,5 +140,28 @@ async function probeCastraAuthHttp(
     return res.status === 401 || res.status === 403 ? "rejected" : "accepted";
   } catch {
     return "unverified";
+  }
+}
+
+/** Hatchery `/readyz` timeout: a cold daemon + Tessera probe answers well inside this. */
+const HATCHERY_READYZ_TIMEOUT_MS = 5_000;
+
+/** Read Hatchery's `/readyz` over HTTP; any status is an answer (down is 503). Never throws. */
+export async function fetchHatcheryReadyz(baseUrl: string, fetchImpl: typeof fetch = fetch): Promise<HatcheryReadyzAnswer> {
+  try {
+    const res = await fetchImpl(`${baseUrl}/readyz`, { signal: AbortSignal.timeout(HATCHERY_READYZ_TIMEOUT_MS) });
+    const text = await res.text();
+    let body: unknown = null;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = null;
+    }
+    return { answered: true, status: res.status, body };
+  } catch (err) {
+    const e = err as { name?: string; cause?: { code?: unknown } } | null;
+    const code = e?.name === "TimeoutError" || e?.name === "AbortError" ? "timeout"
+      : typeof e?.cause?.code === "string" ? e.cause.code : "error";
+    return { answered: false, error: `${code} at ${baseUrl}` };
   }
 }

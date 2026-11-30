@@ -42,6 +42,16 @@ export interface HeraldView {
   state(at?: number, profile?: string): Promise<SystemState>;
 }
 
+/** One read of Hatchery's `/readyz` (any status; a down Hatchery answers 503). */
+export type HatcheryReadyzAnswer =
+  | { readonly answered: true; readonly status: number; readonly body: unknown }
+  | { readonly answered: false; readonly error: string };
+
+/** Hatchery readiness view: its `/readyz` body over HTTP. */
+export interface HatcheryView {
+  readyz(): Promise<HatcheryReadyzAnswer>;
+}
+
 /** The probes + clients a doctor run is wired against. */
 export interface DoctorContext {
   /** Profiles in scope (already filtered by `--profile`). */
@@ -50,6 +60,7 @@ export interface DoctorContext {
   readonly brood: BroodView;
   readonly herald: HeraldView;
   readonly tessera: TesseraProbes;
+  readonly hatchery: HatcheryView;
   /**
    * Probe Castra's token gate with a specific token (the one read from the
    * service containers), independent of the client's own bearer. Status-aware

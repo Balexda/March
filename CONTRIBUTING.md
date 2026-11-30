@@ -22,7 +22,7 @@ March's source is organized by product subsystem rather than by generic layers:
 | `src/cli/` | Commander program setup and command dispatch. |
 | `src/bootstrap/` | CLI-installation bootstrap (manifest + deployed base skills) — run as the first-run step of `march init` — plus the `march self update` CLI-version updater. |
 | `src/stack/` | Stack-lifecycle commands (`march up` / `down` / `upgrade`): the shared service list, compose-file locator, command runner, and token resolution. |
-| `src/doctor/` | `march doctor` — the read-only stack-consistency battery (token wiring, session divergence, dispatch health, worktree hygiene, branch-sync lag, tmux server ownership). Talks only to the service HTTP clients + the docker socket; one module per check under `checks/`. |
+| `src/doctor/` | `march doctor` — the read-only stack-consistency battery (token wiring, Tessera wiring, Hatchery readiness, session divergence, dispatch health, worktree hygiene, branch-sync lag, tmux server ownership). Talks only to the service HTTP clients + the docker socket; one module per check under `checks/`. |
 | `src/spawn/` | Spawn execution pipeline: snapshots, image builds, backend entrypoints, and container launch. |
 | `src/hatchery/` | Container/profile policy and the spawn orchestrator (`runHatcherySpawn`). `src/hatchery/service/` is the containerized Fastify service (`march hatchery serve`) plus the thin client `march hatchery spawn` uses. |
 | `src/brood/` | Spawn lifecycle state: worktrees, branches, records, and cleanup ownership. |
@@ -266,6 +266,14 @@ preserved — `--force-recreate` replaces the container but not its named volume
 `otel-lgtm`, `castra`, `hatchery`, `brood`, `herald`, `legate`) to recreate a
 single service. A recreate failure marks that service failed while the rest still
 upgrade.
+
+After recreating, `march upgrade` waits for every recreated service to be
+healthy and ready, the same per-service judgment `march status` makes
+(including Hatchery's and Brood's `/readyz`), up to `--wait-timeout <seconds>`
+(default 120; `0` checks once without waiting). It prints each service as
+ready, ready but degraded, or not ready with its issues, and the build each one
+now reports on `/healthz` (version and commit). It exits non-zero when a
+recreate failed or a service is not ready by the deadline.
 
 `march upgrade` **never builds** and reads no source — it works from a plain
 `npm i -g @balexda/march` and operates on whatever `march-*` images are already

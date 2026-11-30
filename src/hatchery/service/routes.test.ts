@@ -9,6 +9,18 @@ import { runSpawnInWorker } from "./spawn-runner.js";
 import { validateSpawnRequest, type ReadinessProbes } from "./routes.js";
 import type { FastifyInstance } from "fastify";
 import type { HatcherySpawnResult } from "../spawn-handoff.js";
+import type { DockerProbeResult } from "../../shared/docker-daemon.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+/** A daemon that answers, with both backends' base images built. */
+const dockerUp = async (): Promise<DockerProbeResult> => ({
+  daemon: { ok: true, server_version: "28.0.0", error: null },
+  images: new Set(["march-spawn-codex:latest", "march-spawn-claude:latest"]),
+});
+/** A codex login directory, so the dispatch backend's credential is present. */
+const CODEX_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "march-routes-codex-"));
 
 function fakeResult(): HatcherySpawnResult {
   return {
@@ -125,7 +137,7 @@ describe("routes", () => {
     app = await makeApp();
     const res = await app.inject({ method: "GET", url: "/healthz" });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "ok" });
+    expect(res.json()).toMatchObject({ status: "ok", build: { service: "hatchery" } });
   });
 
   it("POST /spawns validates the body", async () => {
@@ -170,21 +182,31 @@ describe("routes", () => {
   it("GET /readyz reports docker + castra + github + spawns readiness", async () => {
     // Fixed probes: the response shape, not the host's docker/castra/Tessera.
     app = await makeApp({
-      docker: () => true,
+      docker: dockerUp,
       castra: async () => true,
       github: async () => ({ ok: true, source: "tessera", reason: null }),
+      env: { CODEX_HOME },
     });
     const res = await app.inject({ method: "GET", url: "/readyz" });
     expect(res.statusCode).toBe(200);
     const body = res.json() as Record<string, any>;
-    expect(body).toMatchObject({ ready: true, state: "ok", docker: true, castra: true });
+    expect(body).toMatchObject({
+      ready: true, state: "ok", docker: true, castra: true,
+      daemon: { ok: true, server_version: "28.0.0", error: null },
+      dispatch_backend: "codex",
+      backends: {
+        codex: { ready: true, dispatch: true, image: { name: "march-spawn-codex:latest", present: true }, credential: { present: true } },
+        // No ANTHROPIC_API_KEY: reported, but it does not change the state.
+        "claude-code": { ready: false, dispatch: false, credential: { present: false, missing: ["ANTHROPIC_API_KEY"] } },
+      },
+    });
     expect(body.github).toEqual({ ok: true, source: "tessera", reason: null });
     expect(body.spawns).toEqual(expect.objectContaining({ recent: 0, consecutive_failures: 0 }));
     expect(Array.isArray(body.reasons)).toBe(true);
   });
 
   it("GET /readyz is 503 down with no GitHub credential (the tessera:unconfigured outage)", async () => {
-    app = await makeApp({ docker: () => true, castra: async () => true, env: { MARCH_TESSERA_URL: "http://tessera:9477" } });
+    app = await makeApp({ docker: dockerUp, castra: async () => true, env: { MARCH_TESSERA_URL: "http://tessera:9477" } });
     const res = await app.inject({ method: "GET", url: "/readyz" });
     expect(res.statusCode).toBe(503);
     expect(res.json()).toMatchObject({
@@ -199,19 +221,19 @@ describe("routes", () => {
       ? Response.json({ client: "hatchery", grants: [{ identity: "app", access: "read", repos: ["acme/widgets"] }] })
       : Response.json({ providers: [{ provider: "github-app", state: "ok" }, { provider: "github-user", state: "ok" }] })) as unknown as typeof fetch;
     app = await makeApp({
-      docker: () => true, castra: async () => true, fetchImpl,
-      env: { MARCH_TESSERA_URL: "http://tessera:9477", MARCH_TESSERA_CLIENT_KEY: "k" },
+      docker: dockerUp, castra: async () => true, fetchImpl,
+      env: { MARCH_TESSERA_URL: "http://tessera:9477", MARCH_TESSERA_CLIENT_KEY: "k", CODEX_HOME },
     });
     const res = await app.inject({ method: "GET", url: "/readyz" });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ ready: true, state: "ok", github: { ok: true, source: "tessera" }, reasons: [] });
     const live = await app.inject({ method: "GET", url: "/healthz" });
-    expect(live.json()).toEqual({ status: "ok" });
+    expect(live.json()).toMatchObject({ status: "ok", build: { service: "hatchery" } });
   });
 
   it("GET /readyz is 503 down on the ambient-token fallback (not a supported credential path)", async () => {
     app = await makeApp({
-      docker: () => true, castra: async () => true,
+      docker: dockerUp, castra: async () => true,
       env: { MARCH_TESSERA_GH_TOKEN_FALLBACK: "1", GH_TOKEN: "t" },
     });
     const res = await app.inject({ method: "GET", url: "/readyz" });
@@ -219,9 +241,29 @@ describe("routes", () => {
     expect(res.json()).toMatchObject({ state: "down", github: { ok: false, source: "fallback" } });
   });
 
+  it("GET /readyz is 503 down when the Docker daemon does not answer", async () => {
+    app = await makeApp({
+      docker: async () => ({ daemon: { ok: false, server_version: null, error: "unreachable" }, images: null }),
+      castra: async () => true, github: async () => ({ ok: true, source: "tessera", reason: null }), env: { CODEX_HOME },
+    });
+    const res = await app.inject({ method: "GET", url: "/readyz" });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ state: "down", docker: false, backends: { codex: { image: { present: null } } } });
+  });
+
+  it("GET /readyz is 503 down when the dispatch backend's credential is missing", async () => {
+    app = await makeApp({
+      docker: dockerUp, castra: async () => true, github: async () => ({ ok: true, source: "tessera", reason: null }),
+      env: { CODEX_HOME: path.join(CODEX_HOME, "absent") },
+    });
+    const res = await app.inject({ method: "GET", url: "/readyz" });
+    expect(res.statusCode).toBe(503);
+    expect(res.json().reasons).toEqual([expect.stringContaining("dispatch backend codex cannot start: agent credential missing")]);
+  });
+
   it("GET /readyz goes down after 5 consecutive spawn failures", async () => {
     const store = new JobStore({ executor: async () => { throw new Error("Hatchery GitHub read failed (tessera:unconfigured)"); } });
-    app = await makeApp({ docker: () => true, castra: async () => true, github: async () => ({ ok: true, source: "tessera", reason: null }) }, store);
+    app = await makeApp({ docker: dockerUp, castra: async () => true, github: async () => ({ ok: true, source: "tessera", reason: null }) }, store);
     for (let i = 0; i < 5; i++) store.create({ prompt: "p", backend: "codex", repoPath: "/r" });
     await vi.waitFor(() => expect(store.spawnWindow.consecutiveFailures).toBe(5));
     const res = await app.inject({ method: "GET", url: "/readyz" });

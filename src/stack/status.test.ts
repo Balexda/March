@@ -371,6 +371,30 @@ describe("stackStatus — hatchery readiness (/readyz)", () => {
   });
 });
 
+describe("stackStatus — brood readiness and build stamps", () => {
+  it("a live brood whose /readyz is down (no Docker daemon) is unhealthy", async () => {
+    const status = await stackStatus(healthyOptions({
+      probeHttp: async (url, token) => url === "http://127.0.0.1:9748/readyz"
+        ? { reachable: true, status: 503, body: { ready: false, state: "down", reasons: ["the Docker daemon is not reachable"] } }
+        : healthyProbe(url, token),
+    }));
+    const brood = status.services.find((s) => s.service === "brood")!;
+    expect(brood).toMatchObject({ readiness: "down", healthy: false });
+    expect(brood.issues).toContain("not ready: the Docker daemon is not reachable");
+  });
+
+  it("carries the build stamp a service reports on its health endpoint", async () => {
+    const build = { service: "hatchery", version: "0.3.7", describe: null, commit: "b".repeat(40), built_at: "2026-11-29T00:00:00Z", started_at: "x" };
+    const status = await stackStatus(healthyOptions({
+      probeHttp: async (url, token) => url === "http://127.0.0.1:8080/healthz"
+        ? { reachable: true, status: 200, body: { status: "ok", build } }
+        : healthyProbe(url, token),
+    }));
+    expect(status.services.find((s) => s.service === "hatchery")!.build).toEqual({ version: "0.3.7", commit: "b".repeat(40), built_at: "2026-11-29T00:00:00Z" });
+    expect(status.services.find((s) => s.service === "castra")!.build).toBeUndefined();
+  });
+});
+
 describe("stackStatus — tessera readiness (/status providers)", () => {
   const withTessera = (appState: string): StatusOptions =>
     healthyOptions({

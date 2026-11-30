@@ -85,7 +85,7 @@ describe("castra server", () => {
     it("GET /healthz returns ok without a token", async () => {
       const res = await app.inject({ method: "GET", url: "/healthz" });
       expect(res.statusCode).toBe(200);
-      expect(res.json()).toEqual({ status: "ok" });
+      expect(res.json()).toMatchObject({ status: "ok", build: { service: "castra" } });
     });
 
     it("GET /status reports service, version and agent-deck reachability", async () => {
@@ -147,7 +147,7 @@ describe("castra server", () => {
         recent_send_failures: 3,
       });
       const live = await app.inject({ method: "GET", url: "/healthz" });
-      expect(live.json()).toEqual({ status: "ok" });
+      expect(live.json()).toMatchObject({ status: "ok", build: { service: "castra" } });
     });
 
     it("is down (503) when event-loop lag p99 is over 2s", async () => {
