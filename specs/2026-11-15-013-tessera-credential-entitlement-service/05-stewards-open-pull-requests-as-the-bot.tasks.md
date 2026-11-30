@@ -43,13 +43,13 @@
 
 **Justification**: Enable both credential paths and scrub their launch environment in one rollout so the default steward path has no gap where it can use ambient GitHub auth.
 
-**Addresses**: FR-025–FR-028, FR-042, FR-044; AS 5.1–5.7 through the steward launch path.
+**Addresses**: FR-025–FR-028, FR-042, FR-044, FR-045; AS 5.1–5.8 through the steward launch path.
 
 ### Tasks
 
 - [x] **Provision credential shims for steward launches**
 
-  Extend the host-side steward launch path in `src/castra/adapter.ts` and reuse Castra's steward asset provisioning where appropriate. Consume the steward Tessera configuration through the boundary established by SD-003 and apply the commit identity decision from SD-004.
+  Extend the host-side steward launch path in `src/castra/adapter.ts` and reuse Castra's steward asset provisioning where appropriate. This shipped with an interim steward key file; the per-session key task below replaces it (SD-003).
 
   _Acceptance criteria_
 
@@ -75,6 +75,25 @@
   - A real commit made in a steward worktree has the bot's name and noreply email as author and committer, and its message ends with a `Co-authored-by:` trailer naming the operator (AS 5.7). The operator's global Git configuration and non-steward sessions stay untouched.
   - If Tessera cannot supply the bot identity, or the host Git `user.name` or `user.email` is unset, the commit fails with a one-line reason and is not made under another identity.
 
+- [ ] **Issue a Tessera key per steward session through Castra**
+
+  Apply the SD-003 decision. Add the Steward Session Key routes to Tessera and have Castra request one with its own client key at each steward launch and relaunch, and revoke it on removal. Retire the shipped `~/.march/steward/tessera-client-key` file.
+
+  _Acceptance criteria_
+
+  - Each new or relaunched steward session holds its own key in its process environment only. No steward key exists in a file under the shared HOME, in the tmux server's global environment, or in any service container. Relaunching or removing a session makes its old key fail as `unauthorized` (AS 5.8).
+  - Only `castra` can issue or revoke, and `castra` itself is denied every token request. Requests made with a session key are audited as `steward` with the session id as `subject`. Key digests survive a Tessera restart and `march up`, so running stewards keep working.
+  - If Tessera cannot issue a key, the steward launch fails with a one-line reason and no session starts. `march tessera provision` no longer writes a steward key, and existing installs remove it. Update the Tessera and Castra subsystem contracts.
+
+- [ ] **Escalate a rejected workflow-file push**
+
+  Apply the SD-005 escalation: a push touching `.github/workflows/*` fails closed, and the steward reports it instead of looking for broader access.
+
+  _Acceptance criteria_
+
+  - When GitHub rejects a steward push for a missing `workflows` permission, the shim exits nonzero with GitHub's reason, and the steward reports the slice as awaiting operator input through its existing escalation path.
+  - Nothing requests `workflows` permission or retries the push under another identity. Cover this with a fake GitHub rejection.
+
 ## Implementation Boundaries
 
 Follow March's [vision](../../docs/vision.md) and [operating philosophy](../../docs/operating-philosophy.md) for unattended launches, scoped access and bounded failures. Use fake Tessera and GitHub in CI. Run the repository's typecheck, build, tests and CLI spot-checks where the CLI changes.
@@ -84,17 +103,16 @@ Follow March's [vision](../../docs/vision.md) and [operating philosophy](../../d
 
 | ID | Title | Source Category | Impact | Confidence | Origin |
 |----|-------|-----------------|--------|------------|--------|
-| SD-003 | Steward client-key delivery | Interaction & UX | High | Low | spec:SD-003 |
-
-SD-003 applies to S2: the steward key file under `~/.march/steward` is readable by HOME-mounting service containers, and the parent spec keeps the delivery decision open.
+No open items.
 
 ### Resolved
 
 The parent spec resolved these on 2026-11-29; see its Specification Debt section.
 
 - **SD-001, SD-002** (provider secret and service key storage): no US5 change.
+- **SD-003** (steward client-key delivery): Castra requests a key for each steward session from Tessera and delivers it into that session only. The S2 per-session key task applies it.
 - **SD-004** (steward commit identity): the bot as author and committer, with the operator as `Co-authored-by:`. The S2 commit-identity task applies it.
-- **SD-005** (workflow write permission): the `write` profile excludes `workflows`, so such pushes fail closed. The shims surface GitHub's permission errors without requesting broader access.
+- **SD-005** (workflow write permission): the `write` profile excludes `workflows`, so such pushes fail closed and the steward escalates. The S2 workflow-push task applies it.
 
 ## Open Implementation Questions
 <!-- audience: builder; mode: reference; length: one table row per question; diagram: optional; examples: discouraged -->
@@ -102,6 +120,7 @@ The parent spec resolved these on 2026-11-29; see its Specification Debt section
 | ID | Question | Slice | Settled By | Origin |
 |----|----------|-------|------------|--------|
 | IQ-001 | Which launch hook preserves steward Git configuration across both new and reused worktrees? | S2 | reading code | local |
+| IQ-002 | How does Castra put the session key into the steward process environment through agent-deck, without setting it in the tmux server's global environment? | S2 | reading code | spec:SD-003 |
 
 ## Dependency Order
 <!-- audience: builder+ai-input; mode: reference; length: tables only; diagram: optional; examples: discouraged -->

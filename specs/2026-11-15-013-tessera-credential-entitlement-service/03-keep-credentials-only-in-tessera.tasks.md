@@ -51,7 +51,7 @@
 
 - [ ] **Wire per-service Tessera access into stack startup**
 
-  Extend `src/stack/services.ts`, `src/stack/up.ts` and affected compose assets for AS 3.3. SD-002 and SD-007 are resolved (digests only; fresh keys per `march up`). Forge this slice once US2 production authorization is available. US5 owns steward key delivery, and US6 owns consumer call-site migration.
+  Extend `src/stack/services.ts`, `src/stack/up.ts` and affected compose assets for AS 3.3. SD-002 and SD-007 are resolved (digests only; fresh keys per `march up`). Forge this slice once US2 production authorization is available. Castra is one of the managed consumers: its key lets it request steward session keys and grants no GitHub identity. US5 owns steward session key delivery, and US6 owns consumer call-site migration.
 
   _Acceptance criteria_
   - Tessera starts after the March network is available and becomes ready before consumers start. A bounded startup failure prevents dependent services from starting.
@@ -68,9 +68,7 @@ Both slices follow [March's vision](../../docs/vision.md) and [operating philoso
 
 | ID | Title | Source Category | Impact | Confidence | Origin |
 |----|-------|-----------------|--------|------------|--------|
-| SD-003 | Steward key delivery | Interaction & UX | High | Low | spec:SD-003 |
-
-SD-003 belongs to US5 and gates neither slice here. Slice 2's isolation covers the per-service keys only, until SD-003 is resolved.
+No open items.
 
 ### Resolved
 
@@ -78,6 +76,7 @@ The parent spec resolved these on 2026-11-29; see its Specification Debt section
 
 - **SD-001, SD-006** (provider secret store): the `march-tessera-secrets` named volume, filled by `march tessera secrets import`. Slice 1 migrates off the interim `~/.march/tessera` host directory.
 - **SD-002, SD-007** (service key persistence and isolation): Tessera keeps only key digests, and `march up` mints and injects fresh per-service keys on every run.
+- **SD-003** (steward key delivery): Castra requests a key per steward session from Tessera, using the key this slice gives it. US5 delivers it.
 - **SD-004** (steward commit identity) and **SD-005** (workflow-file pushes): US5 concerns, recorded in the parent spec.
 
 These resolutions lift only the debt gates. Slice 2 still waits for US2 production authorization, as its task says.

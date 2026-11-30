@@ -3,14 +3,17 @@
 
 Tessera owns every entity below. Nothing here is stored in Herald, Brood, or the
 event log. The only durable state is the secret store (the `march-tessera-secrets`
-volume), the operator-owned policy file, and the client-keys file of digests that
-`march up` rewrites on every run; everything else is in memory or a log event.
+volume), the operator-owned policy file, the client-keys file of digests that
+`march up` rewrites on every run, and the steward session key digests that
+Castra requests; everything else is in memory or a log event.
 
 ```mermaid
 erDiagram
   ClientRegistration ||--o{ PolicyRule : "is granted"
   PolicyRule }o--|| AccessProfile : "caps at"
   EntitlementRequest }o--|| ClientRegistration : "made by"
+  ClientRegistration ||--o{ StewardSessionKey : "castra requests"
+  StewardSessionKey }o--|| PolicyRule : "uses steward rule"
   EntitlementRequest ||--o| Entitlement : "yields"
   Provider ||--o{ Entitlement : "issues"
   Provider ||--|| ProviderStatus : "reports"
@@ -26,7 +29,7 @@ erDiagram
 
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
-| `client` | string | Yes | Stable caller name: `herald`, `brood`, `hatchery`, `legate`, `statio`, `steward`. |
+| `client` | string | Yes | Stable caller name: `herald`, `brood`, `hatchery`, `legate`, `statio`, `castra`. Steward sessions authenticate with Steward Session Keys (entity 12), not with a registration here. |
 | `key_sha256` | hex string | Yes | SHA-256 of the client's bearer key. The plaintext key is never stored by Tessera; `march up` mints fresh keys and rewrites these digests on every run (spec SD-002). |
 
 Validation rules:
@@ -45,7 +48,7 @@ Validation rules:
 
 Validation rules:
 - A client with no rule, or a request outside its rule, is denied (default deny).
-- A rule naming an unknown client is a startup failure.
+- A rule naming an unknown client is a startup failure. `steward` is the one rule name with no Client Registration: it covers every Steward Session Key.
 - `user` may appear in `identities` only for the `legate` client in v1; any other client listing it is a startup failure.
 
 Suggested v1 policy (example):
@@ -58,6 +61,7 @@ Suggested v1 policy (example):
 | `statio` | app | registered profile repos | read |
 | `steward` | app | registered profile repos | write |
 | `legate` | app, user | registered profile repos | write |
+`castra` has no rule, so every token request it makes is denied. Its only right is to request and revoke Steward Session Keys, which is fixed in code, not policy. The `steward` rule applies to every Steward Session Key.
 
 ### 3) Access Profile (fixed, in code)
 
@@ -158,6 +162,20 @@ Validation rules:
 | `repo` | `owner/name` | Yes | The slice's repository. |
 | `session_id` | string | Yes | Lifetime bound to the session. |
 | `expires_at` | timestamp | Yes | |
+
+### 12) Steward Session Key (`march-tessera-secrets` volume)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `session_id` | string | Yes | The Castra steward session the key belongs to. Unique among live keys. |
+| `key_sha256` | hex string | Yes | Digest only. The plaintext goes once to Castra in the issue response and is never stored by Tessera (spec FR-045). |
+| `issued_at` | timestamp | Yes | |
+
+Validation rules:
+- Only the `castra` client may create or revoke one. Issuing a key for a `session_id` that already has one revokes the old key first (relaunch).
+- Removing or relaunching the session revokes the key. A revoked key is rejected as `unauthorized`.
+- These digests survive Tessera restarts and `march up`, because steward sessions outlive both; `march up` does not rewrite them.
+- A request authenticated by a Steward Session Key is audited with `caller` = `steward` and `subject` = its `session_id`.
 
 ## Relationships
 <!-- audience: builder; mode: reference; length: tables only; diagram: required; examples: recommended; applicability: code-shaped features only -->
