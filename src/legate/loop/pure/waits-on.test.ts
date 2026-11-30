@@ -135,6 +135,19 @@ describe("/queue frontier on the live March graph (queue waitsOn)", () => {
     expect(row.reason).toContain("march legate requeue 01-spawn-f4-s3-cut --profile march --release-merged");
   });
 
+  it("an archive that did this row's own work is not called a collision, and the release is conditional", () => {
+    const state = liveState();
+    const ready = actionableLayer0Items(status);
+    const rows = classifyReady(state, ready, NaN).map((r: any) =>
+      r.heldBy?.sliceId === "01-spawn-f4-s3-cut" ? { ...r, heldBy: { ...r.heldBy, matchedOn: "action_key" } } : r);
+    const row = itemAt(buildQueueFrontier(state, status, ready, rows, "march").items, "spawn-sandbox-security.spec.md#US3");
+    expect(row).toMatchObject({ decision: "archived_merged", stalled: true, cause: "archived" });
+    expect(row.reason).not.toContain("did other work");
+    expect(row.reason).toContain("merged PR #229 (01-spawn-f4-s3-cut) did this row's work");
+    expect(row.reason).toContain("still lists it as not started");
+    expect(row.reason).toContain("only if it did not, release it: march legate requeue 01-spawn-f4-s3-cut --profile march --release-merged");
+  });
+
   it("names a PR closed unmerged with its number and the retry lever", () => {
     const row = itemAt(frontier().items, "02-control-triage-through-issue-labels.tasks.md#S1");
     expect(row).toMatchObject({ decision: "archived_closed", stalled: true, cause: "closed_unmerged", heldBy: { prNumber: 726 } });
@@ -168,6 +181,16 @@ describe("/queue frontier on the live March graph (queue waitsOn)", () => {
     const row = itemAt(frontier().items, "review-outcome-landing-policy.rfc.md#M2");
     expect(row).toMatchObject({ decision: "not_actionable", stalled: false });
     expect(row.cause).toBeUndefined();
+  });
+
+  it("a container whose next_action target waits on the container itself is stalled", () => {
+    const cyclic = JSON.parse(JSON.stringify(status));
+    const m3 = Object.keys(cyclic.graph.nodes).find((k) => k.endsWith("layered-testing-framework.rfc.md#M3"))!;
+    cyclic.graph.nodes[m3].row.depends_on = ["M4"];
+    const ready = actionableLayer0Items(cyclic);
+    const f = buildQueueFrontier(liveState(), cyclic, ready, classifyReady(liveState(), ready, NaN), "march");
+    expect(itemAt(f.items, "layered-testing-framework.rfc.md#M4")).toMatchObject({ decision: "not_actionable", stalled: true });
+    expect(f.items.filter((r) => (r.node ?? "").endsWith("layered-testing-framework.rfc.md#M4"))).toHaveLength(1);
   });
 
   it("a container nothing targets needs authoring", () => {

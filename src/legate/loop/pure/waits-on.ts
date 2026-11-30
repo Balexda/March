@@ -101,7 +101,7 @@ function annotate(row: DispatchDecisionRow, node: any, nodeId: string | null, pr
   });
   switch (row.decision) {
     case "dispatch":
-      return say("dispatched this tick");
+      return say("selected for dispatch this tick");
     case "spawn_cap":
       return say("ready; waits for a free spawn slot");
     case "paused":
@@ -121,6 +121,16 @@ function annotate(row: DispatchDecisionRow, node: any, nodeId: string | null, pr
     case "held_adopt":
       return say("an open PR on its branch waits to be adopted");
     case "archived_merged":
+      if (notStarted && held?.matchedOn === "action_key") {
+        // The archive did this row's own work. The checkout may not show the
+        // merge yet, so don't call it a collision or offer the release first.
+        return say(
+          `merged ${prLabel(held?.prNumber)} (${holder}) did this row's work, but the checkout still lists it as not started. ` +
+            `Check that the work merged; only if it did not, release it: ${requeue(holder, profile, true)}`,
+          true,
+          "archived",
+        );
+      }
       if (notStarted) {
         return say(
           `slice id collision: ${holder} is held by merged ${prLabel(held?.prNumber)}, which did other work. ` +
@@ -280,21 +290,35 @@ export function buildQueueFrontier(
     byNode.set(f.id, row);
   }
   // A container is stalled when the work its record's next_action points at is:
-  // that target itself on the frontier, or the frontier rows it waits on.
-  const targetStalled = (target: string): boolean => {
-    const direct = byNode.get(target);
-    if (direct) return direct.stalled;
-    const deps = frontierDependencies(status, target);
-    return deps.some((id) => byNode.get(id)?.stalled === true);
-  };
-  for (const f of frontier) {
-    if (f.skipped !== "not_actionable" || byNode.has(f.id)) continue;
+  // that target itself on the frontier, or the frontier rows it waits on. Other
+  // containers are resolved on demand, so the order they appear in does not
+  // matter, and a container its own target waits on (a cycle) is stalled.
+  const containers = new Map(frontier.filter((f) => f.skipped === "not_actionable" && !byNode.has(f.id)).map((f) => [f.id, f]));
+  const resolving = new Set<string>();
+  const resolveContainer = (f: FrontierNode): FrontierRow => {
+    const done = byNode.get(f.id);
+    if (done) return done;
+    resolving.add(f.id);
     const next = recordNextTarget(status, f);
     const base = skippedRow(state, f);
     const row = next ? notActionableRow(base, String(f.node?.row?.id ?? ""), { ...next, stalled: targetStalled(next.target) }) : base;
+    resolving.delete(f.id);
     items.push(row);
     byNode.set(f.id, row);
-  }
+    return row;
+  };
+  const nodeStalled = (id: string): boolean => {
+    if (resolving.has(id)) return true;
+    const known = byNode.get(id);
+    if (known) return known.stalled;
+    const container = containers.get(id);
+    return container ? resolveContainer(container).stalled : false;
+  };
+  const targetStalled = (target: string): boolean => {
+    if (byNode.has(target) || containers.has(target) || resolving.has(target)) return nodeStalled(target);
+    return frontierDependencies(status, target).some(nodeStalled);
+  };
+  for (const f of containers.values()) resolveContainer(f);
   const blocked: BlockedRow[] = layer1Nodes(status).map((n) => {
     const waitsOn = frontierDependencies(status, n.id).map((id): WaitsOnEntry => {
       const r = byNode.get(id);

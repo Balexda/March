@@ -98,6 +98,7 @@ export function formatProfileQueue(profile: string, q: ProfileQueue): string[] {
   const items = q.items ?? [];
   if (items.length === 0) {
     lines.push("  no dependency-free plan rows.");
+    lines.push(...blockedLines(q.blocked));
     return lines;
   }
   const width = Math.max(...items.map((r) => (r.decision ?? "").length));

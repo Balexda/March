@@ -61,6 +61,16 @@ describe("formatQueue (#592 march legate queue)", () => {
     expect(out).not.toContain("<held-by slice>");
   });
 
+  it("still says what blocked rows wait on when the frontier has no rows", () => {
+    const out = formatQueue({
+      ...body,
+      items: [],
+      blocked: [{ node: "docs/q.rfc.md#M2", stalled: false, waitsOn: [] }],
+    });
+    expect(out).toContain("no dependency-free plan rows.");
+    expect(out).toContain("1 with no pending frontier dependency: q.rfc.md#M2");
+  });
+
   it("reports an unreadable smithy and an unknown checkout", () => {
     const out = formatQueue({ ok: true, by_profile: { smithy: { smithy_ok: false, checkout: null, items: [] } } });
     expect(out).toContain("checkout: unknown");
