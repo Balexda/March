@@ -961,7 +961,9 @@ exit 0
       failureReason: "extraction_rejected", message: "Spawn output did not yield an eligible patch.",
     });
     expect(spawnOutput(stack, job)).not.toContain(PATCH_SENTINEL);
-    expect(fs.existsSync(path.join(managerWorktree(stack, branch), "generated.txt"))).toBe(false);
+    // lstat, not existsSync: a dangling `generated.txt -> ../outside` link
+    // would read as absent through existsSync.
+    expect(fs.lstatSync(path.join(managerWorktree(stack, branch), "generated.txt"), { throwIfNoEntry: false })).toBeUndefined();
   }, 180_000);
 
   it("extraction_rejected: the worker commits an empty change, so the patch file is empty", async () => {
