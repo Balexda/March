@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { stewardSessionFilePath } from "../castra/steward-skills.js";
 import { ERROR, SUCCESS, USAGE_ERROR } from "../shared/exit-codes.js";
+import { githubRepoFromRemote, sameGitHubRepo } from "../shared/github-remote.js";
 import { labelsNeedSteering } from "../shared/steering.js";
 import {
   STEWARD_QUESTION_CHARS,
@@ -15,10 +16,12 @@ import { HeraldClient } from "./service/client.js";
 /**
  * `march steward report` — how a Steward skill sends a typed result to Herald.
  *
- * The Steward runs the command in its checkout. The slice, profile and Herald
- * address come from the session record Castra wrote when it launched the
- * Steward, so the Steward passes none of them. A result that cannot be sent
- * fails with a reason on stderr and a non-zero exit, so the Steward sees it.
+ * The Steward runs the command in its checkout. The slice, profile, Herald
+ * address and dispatch attempt come from the session record Castra wrote when
+ * it launched the Steward, so the Steward passes none of them. Herald refuses a
+ * result whose attempt is no longer the slice's current dispatch. A result that
+ * cannot be sent fails with a reason on stderr and a non-zero exit, so the
+ * Steward sees it.
  */
 
 const REVIEW_USAGE =
@@ -43,7 +46,13 @@ interface StewardSession {
   readonly profile: string;
   readonly sliceId: string;
   readonly heraldUrl: string;
+  /** The dispatch attempt the Steward was launched for. Absent from a record
+   *  written before Castra carried it; Herald then accepts the result unbound. */
+  readonly attemptId?: string;
 }
+
+/** A dispatch attempt id, as Herald accepts it on a typed result. */
+const ATTEMPT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 function runCommand(file: string, args: readonly string[], cwd: string): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -61,10 +70,13 @@ function readSession(file: string): StewardSession | undefined {
   } catch {
     return undefined;
   }
-  const { profile, sliceId, heraldUrl } = (value ?? {}) as Record<string, unknown>;
+  const { profile, sliceId, heraldUrl, attemptId } = (value ?? {}) as Record<string, unknown>;
   if (typeof profile !== "string" || !profile || typeof sliceId !== "string" || !sliceId ||
       typeof heraldUrl !== "string" || !/^https?:\/\//.test(heraldUrl)) return undefined;
-  return { profile, sliceId, heraldUrl };
+  return {
+    profile, sliceId, heraldUrl,
+    ...(typeof attemptId === "string" && ATTEMPT_ID.test(attemptId) && { attemptId }),
+  };
 }
 
 /**
@@ -141,6 +153,7 @@ export async function runStewardReportReview(
       .stewardReview({
         profile: session.profile,
         sliceId: session.sliceId,
+        ...(session.attemptId && { attemptId: session.attemptId }),
         verdict,
         ...(summary && { summary }),
         ...(questions.length > 0 && { questions }),
@@ -155,10 +168,12 @@ export async function runStewardReportReview(
 
 /**
  * `march steward report published`: the pull request the Steward opened. The
- * facts are read from GitHub here, and the pull request must be open with its
- * head at this checkout's HEAD, so a report cannot name work that is not pushed.
- * Its draft state and steering label go to Herald too, which refuses the
- * report for a `steering` verdict until both are in place.
+ * facts are read from GitHub here, and the pull request must be open, come
+ * from this checkout's branch and have its head at this checkout's HEAD, so a
+ * report cannot name work that is not pushed or a pull request another branch
+ * opened. A `--pr` address must be in the checkout's own repository. Its draft
+ * state and steering label go to Herald too, which refuses the report for a
+ * `steering` verdict until both are in place.
  */
 export async function runStewardReportPublished(
   opts: { pr?: string },
@@ -174,6 +189,20 @@ export async function runStewardReportPublished(
   if (!session) {
     err(NO_SESSION);
     return ERROR;
+  }
+
+  // A `--pr` address names its repository, so it can name the wrong one. The
+  // check is skipped when the origin is not a GitHub remote this can parse.
+  const addressed = pr ? /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/\d+$/.exec(pr)?.[1] : undefined;
+  if (addressed) {
+    const origin = githubRepoFromRemote(
+      await run("git", ["config", "--local", "--get", "remote.origin.url"], cwd).catch(() => ""),
+    );
+    if (origin && !sameGitHubRepo(origin, addressed)) {
+      err(`${pr} is in ${addressed}, but this checkout's origin is ${origin}. ` +
+        "Report the pull request opened from this checkout. Nothing was sent.\n");
+      return ERROR;
+    }
   }
 
   let pull: Record<string, unknown>;
@@ -196,6 +225,15 @@ export async function runStewardReportPublished(
     err(`Pull request #${number} is ${String(state).toLowerCase()}, not open. Nothing was sent.\n`);
     return ERROR;
   }
+  // Two branches can point at the same commit, so the head check below does
+  // not prove the pull request is this checkout's. Herald checks the branch
+  // against the slice too; an unreadable or detached branch is left to it.
+  const branch = (await run("git", ["branch", "--show-current"], cwd).catch(() => "")).trim();
+  if (branch && headRefName !== branch) {
+    err(`Pull request #${number} is from branch "${headRefName}", but this checkout is on "${branch}". ` +
+      "Report the pull request opened from this checkout. Nothing was sent.\n");
+    return ERROR;
+  }
   if (headRefOid.toLowerCase() !== head.toLowerCase()) {
     err(`Pull request #${number} is at ${headRefOid.slice(0, 12)} but this checkout is at ${head.slice(0, 12)}. ` +
       "Push the branch, then run this again. Nothing was sent.\n");
@@ -206,6 +244,7 @@ export async function runStewardReportPublished(
       .stewardPublished({
         profile: session.profile,
         sliceId: session.sliceId,
+        ...(session.attemptId && { attemptId: session.attemptId }),
         prNumber: number,
         url,
         headSha: headRefOid,

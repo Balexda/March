@@ -103,9 +103,12 @@ decision only a human can make). Legate asks for publication after `passed`,
 `unavailable` and `steering`, and escalates the slice after `failed`. See the
 [Legate contract](../legate/contract.md).
 
-A dispatch with no slice id (an ad-hoc `march hatchery spawn` without
-`--slice-id`) is a standalone handoff. No Legate follows it and Castra writes
-no session record for its checkout, so `march steward report` cannot run
+A dispatch the Legate does not track is a standalone handoff: one with no
+slice id, or one that names a slice but carries no attempt id from the Legate
+(an operator's `march hatchery spawn --slice-id`). A slice id alone does not
+mean a Legate will ask for publication later, so Hatchery decides from the
+attempt id, which only the Legate's dispatch supplies. No Legate follows a
+standalone handoff, so the `march steward report` commands are not used
 there. Hatchery sends one prompt that names both skills: the Steward reviews
 the staged change, then commits, pushes and opens the pull request in the same
 turn, and runs neither `march steward report` command. It ends with
@@ -127,7 +130,11 @@ moment a `steering` verdict is recorded, Legate will not merge the slice's
 pull request. `march steward report published` is refused for that slice
 unless the pull request is a draft that carries the label; an accepted report
 records the hold as applied (`steeringHeld`), and from then on the label
-decides. A Steward that opens the pull request ready, skips the label or
+decides. That confirmation covers one pull request and one verdict: a report
+for a different pull request must show a labelled draft itself, and a new
+review verdict clears the confirmation, so a second `steering` verdict holds
+the merge again until the Steward reports the labelled draft. A Steward that
+opens the pull request ready, skips the label or
 never reports leaves it held on the verdict, and Legate tells the operator
 once that the hold is missing from the pull request.
 
@@ -145,18 +152,30 @@ spec debt and uncertainty, and a one-line validation summary.
 ### `march steward report`
 
 A Steward skill runs this command in its checkout to send a typed result to
-Herald. The slice, the profile and Herald's address come from the session
-record Castra wrote at launch (`<steward root>/sessions/`), found from the
-checkout's root, so the Steward passes none of them. A record that belongs to
-a parent directory is never used.
+Herald. The slice, the profile, Herald's address and the dispatch attempt id
+come from the session record Castra wrote at launch
+(`<steward root>/sessions/`), found from the checkout's root, so the Steward
+passes none of them. A record that belongs to a parent directory is never
+used.
+
+Every result is bound to the dispatch attempt that produced it. When the
+record's attempt id is not the slice's current one, the slice was dispatched
+again and this Steward was superseded: Herald refuses the result (HTTP 409),
+records nothing, and tells the Steward to stop work and end with a plain
+statement, not a `NEED:` line. A record written before attempt ids were
+recorded sends none, and its results are accepted.
 
 | Command | Sends | Herald route |
 |---------|-------|--------------|
 | `march steward report review --verdict <verdict> [--summary <text>] [--question <text>]...` | The verdict, an optional summary (required for `failed`, at most 2000 characters) and the steering questions (required for `steering`; at most 10, of at most 600 characters each). | `POST /steward-report/review` |
 | `march steward report published [--pr <number\|url>]` | The pull request's number, address, head commit, head and base branch, draft state, and whether it carries the `march:needs-steering` label. The command reads them from GitHub with `gh pr view`, for the current branch unless `--pr` names one. | `POST /steward-report/published` |
 
-`published` sends nothing unless the pull request is open and its head is the
-checkout's `HEAD`, so a report cannot name work that is not pushed. When the
+`published` sends nothing unless the pull request is open, its head is the
+checkout's `HEAD` and its head branch is the checkout's current branch, so a
+report cannot name work that is not pushed or a pull request this checkout did
+not open. With a `--pr` address it also refuses a repository other than the
+checkout's origin. Herald checks the branch again against the slice's own
+(HTTP 409 for any other). When the
 slice's recorded verdict is `steering` and the pull request is not a labelled
 draft, Herald refuses the result (HTTP 409); the command prints Herald's
 instruction (convert to draft, add the label, run it again) and exits 1.

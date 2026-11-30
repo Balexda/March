@@ -133,7 +133,9 @@ result, and the `branch` the Steward works on. It carries no commit and no pull
 request, because the Steward creates those afterwards and reports them to
 Herald. A success recorded while Hatchery published names its commit and PR
 record instead of the branch and is still accepted; one with neither is
-refused. A failure includes `completedAt`, `failureReason`, a redacted
+refused. Whatever a success carries must name one branch: the write is refused
+when `branch`, the commit's branch and the pull request's `headBranch` do not
+all agree, including a `branch` and a pull request with no commit. A failure includes `completedAt`, `failureReason`, a redacted
 diagnostic of at most 500 characters, and any available artifact identifiers.
 Stable reasons are `extraction_rejected`, `missing_lifecycle`,
 `patch_conflict`, `handoff_failed` (the patch was applied but the Steward could

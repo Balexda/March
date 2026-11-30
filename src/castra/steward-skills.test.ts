@@ -189,6 +189,36 @@ describe("recordStewardSession", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  it("records the dispatch attempt id, and leaves out one that is not an attempt id", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "steward-sessions-"));
+    process.env.MARCH_STEWARD_SKILLS_DIR = root;
+    const read = (worktreePath: string) => JSON.parse(fs.readFileSync(stewardSessionFilePath(worktreePath), "utf-8"));
+
+    recordStewardSession({
+      worktreePath: "/repos/feature-attempt", profile: "march", sliceId: "slice-7",
+      attemptId: "0b9f6d1c-5a0e-4f0e-9c1d-2b7a3c4d5e6f", heraldUrl: "http://herald:9099",
+    });
+    expect(read("/repos/feature-attempt")).toEqual({
+      profile: "march",
+      sliceId: "slice-7",
+      attemptId: "0b9f6d1c-5a0e-4f0e-9c1d-2b7a3c4d5e6f",
+      heraldUrl: "http://herald:9099",
+    });
+
+    // The value is echoed to Herald, so anything else is dropped, not written.
+    for (const attemptId of ["", "has space", "a/b", "x".repeat(129)]) {
+      recordStewardSession({
+        worktreePath: "/repos/feature-bad-attempt", profile: "march", sliceId: "slice-7", attemptId,
+        heraldUrl: "http://herald:9099",
+      });
+      expect(read("/repos/feature-bad-attempt")).toEqual({
+        profile: "march", sliceId: "slice-7", heraldUrl: "http://herald:9099",
+      });
+    }
+
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
   it("keys distinct worktree paths with the same basename to distinct files (collision fix)", () => {
     // Two repos/profiles launching the same branch name → same basename, but the
     // full paths differ, so the sidecars must not collide and overwrite.

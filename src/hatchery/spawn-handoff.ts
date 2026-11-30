@@ -107,6 +107,7 @@ import {
   type LaunchFailure,
 } from "./launch-failure.js";
 import { collisionFailure, workerExitFailure } from "./launch-failure-evidence.js";
+import { INVALID_BASE_BRANCH, inlineCode, isGitBranchName, shellArgument } from "./git-branch-name.js";
 import { dispatchReasonCode } from "./dispatch-reason.js";
 import { attemptDeadlineSignal, stewardDeadlineExpired, stewardTimeRemaining, withStewardDeadline } from "./integration-deadline.js";
 import { BroodWorkspaceReclaimingError } from "../brood/service/client.js";
@@ -154,6 +155,14 @@ export interface HatcherySpawnOptions {
   readonly sliceId?: string;
   readonly attemptId?: string;
   readonly stewardDeadline?: string;
+  /**
+   * True when the caller supplied the attempt id, which only the Legate does:
+   * it tracks the dispatch, reads the Steward's verdict and asks for
+   * publication. Hatchery's job store sets it from the request it accepted (it
+   * invents an attempt id for every other request, so `attemptId` alone does
+   * not say this). Unset or false: no Legate follows the handoff.
+   */
+  readonly legateTracked?: boolean;
   /**
    * Per-profile worker toolchain override (issue #287). `auto`/undefined →
    * auto-detect the stack from the snapshot's marker files; an explicit value
@@ -999,18 +1008,25 @@ export const STEWARD_REVIEW_SKILL = "march-steward:steward-review";
 export const STEWARD_PR_SKILL = "march-steward:steward-pr";
 
 /**
- * How the Steward is asked to finish. `review`: a slice-driven dispatch, where
- * the Steward reports a typed verdict and the Legate asks for publication
- * later. `standalone`: a dispatch with no slice, so no Legate follows it and
- * the Steward has no session record to report through; it reviews and opens
- * the pull request in one turn. The value is a span attribute, so it stays a
- * fixed pair.
+ * How the Steward is asked to finish. `review`: a dispatch the Legate tracks,
+ * where the Steward reports a typed verdict and the Legate asks for publication
+ * later. `standalone`: any other dispatch. No Legate follows it, so nothing
+ * would send that later prompt; the Steward reviews and opens the pull request
+ * in one turn. The value is a span attribute, so it stays a fixed pair.
  */
 export type StewardHandoffMode = "review" | "standalone";
 
-/** A dispatch with no slice id is standalone: nothing will ask it to publish. */
-export function stewardHandoffMode(sliceId: string | undefined): StewardHandoffMode {
-  return sliceId?.trim() ? "review" : "standalone";
+/**
+ * `review` only when the dispatch names a slice AND the Legate tracks it
+ * (`legateTracked`, see {@link HatcherySpawnOptions}). A slice id alone does not
+ * establish that: an operator's `march hatchery spawn --slice-id` names a slice
+ * no Legate will follow, and a review-only prompt would strand its change.
+ */
+export function stewardHandoffMode(
+  sliceId: string | undefined,
+  legateTracked: boolean | undefined,
+): StewardHandoffMode {
+  return sliceId?.trim() && legateTracked === true ? "review" : "standalone";
 }
 
 /** Steering guidance for a planning steward (launch-failure recovery plan, step 1). */
@@ -1054,14 +1070,18 @@ function steeringGuidance(verb: PlanningVerb, mode: StewardHandoffMode): string[
 }
 
 /**
- * The handoff prompt. For a slice-driven dispatch it asks the Steward to review
- * the applied patch with the `march-steward:steward-review` skill and to report
- * a typed verdict; publication is a later prompt, sent by the Legate once it
- * has read the verdict. For a standalone dispatch (`mode: "standalone"`, no
- * slice) nothing sends that later prompt, so this one asks for the review and
- * the pull request in a single turn and tells the Steward to skip the report
- * commands, which need a slice. Either way it states the contract in full, so
- * a Steward whose skill did not load can still finish.
+ * The handoff prompt. For a dispatch the Legate tracks it asks the Steward to
+ * review the applied patch with the `march-steward:steward-review` skill and to
+ * report a typed verdict; publication is a later prompt, sent by the Legate
+ * once it has read the verdict. For a standalone dispatch (`mode:
+ * "standalone"`: no slice, or a slice the Legate did not dispatch) nothing
+ * sends that later prompt, so this one asks for the review and the pull request
+ * in a single turn and tells the Steward to skip the report commands, which
+ * record a result for a tracked dispatch. Either way it states the contract in
+ * full, so a Steward whose skill did not load can still finish.
+ *
+ * Throws {@link HatcherySpawnError} for a `baseBranch` that is not a Git branch
+ * name: dropping it would open the pull request against the repository default.
  */
 export function buildManagerPrompt(input: {
   readonly operatorPrompt: string;
@@ -1074,8 +1094,11 @@ export function buildManagerPrompt(input: {
   /** Default `review`. The caller decides it with {@link stewardHandoffMode}. */
   readonly mode?: StewardHandoffMode;
 }): string {
-  // A branch name goes into the prompt verbatim, so only a plain one does.
-  const baseBranch = /^[\w./-]{1,255}$/.test(input.baseBranch?.trim() ?? "") ? input.baseBranch!.trim() : undefined;
+  // Any Git branch name is kept (`release/été` is one). It is rendered quoted:
+  // as inline code in prose, and as one shell argument after `--base`.
+  const baseBranch = input.baseBranch?.trim() || undefined;
+  if (baseBranch !== undefined && !isGitBranchName(baseBranch)) throw new HatcherySpawnError(INVALID_BASE_BRANCH);
+  const baseFlag = baseBranch ? inlineCode(`--base ${shellArgument(baseBranch)}`) : "";
   const artifactGuidance =
     input.patchPath || input.metadataPath || input.spawnOutputPath
       ? [
@@ -1114,9 +1137,9 @@ export function buildManagerPrompt(input: {
       "You are the March Steward for a completed spawn.",
       "",
       "The spawn's validated patch is applied and staged in this checkout. Nothing is committed or pushed.",
-      "This spawn has no slice and no Legate, so nothing asks you to publish later. Review the change",
+      "No Legate follows this spawn, so nothing asks you to publish later. Review the change",
       "and open the pull request in this one turn.",
-      ...(baseBranch ? [`The pull request targets \`${baseBranch}\`.`] : []),
+      ...(baseBranch ? [`The pull request targets ${inlineCode(baseBranch)}.`] : []),
       "",
       `Original request:\n${input.operatorPrompt.trimEnd()}`,
       "",
@@ -1126,8 +1149,8 @@ export function buildManagerPrompt(input: {
       `3. Decide the verdict (${verdicts}).`,
       ...verdictMeanings,
       "Do not run `march steward report review` or `march steward report published`. Both skills tell",
-      "you to run them, but they record a result for a slice, and this checkout has none: they fail",
-      "here. Do not end the turn on a `REVIEW:` line either.",
+      "you to run them, but they record a result for a dispatch the Legate tracks, and this is not",
+      "one: they fail here. Do not end the turn on a `REVIEW:` line either.",
       "",
       "If the verdict is failed, do not commit or push. End with",
       "`NEED: review failed — <what must be corrected>`.",
@@ -1135,7 +1158,7 @@ export function buildManagerPrompt(input: {
       `Otherwise publish now. Use the ${STEWARD_PR_SKILL} skill. If the skill does not load, do this:`,
       "4. Commit the reviewed change on this branch and push the exact branch",
       "   (`git push -u origin \"$(git branch --show-current)\"`).",
-      `5. Open the pull request with \`gh pr create\`${baseBranch ? ` and \`--base ${baseBranch}\`` : ""}. Title it \`<verb>: <goal>\`, the verb being the`,
+      `5. Open the pull request with \`gh pr create\`${baseFlag ? ` and ${baseFlag}` : ""}. Title it \`<verb>: <goal>\`, the verb being the`,
       "   Smithy command without its `smithy.` prefix; never the spawn id or the branch name. Give",
       "   the description `## Summary`, `## Spec debt & uncertainty` and `## Validation` sections,",
       "   and `## ⚠️ Manager corrections to the spawned draft` when you changed the worker's draft.",
@@ -1148,7 +1171,10 @@ export function buildManagerPrompt(input: {
     "You are the March Steward for a completed spawn.",
     "",
     "The spawn's validated patch is applied and staged in this checkout. Nothing is committed or pushed.",
-    ...(baseBranch ? [`The pull request you are later asked to open targets \`${baseBranch}\`.`] : []),
+    ...(baseBranch
+      ? [`The pull request you are later asked to open targets ${inlineCode(baseBranch)}` +
+          (shellArgument(baseBranch) === baseBranch ? "." : ` (pass ${baseFlag}).`)]
+      : []),
     "",
     `Original request:\n${input.operatorPrompt.trimEnd()}`,
     "",
@@ -1947,6 +1973,10 @@ export function validateHatcherySpawnBackend(backend: SpawnBackend): void {
 }
 
 export function runHatcherySpawn(input: HatcherySpawnOptions): Promise<HatcherySpawnResult> {
+  // Refused before anything is launched: the handoff prompt could not name it,
+  // and leaving it out would open the pull request against the default branch.
+  const baseBranch = input.baseBranch?.trim();
+  if (baseBranch && !isGitBranchName(baseBranch)) return Promise.reject(new HatcherySpawnError(INVALID_BASE_BRANCH));
   return withStewardDeadline(input.stewardDeadline, () => executeHatcherySpawn(input));
 }
 
@@ -1963,9 +1993,9 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
   const taskName = input.taskName?.trim() || "unknown";
   const profile = input.profile?.trim() || "unknown";
   const sliceId = input.sliceId?.trim() || "";
-  // No slice means no Legate follows this dispatch and Castra writes no session
-  // record, so the Steward is asked to review and publish in one turn.
-  const handoffMode = stewardHandoffMode(sliceId);
+  // Only a dispatch the Legate tracks is followed by a publication prompt.
+  // Every other one asks the Steward to review and publish in one turn.
+  const handoffMode = stewardHandoffMode(sliceId, input.legateTracked);
   // Castra needs a concrete profile on every request; the deterministic loop
   // always sets one, ad-hoc spawns fall back to agent-deck's default profile.
   const agentDeckProfile =
@@ -2001,6 +2031,9 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
   let containerId: string | undefined;
   let logs = "";
   let handedOff = false;
+  // Set as soon as the Steward has the review prompt. From then on a failure to
+  // record the handoff must not take the Steward's checkout away (see the catch).
+  let promptSent = false;
   // Set once the image build starts; before that there is no image to remove.
   let imageBuildStarted = false;
   // Lifecycle stage tracker: advanced as the handoff progresses so the finally
@@ -2435,6 +2468,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
         castra,
       );
     });
+    promptSent = true;
     // Recorded only after the send: a success means the Steward has the work.
     const integrationOutcome = await attempt?.succeed(application, integrationBranch);
     handedOff = true;
@@ -2498,7 +2532,17 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
     const rollbackAuthorized = (err instanceof StewardApplyError ? err.targetAuthorized : true) &&
       canAuthorizeRollback(stewardTarget, integrationBranch);
     const timedOut = attempt && (stewardDeadlineExpired() || attempt.timedOut || terminalError?.outcome.failureReason === "timeout");
-    const mgr = rollbackAuthorized && !timedOut ? manager : undefined;
+    // The Steward was prompted, then the handoff could not be recorded, so what
+    // Brood holds for this attempt is unknown: the write may have landed. Its
+    // session, checkout and branch are kept (not removed, not parked), because
+    // a recorded success promises them. The Legate reads Brood's record: it
+    // proceeds when the handoff was recorded, and otherwise confirms the
+    // failure and removes this Steward by exact path. The worker container and
+    // image are still removed.
+    const stewardKept = promptSent && !handedOff && !timedOut &&
+      terminalError?.outcome.failureReason === "persistence";
+    if (stewardKept) terminalError?.withDetails({ stewardKept: true });
+    const mgr = rollbackAuthorized && !timedOut && !stewardKept ? manager : undefined;
     if (timedOut && manager) {
       await stopTimedOutSteward(castra, dispatch, manager.sessionId, agentDeckProfile, traceKey);
     }
@@ -2596,7 +2640,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
           }
         }
       },
-      { "march.failure_stage": stage },
+      { "march.failure_stage": stage, "march.rollback.steward_kept": stewardKept },
     );
 
     // #243: self-heal the orphan-branch collision that the rollback above could

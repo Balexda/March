@@ -62,6 +62,11 @@ export function assess(state: LoopState): GhostDecision[] {
     if (!ownsSteward(slice)) continue;
     const sessId = slice.worker_session_id;
     if (typeof sessId === "string" && sessId.length > 0) activeSessionIds.add(sessId);
+    // The recorded checkout, as launched: its directory need not be the
+    // branch-derived name (a hashed worktree), and any session sitting in it
+    // shares the files this slice still owns.
+    const recorded = typeof slice.worktree_path === "string" ? path.basename(slice.worktree_path) : "";
+    if (recorded) activeDirs.add(recorded);
     const br = typeof slice.branch === "string" ? slice.branch : "";
     if (!br) continue;
     const stripped = br.replace(/^feature\//, "");

@@ -94,9 +94,12 @@ export function parseIntegrationOutcome(value: unknown): PrIntegrationResult | u
     ...(branch && { branch }),
   };
   // A handoff success names the Steward's branch; a result from when Hatchery
-  // published carries the commit and pull request instead.
+  // published carries the commit and pull request instead. Whichever of the
+  // three it carries must name the same branch (the commit and pull request
+  // pair is checked above).
   if (status === "succeeded" && spawnId !== null && application?.status === "applied" &&
-      (branch || (commit && pullRequest)) && (!commit || !branch || commit.branch === branch)) {
+      (branch || (commit && pullRequest)) && (!commit || !branch || commit.branch === branch) &&
+      (!pullRequest || !branch || pullRequest.headBranch === branch)) {
     return { ...artifacts, spawnId, status, application, ...(commit && { commit }), ...(pullRequest && { pullRequest }) };
   }
   if (status === "failed" && text(diagnostic) &&

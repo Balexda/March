@@ -31,6 +31,7 @@ import { BroodClient } from "../../brood/service/client.js";
 import { sqliteAvailable } from "../../brood/service/sqlite.js";
 import { buildServer as buildCastraServer } from "../../castra/server.js";
 import { createAgentDeckAdapter } from "../../castra/adapter.js";
+import { stewardSessionFilePath } from "../../castra/steward-skills.js";
 import { NO_COMMIT_LINE } from "../launch-failure.js";
 import { PATCH_SENTINEL } from "../../spawn/backends.js";
 import {
@@ -449,6 +450,46 @@ exit 0
 
   it("codex: an agent that edits without committing gets its change captured, staged and handed to the Steward", async () => {
     await expectChangeLanded("codex", "edit");
+  }, 180_000);
+
+  /** The handoff prompt the agent-deck stub received, and Castra's session record for the checkout. */
+  function handoff(stack: Stack, branch: string): { prompt: string; session: Record<string, unknown> } {
+    return {
+      prompt: fs.readFileSync(`${stack.agentDeckLog}.prompt`, "utf-8"),
+      session: JSON.parse(fs.readFileSync(stewardSessionFilePath(managerWorktree(stack, branch)), "utf-8")),
+    };
+  }
+
+  it("codex: a request that names a slice but no attempt still gets the one-turn prompt", async () => {
+    const stack = await startStack();
+    const branch = "smithy/cut/operator-slice";
+    // `march hatchery spawn --slice-id`: Hatchery invents the attempt id, so no
+    // Legate follows the handoff and nothing would ask for publication later.
+    const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=commit", branch, sliceId: "lane-operator" });
+    expect(job.status, JSON.stringify(job.error)).toBe("succeeded");
+    const { prompt, session } = handoff(stack, branch);
+    expect(prompt).toContain("march-steward:steward-pr");
+    expect(prompt).toContain("Do not run `march steward report review`");
+    // Castra records the session for the slice under the attempt Hatchery ran.
+    expect(session).toMatchObject({ sliceId: "lane-operator", attemptId: job.id });
+  }, 180_000);
+
+  it("codex: a dispatch that carries the Legate's attempt id gets the review-only prompt", async () => {
+    const stack = await startStack();
+    const branch = "smithy/cut/legate-slice";
+    const attemptId = "lane-legate-attempt";
+    const job = await spawn(stack, {
+      backend: "codex", prompt: "LANE_SCENARIO=commit", branch, sliceId: "lane-legate",
+      attemptId, stewardDeadline: new Date(Date.now() + 10 * 60_000).toISOString(),
+    });
+    expect(job.id).toBe(attemptId);
+    expect(job.status, JSON.stringify(job.error)).toBe("succeeded");
+    const { prompt, session } = handoff(stack, branch);
+    expect(prompt).toContain("march steward report review --verdict");
+    expect(prompt).toContain("The Legate asks for publication after");
+    expect(prompt).not.toContain("march-steward:steward-pr");
+    // The Steward's typed results name this attempt, so Herald can refuse a superseded one.
+    expect(session).toMatchObject({ sliceId: "lane-legate", attemptId });
   }, 180_000);
 
   it("codex: an agent that exits 1 is a retried worker_exit, with its output kept", async () => {

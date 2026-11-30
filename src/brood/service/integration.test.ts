@@ -39,6 +39,8 @@ describe("parseIntegrationOutcome", () => {
     expect(parseIntegrationOutcome({ ...success, commit, pullRequest })).toEqual({ ...success, commit, pullRequest });
     expect(parseIntegrationOutcome({ ...success, branch, commit, pullRequest }))
       .toEqual({ ...success, branch, commit, pullRequest });
+    // A branch and a pull request with no commit are consistent when the head is that branch.
+    expect(parseIntegrationOutcome({ ...success, branch, pullRequest })).toEqual({ ...success, branch, pullRequest });
   });
 
   it.each([
@@ -46,6 +48,7 @@ describe("parseIntegrationOutcome", () => {
     ["a commit but no pull request and no branch", { ...success, commit }],
     ["a blank branch", { ...success, branch: " " }],
     ["a branch that is not the commit's", { ...success, branch: "feature/other", commit, pullRequest }],
+    ["a branch that is not the pull request's head, with no commit", { ...success, branch: "feature/other", pullRequest }],
     ["a patch that was not applied", { ...success, branch, application: { ...application, status: "failed" } }],
   ])("rejects a success with %s", (_, outcome) => {
     expect(parseIntegrationOutcome(outcome)).toBeUndefined();

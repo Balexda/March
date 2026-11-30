@@ -102,7 +102,9 @@ import {
  * left alone. The `review` and `publish` phases need the EXISTING checkout,
  * because it holds the only copy of the applied change: a missing worktree is
  * never recreated for them. That attempt fails, backs off like any other, and
- * raises one operator request. The operator ladder and an operator relaunch
+ * raises one operator request. For the same reason a launch that Castra reports
+ * in any other worktree fails before the slice is rebound, and the session it
+ * created is removed. The operator ladder and an operator relaunch
  * keep their rules for a slice with no pull request (fresh dispatch; refused).
  *
  * Brood reconciliation AT THE SOURCE (#308): a relaunch mints a NEW session id
@@ -254,6 +256,12 @@ const defaultRelaunchDeps: RelaunchDeps = {
 
 function errMsg(err: any): string {
   return (err?.message || String(err)).slice(0, 200);
+}
+
+/** Pure: do two worktree paths name the same checkout? Compared as written,
+ *  after normalising separators and a trailing slash; no filesystem read. */
+function sameCheckout(a: string, b: string): boolean {
+  return path.resolve(a) === path.resolve(b);
 }
 
 /** Pure read of the relaunch AIMD recovery rate (its own `recovery_rate` scalar),
@@ -890,11 +898,13 @@ export async function apply(
                   "(march legate requeue " + d.sliceId + "); the spawn's patch is still in the Hatchery artifacts.",
               });
               if (event) res.requests.push(event);
+              // Marked only once the request is recorded: a failed append leaves
+              // it unset, so the next backed-off attempt raises it again.
+              slice.relaunch_change_lost_at = ctx.ts;
             } catch (err) {
               ctx.log(`relaunch ${d.sliceId}: could not raise the change-lost request: ${errMsg(err)}`);
             }
           }
-          slice.relaunch_change_lost_at = slice.relaunch_change_lost_at || ctx.ts;
           res.mutated = true;
           res.actions.push({ action: "relaunch-failed", sliceId: d.sliceId, sessionId: null, phase: d.phase, detail });
           continue;
@@ -940,6 +950,12 @@ export async function apply(
         }
       }
 
+      // The dispatch attempt this Steward serves. Castra writes it into the
+      // session record, and Herald refuses a `march steward report` whose attempt
+      // is not the slice's current one, so a relaunched Steward must carry it.
+      const attemptId =
+        slice.hatchery && typeof slice.hatchery.attempt_id === "string" ? slice.hatchery.attempt_id : "";
+
       let newSessionId: string | null = null;
       let liveWorktree = d.worktreePath;
       try {
@@ -955,6 +971,10 @@ export async function apply(
           // into a create that always failed "branch already exists".
           createBranch: false,
           traceKey: d.sliceId,
+          // Self-describe the session as the Hatchery launch does (#214): Castra
+          // keys the session record on `sliceId`, so without it the replacement
+          // has no record of its own to report from.
+          metadata: { sliceId: d.sliceId, ...(attemptId ? { attemptId } : {}) },
         });
         newSessionId = relaunched.sessionId;
         // The launch response carries the session's REAL worktree (agent-deck may
@@ -972,6 +992,34 @@ export async function apply(
       }
       if (!newSessionId) {
         const detail = "castra launch returned no identifiable new session (" + attemptLabel(d) + ")";
+        recordFailure(d, detail);
+        res.mutated = true;
+        res.actions.push({ action: "relaunch-failed", sliceId: d.sliceId, sessionId: null, phase: d.phase, detail });
+        continue;
+      }
+
+      // An unpublished change lives only in the recorded checkout, so a session
+      // that Castra attached anywhere else cannot review or publish it. Fail
+      // before anything is rebound: the slice keeps its recorded checkout and
+      // its prior Brood row, and the next backed-off attempt tries again.
+      if (unpublished && !sameCheckout(liveWorktree, d.worktreePath)) {
+        // Never pruned: the reported path may be the recorded checkout under
+        // another spelling, and that checkout holds the only copy of the change.
+        let removal = "removed the new session " + newSessionId;
+        try {
+          await ctx.castra.removeSession({
+            profile: ctx.meta.profile,
+            sessionId: newSessionId,
+            pruneWorktree: false,
+            traceKey: d.sliceId,
+          });
+        } catch (err) {
+          removal = "could not remove the new session " + newSessionId + " (" + errMsg(err) + "); it is not bound to the slice";
+          ctx.log(`relaunch ${d.sliceId}: removeSession ${newSessionId} failed after a checkout mismatch: ${errMsg(err)}`);
+        }
+        const detail =
+          "launch landed in " + liveWorktree + " but the applied change, which has no pull request yet, is in " +
+          d.worktreePath + " (" + d.phase + " phase, " + attemptLabel(d) + "); " + removal + (staleNote ? "; " + staleNote : "");
         recordFailure(d, detail);
         res.mutated = true;
         res.actions.push({ action: "relaunch-failed", sliceId: d.sliceId, sessionId: null, phase: d.phase, detail });
@@ -1013,15 +1061,27 @@ export async function apply(
         delete slice.steward_nudge_count;
         delete slice.steward_stranded_escalated_at;
       }
-      if (d.phase === "publish" && d.review && promptSent) {
-        // What babysit's `steward-publish` records, so it does not send a second
-        // publish prompt for this review and times the publish phase from now.
-        delete slice.steward_publish_send_failed_for;
-        slice.steward_publish_review_at = d.review.at;
-        slice.steward_publish_sent_at = ctx.ts;
-        slice.last_processor_action = "steward-publish";
-        slice.last_processor_action_key = "steward-publish:" + d.review.at;
-        slice.last_processor_action_at = ctx.ts;
+      if (d.phase === "publish" && d.review) {
+        // A publish prompt the previous session received says nothing about this
+        // one. Its markers are cleared, and set again only for a prompt this
+        // session was sent; otherwise babysit sends the publish prompt itself.
+        delete slice.steward_publish_review_at;
+        delete slice.steward_publish_sent_at;
+        if (slice.last_processor_action === "steward-publish") {
+          delete slice.last_processor_action;
+          delete slice.last_processor_action_key;
+          delete slice.last_processor_action_at;
+        }
+        if (promptSent) {
+          // What babysit's `steward-publish` records, so it does not send a second
+          // publish prompt for this review and times the publish phase from now.
+          delete slice.steward_publish_send_failed_for;
+          slice.steward_publish_review_at = d.review.at;
+          slice.steward_publish_sent_at = ctx.ts;
+          slice.last_processor_action = "steward-publish";
+          slice.last_processor_action_key = "steward-publish:" + d.review.at;
+          slice.last_processor_action_at = ctx.ts;
+        }
       }
       slice.last_action = ctx.ts;
       slice.last_action_note = "Re-launched steward for " + attachedTo(d) + " (" + attemptLabel(d) + "); new session " + newSessionId;
@@ -1048,11 +1108,6 @@ export async function apply(
       // promptly (its first backoff is short again).
       if (d.mode === "auto") clearBackoff(state.raw, RELAUNCH_DOMAIN, d.sliceId);
       res.mutated = true;
-      // A launch that lands on another checkout cannot see the applied change.
-      const movedNote =
-        unpublished && liveWorktree !== d.worktreePath
-          ? "launched in " + liveWorktree + " but the applied change is in " + d.worktreePath
-          : "";
       res.actions.push({
         action: "relaunch-steward",
         sliceId: d.sliceId,
@@ -1061,7 +1116,7 @@ export async function apply(
         detail:
           "re-attached opus steward to " + attachedTo(d) + " on " + d.featureBranch +
           " (" + attemptLabel(d) + ")" + (unpublished && !promptSent ? "; resume prompt not delivered" : "") +
-          (movedNote ? "; " + movedNote : "") + (staleNote ? "; " + staleNote : "") + (reconcileNote ? "; " + reconcileNote : ""),
+          (staleNote ? "; " + staleNote : "") + (reconcileNote ? "; " + reconcileNote : ""),
       });
     } finally {
       delete slice.relaunch_in_progress;

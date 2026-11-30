@@ -79,6 +79,32 @@ describe("ghost-cleanup handler", () => {
     expect(assess(state).map((d) => d.sessionId)).toEqual(["s-launch", "s-opened"]);
   });
 
+  it("keeps a second session that sits in a held slice's recorded hashed worktree", () => {
+    const session = (id: string, dir: string) => ({ id, group: "legate-workers", worktree_path: "/wt/" + dir, created_at: OLD });
+    const state = loopState({
+      slices: {
+        // The checkout's directory is not the branch-derived name.
+        failed: {
+          stage: "escalated", escalated_reason: "steward_review_failed", branch: "feature/failed",
+          worktree_path: "/wt/feature-failed-3f9a1c/", worker_session_id: "s-failed", pr: null,
+        },
+        // A terminal slice's recorded checkout protects nothing.
+        launch: {
+          stage: "escalated", escalated_reason: "hatchery_dispatch_failed", branch: "feature/launch",
+          worktree_path: "/wt/feature-launch-77aa10", worker_session_id: "s-launch", pr: null,
+        },
+      },
+      sessions: [
+        session("s-failed", "feature-failed-3f9a1c"),
+        session("s-twin", "feature-failed-3f9a1c"), // a second session in the recorded checkout
+        session("s-fallback", "feature-failed"), // the branch-derived name still counts
+        session("s-launch", "feature-launch-77aa10"),
+        session("s-other", "feature-failed-000000"), // a different hash is a different checkout
+      ],
+    });
+    expect(assess(state).map((d) => d.sessionId)).toEqual(["s-launch", "s-other"]);
+  });
+
   it("apply tears down ghosts via Brood and drops them from the snapshot", async () => {
     const state = loopState({
       sessions: [{ id: "ghost", group: "legate-workers", worktree_path: "/wt/feature-orphan", created_at: OLD }],

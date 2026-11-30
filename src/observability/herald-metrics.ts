@@ -186,8 +186,8 @@ export function recordStewardReport(input: {
 /**
  * Record one typed result a steward skill reported (`march steward report`):
  * `march.herald.steward_results` labelled by `kind` (`review` | `published`),
- * `outcome` (the review verdict, or `published`) and `profile`. All three are
- * low-cardinality. A slice whose trace shows a dispatch but no result here has
+ * `outcome` (the review verdict, `published`, or `refused` for a result Herald
+ * did not record) and `profile`. All three are low-cardinality. A slice whose trace shows a dispatch but no result here has
  * a steward that never reported. No-op when telemetry is disabled.
  */
 export function recordStewardResult(input: {

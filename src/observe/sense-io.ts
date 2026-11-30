@@ -341,7 +341,7 @@ const REVIEW_PAGE_FIELDS = `pageInfo { hasNextPage endCursor }
           author { login __typename }
         }`;
 
-/** Timeout for an ambient `gh api graphql` call (the Tessera path sets its own). */
+/** Timeout for an ambient `gh` read: `gh api graphql` and `gh pr view` (the Tessera path sets its own). */
 const GRAPHQL_EXEC_OPTIONS = { timeout: 30_000, killSignal: "SIGKILL" } as const;
 
 /** Safety bound on follow-up review pages (100 reviews each) per PR per tick.
@@ -466,7 +466,10 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
     if (typeof owner === "string" && owner.length > 0) {
       args.push("-R", github ? `github.com/${owner}` : owner);
     }
-    const options: Record<string, unknown> = {};
+    // Bounded like the GraphQL reads. An ambient `gh pr view` that never returns
+    // would hold the whole observe pass, and the callers' retry limits only count
+    // a call that rejects. The Tessera path sets its own timeout.
+    const options: Record<string, unknown> = { ...GRAPHQL_EXEC_OPTIONS };
     const repoPath = state?.repo?.path || meta.repo?.path;
     if (!owner && typeof repoPath === "string" && repoPath.length > 0) {
       options.cwd = repoPath;

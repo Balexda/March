@@ -940,15 +940,143 @@ describe("relaunch with no pull request yet", () => {
     expect(slice).not.toHaveProperty("relaunch_change_lost_at");
   });
 
-  it("never tears down the prior checkout, even when the launch lands on another one", async () => {
+  it.each(["review", "publish"] as const)(
+    "%s phase: a launch that lands on another checkout fails before the slice is rebound",
+    async (phase) => {
+      const t0 = "2026-11-29T01:00:00.000Z";
+      const slice = stranded({ hatchery: { backend: "codex", spawn_id: "20261129-abc123", attempt_id: "a1" } });
+      const state = world(slice, phase === "publish" ? { stewardReview: review("passed") } : {}, { ts: t0 });
+      const c = { ...ctx(() => ({ sessionId: "fresh", worktreePath: "/wt/feature-feat-a-newhash" })), ts: t0 };
+      c.castra.removeSession = vi.fn(async () => ({ removed: true }));
+      const res = await apply(assess(state), c, state, deps());
+
+      // The slice keeps its recorded checkout, its session pointer and its Brood row.
+      expect(slice.worker_session_id).toBe("dead");
+      expect(slice.worktree_path).toBe(WT);
+      expect(slice).not.toHaveProperty("steward_publish_review_at");
+      expect(c.broodRegister).not.toHaveBeenCalled();
+      expect(c.broodRetire).not.toHaveBeenCalled();
+      expect(c.broodTeardown).not.toHaveBeenCalled();
+      expect(c.castra.sendPrompt).not.toHaveBeenCalled();
+      expect(c.emitTransition).not.toHaveBeenCalledWith(expect.objectContaining({ type: "steward.relaunched" }));
+      // The session that was just launched does not stay behind, and its checkout
+      // is not pruned: the reported path may be the recorded one under another name.
+      expect(c.castra.removeSession).toHaveBeenCalledWith({ profile: "p", sessionId: "fresh", pruneWorktree: false, traceKey: "s" });
+      expect(res.actions[0]).toMatchObject({ action: "relaunch-failed", sessionId: null, phase });
+      expect(res.actions[0].detail).toContain("launch landed in /wt/feature-feat-a-newhash");
+      expect(res.actions[0].detail).toContain("is in " + WT);
+      expect(res.actions[0].detail).toContain("removed the new session fresh");
+      // Counted and backed off like any failed relaunch.
+      expect(state.raw.transient_retry_counts["relaunch-steward:s"]).toBe(1);
+      expect(state.raw.relaunch_backoff_until.s).toBeGreaterThan(Date.parse(t0));
+      expect(assess(state)).toEqual([]);
+    },
+  );
+
+  it("a checkout mismatch whose new session cannot be removed says so, and still does not rebind", async () => {
     const slice = stranded();
     const state = world(slice);
-    const c = ctx(() => ({ sessionId: "fresh", worktreePath: "/wt/feature-feat-a-newhash" }));
+    const c = ctx(() => ({ sessionId: "fresh", worktreePath: "/elsewhere/feature-feat-a" }));
+    c.castra.removeSession = vi.fn(async () => { throw new Error("castra down"); });
     const res = await apply(assess(state), c, state, deps());
+    expect(slice.worker_session_id).toBe("dead");
+    expect(res.actions[0]).toMatchObject({ action: "relaunch-failed", phase: "review" });
+    expect(res.actions[0].detail).toContain("could not remove the new session fresh (castra down); it is not bound to the slice");
+  });
+
+  it("the same checkout under a trailing slash is not a mismatch", async () => {
+    const slice = stranded();
+    const state = world(slice);
+    const c = ctx(() => ({ sessionId: "fresh", worktreePath: WT + "/" }));
+    const res = await apply(assess(state), c, state, deps());
+    expect(res.actions[0]).toMatchObject({ action: "relaunch-steward", phase: "review" });
+    expect(slice.worker_session_id).toBe("fresh");
     // A teardown would delete the only copy of the applied change.
     expect(c.broodTeardown).not.toHaveBeenCalled();
     expect(c.broodRetire).toHaveBeenCalledWith("dead");
-    expect(res.actions[0].detail).toContain("launched in /wt/feature-feat-a-newhash but the applied change is in " + WT);
+  });
+
+  it("a pull-request relaunch still follows the launch to another checkout", async () => {
+    const slice: any = eligibleSlice({ worktree_path: WT });
+    const state = loopState({ slices: { gone: slice }, raw: { slices: { gone: slice } } });
+    const c = ctx(() => ({ sessionId: "fresh", worktreePath: "/wt/feature-feat-a-newhash" }));
+    const res = await apply(assess(state), c, state, deps());
+    expect(res.actions[0]).toMatchObject({ action: "relaunch-steward", phase: "pr" });
+    expect(slice.worktree_path).toBe("/wt/feature-feat-a-newhash");
+  });
+
+  it("clears the previous session's publish markers, so an undelivered prompt is babysit's to send", async () => {
+    const earlier = {
+      steward_publish_review_at: "2026-11-29T00:05:00.000Z",
+      steward_publish_sent_at: "2026-11-29T00:06:00.000Z",
+      last_processor_action: "steward-publish",
+      last_processor_action_key: "steward-publish:2026-11-29T00:05:00.000Z",
+      last_processor_action_at: "2026-11-29T00:06:00.000Z",
+    };
+    // The previous Steward was sent the publish prompt, then died.
+    const undelivered = stranded(earlier);
+    const state = world(undelivered, { stewardReview: review("passed") });
+    const c = ctx(() => ({ sessionId: "fresh" }));
+    c.castra.sendPrompt = vi.fn(async () => { throw new Error("pane busy"); });
+    await apply(assess(state), c, state, deps());
+    expect(undelivered.worker_session_id).toBe("fresh");
+    for (const marker of Object.keys(earlier)) expect(undelivered).not.toHaveProperty(marker);
+
+    // Delivered: the markers describe the prompt this session received.
+    const delivered = stranded(earlier);
+    const next = world(delivered, { stewardReview: review("passed") });
+    await apply(assess(next), ctx(() => ({ sessionId: "fresh" })), next, deps());
+    expect(delivered).toMatchObject({
+      steward_publish_review_at: "2026-11-29T00:05:00.000Z",
+      steward_publish_sent_at: "T",
+      last_processor_action: "steward-publish",
+      last_processor_action_at: "T",
+    });
+
+    // A marker for some other action is not this prompt's to clear.
+    const other = stranded({ last_processor_action: "steward-nudge", last_processor_action_key: "k", last_processor_action_at: "x" });
+    const third = world(other, { stewardReview: review("passed") });
+    const failing = ctx(() => ({ sessionId: "fresh" }));
+    failing.castra.sendPrompt = vi.fn(async () => { throw new Error("pane busy"); });
+    await apply(assess(third), failing, third, deps());
+    expect(other).toMatchObject({ last_processor_action: "steward-nudge", last_processor_action_key: "k" });
+  });
+
+  it("a change-lost request that could not be recorded is raised again on the next attempt", async () => {
+    const t0 = "2026-11-29T01:00:00.000Z";
+    const slice: any = stranded();
+    const state = world(slice, {}, { ts: t0 });
+    const requestJudgement = vi.fn(async (input: any): Promise<any> => ({ kind: "processor_request", reason: input.reason }));
+    requestJudgement.mockRejectedValueOnce(new Error("herald append failed"));
+    const c = { ...ctx(() => ({ sessionId: "fresh" })), ts: t0, requestJudgement };
+
+    const first = await apply(assess(state), c, state, deps(false));
+    expect(first.actions[0]).toMatchObject({ action: "relaunch-failed", phase: "review" });
+    expect(first.requests).toEqual([]);
+    expect(slice).not.toHaveProperty("relaunch_change_lost_at");
+
+    state.ts = "2026-11-29T03:00:00.000Z";
+    const second = await apply(assess(state), { ...c, ts: state.ts }, state, deps(false));
+    expect(requestJudgement).toHaveBeenCalledTimes(2);
+    expect(second.requests).toHaveLength(1);
+    expect(slice.relaunch_change_lost_at).toBe("2026-11-29T03:00:00.000Z");
+  });
+
+  it("launches the replacement with the slice id and its dispatch attempt, so its reports are accepted", async () => {
+    const slice = stranded({ hatchery: { backend: "codex", spawn_id: "20261129-abc123", attempt_id: "attempt-7" } });
+    const state = world(slice);
+    const c = ctx(() => ({ sessionId: "fresh" }));
+    await apply(assess(state), c, state, deps());
+    expect(c.castra.launchSession).toHaveBeenCalledWith(expect.objectContaining({
+      metadata: { sliceId: "s", attemptId: "attempt-7" },
+    }));
+
+    // A slice with no tracked attempt (adopted, or dispatched before tracking) names only itself.
+    const untracked = eligibleSlice();
+    const other = loopState({ slices: { gone: untracked }, raw: { slices: { gone: untracked } } });
+    const c2 = ctx(() => ({ sessionId: "fresh" }));
+    await apply(assess(other), c2, other, deps());
+    expect(c2.castra.launchSession).toHaveBeenCalledWith(expect.objectContaining({ metadata: { sliceId: "gone" } }));
   });
 
   it("is paced by the same backoff and AIMD rate as a slice with a pull request", async () => {

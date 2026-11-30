@@ -28,7 +28,18 @@ const diagnostics: Record<FailureReason, string> = {
 /** Structured failure details that the job API reports beside the outcome. */
 export interface IntegrationErrorDetails {
   readonly application?: PatchApplicationResult;
+  /**
+   * Set when the Steward had been prompted before the failure, so Hatchery kept
+   * its session, checkout and branch instead of rolling them back. It happens
+   * when the handoff could not be recorded: what Brood holds for the attempt is
+   * unknown, and the Legate reconciles against it.
+   */
+  readonly stewardKept?: true;
 }
+
+/** Appended to the error text of a failure whose Steward was kept. Fixed text, like the diagnostics. */
+export const STEWARD_KEPT_NOTE =
+  "The Steward had already been prompted, so its session, checkout and branch were kept.";
 
 export class IntegrationOutcomeError extends Error {
   details: IntegrationErrorDetails = {};
@@ -47,6 +58,11 @@ export class IntegrationOutcomeError extends Error {
 
   withDetails(details: IntegrationErrorDetails): this {
     this.details = { ...this.details, ...details };
+    // The text follows the structured detail, so it reads the same on both
+    // sides of the worker boundary (only the details cross it).
+    this.message = this.details.stewardKept
+      ? `${this.outcome.diagnostic} ${STEWARD_KEPT_NOTE}`
+      : this.outcome.diagnostic;
     return this;
   }
 }

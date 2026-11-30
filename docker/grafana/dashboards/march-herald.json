@@ -496,7 +496,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "description": "Typed results stewards sent with `march steward report`: a review verdict (`passed`, `unavailable`, `failed`, `steering`), then `published` once the pull request is open. A dispatch with no result here has a steward that never reported.",
+      "description": "Typed results stewards sent with `march steward report`: a review verdict (`passed`, `unavailable`, `failed`, `steering`), then `published` once the pull request is open. `refused` is a result Herald did not record: a superseded dispatch, a pull request from another branch, or a steering verdict whose pull request is not a labelled draft. A dispatch with no result here has a steward that never reported.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },
@@ -557,7 +557,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "description": "Pull requests stewards opened and reported in the last 24h.",
+      "description": "Pull requests stewards opened and reported in the last 24h. Counts accepted reports only; a refused one shows as `published refused` in the panel to the left.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "thresholds" },
@@ -581,7 +581,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "sum(increase(march_herald_steward_results_total{kind=\"published\"}[24h])) or vector(0)",
+          "expr": "sum(increase(march_herald_steward_results_total{kind=\"published\",outcome=\"published\"}[24h])) or vector(0)",
           "refId": "A"
         }
       ],

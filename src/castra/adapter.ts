@@ -1222,6 +1222,9 @@ export function createAgentDeckAdapter(options: AgentDeckAdapterOptions = {}): A
         worktreePath,
         profile: input.profile,
         sliceId: input.metadata?.sliceId,
+        // The dispatch attempt, so a typed Steward result names the attempt it
+        // belongs to (Herald refuses one from a superseded attempt).
+        attemptId: input.metadata?.attemptId,
       });
 
       // Stewards need session-level auto-mode or the agent-deck classifier

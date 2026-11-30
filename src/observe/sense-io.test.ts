@@ -1020,6 +1020,13 @@ describe("discoverPrForSlice with a Steward-reported pull request", () => {
     expect(pr).toMatchObject({ number: 42, head_branch: BRANCH, state: "OPEN" });
     expect(byNumber).toEqual(["view:42", "threads"]);
     expect(sessionOutput).not.toHaveBeenCalled();
+    // The ambient gh path bounds the detail read: a `gh pr view` that never
+    // returned would hold discovery, and the read limit only counts a rejection.
+    const viewOpts = childProcessMock.execFile.mock.calls
+      .filter((call: any[]) => call[0] === "gh" && (call[1] as string[]).includes("view"))
+      .map((call: any[]) => call[2]);
+    expect(viewOpts.length).toBeGreaterThan(0);
+    for (const opts of viewOpts) expect(opts).toMatchObject({ timeout: 30_000, killSignal: "SIGKILL" });
 
     // The same slice without a report: one listing more, before the same detail read.
     const byBranch = routePr();

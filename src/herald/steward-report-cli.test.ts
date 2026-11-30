@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import Fastify from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { recordStewardSession } from "../castra/steward-skills.js";
+import { recordStewardSession, stewardSessionFilePath } from "../castra/steward-skills.js";
 import { registerRoutes } from "./service/routes.js";
 import { sqliteAvailable } from "./service/sqlite.js";
 import { EventStore } from "./service/store.js";
@@ -28,8 +28,15 @@ describe("march steward report", () => {
   let requests: { url: string; body: any }[];
   let commands: string[];
 
-  /** A Steward in `worktree`: Git names the checkout root, `gh` returns `pr`, Herald answers `status`. */
-  function steward(over: { pr?: unknown; localHead?: string; status?: number; reply?: unknown; cwd?: string; git?: boolean } = {}): StewardReportDeps {
+  /**
+   * A Steward in `worktree`: Git names the checkout root, its branch (`branch`,
+   * or an error when null) and its origin (`origin`, unset when null); `gh`
+   * returns `pr`; Herald answers `status`.
+   */
+  function steward(over: {
+    pr?: unknown; localHead?: string; status?: number; reply?: unknown; cwd?: string; git?: boolean;
+    branch?: string | null; origin?: string | null;
+  } = {}): StewardReportDeps {
     return {
       cwd: over.cwd ?? worktree,
       stdout: (text) => { out += text; },
@@ -40,13 +47,22 @@ describe("march steward report", () => {
           if (over.git === false) throw new Error("not a git repository");
           return worktree + "\n";
         }
+        if (file === "git" && args[0] === "branch") {
+          if (over.branch === null) throw new Error("not a git repository");
+          return (over.branch ?? pull.headRefName) + "\n";
+        }
+        if (file === "git" && args[0] === "config") {
+          if (over.origin === null) throw new Error("exit 1");
+          return (over.origin ?? "git@github.com:acme/widgets.git") + "\n";
+        }
         if (file === "git") return (over.localHead ?? head) + "\n";
         if (over.pr instanceof Error) throw over.pr;
         return JSON.stringify(over.pr ?? pull);
       },
       fetchImpl: (async (url: string, init: RequestInit) => {
         requests.push({ url, body: JSON.parse(String(init.body)) });
-        return new Response(JSON.stringify(over.reply ?? { seq: 41 }), { status: over.status ?? 201 });
+        const type = url.endsWith("/review") ? "slice.steward.review" : "slice.steward.published";
+        return new Response(JSON.stringify(over.reply ?? { seq: 41, type }), { status: over.status ?? 201 });
       }) as unknown as typeof fetch,
     };
   }
@@ -81,6 +97,26 @@ describe("march steward report", () => {
     }]);
     expect(out).toBe('Recorded review verdict "steering" for slice s1 (event 41).\n');
     expect(err).toBe("");
+  });
+
+  it("sends the dispatch attempt from the session record with both results", async () => {
+    const record = { profile: "march", sliceId: "s1", heraldUrl: HERALD, attemptId: "attempt-7" };
+    fs.writeFileSync(stewardSessionFilePath(worktree), JSON.stringify(record));
+    expect(await runStewardReportReview({ verdict: "passed" }, steward())).toBe(0);
+    expect(await runStewardReportPublished({}, steward())).toBe(0);
+    expect(requests.map((request) => request.body.attemptId)).toEqual(["attempt-7", "attempt-7"]);
+
+    // An attempt id the record cannot have come by honestly is left out, not sent.
+    requests = [];
+    fs.writeFileSync(stewardSessionFilePath(worktree), JSON.stringify({ ...record, attemptId: "two words" }));
+    expect(await runStewardReportReview({ verdict: "passed" }, steward())).toBe(0);
+    expect(requests[0].body).toEqual({ profile: "march", sliceId: "s1", verdict: "passed" });
+  });
+
+  it("fails when Herald answers 201 without the stored event", async () => {
+    expect(await runStewardReportReview({ verdict: "passed" }, steward({ reply: {} }))).toBe(1);
+    expect(err).toBe("The result was not recorded: herald POST /steward-report/review answered 201 without the stored slice.steward.review event.\n");
+    expect(out).toBe("");
   });
 
   it("finds the session from the directory itself when Git cannot name the checkout", async () => {
@@ -162,6 +198,41 @@ describe("march steward report", () => {
     expect(err).toContain("--pr must be a pull request number");
   });
 
+  it("refuses a pull request another branch opened, even at the same commit", async () => {
+    expect(await runStewardReportPublished({ pr: "12" }, steward({ branch: "smithy/forge/other" }))).toBe(1);
+    expect(err).toBe(
+      'Pull request #12 is from branch "smithy/forge/s1", but this checkout is on "smithy/forge/other". ' +
+      "Report the pull request opened from this checkout. Nothing was sent.\n",
+    );
+    expect(requests).toEqual([]);
+
+    // A branch Git cannot name (detached, or no Git) is left for Herald to check.
+    for (const branch of ["", null]) {
+      expect(await runStewardReportPublished({}, steward({ branch }))).toBe(0);
+    }
+    expect(requests).toHaveLength(2);
+  });
+
+  it("refuses a --pr address in another repository", async () => {
+    const elsewhere = "https://github.com/other/widgets/pull/12";
+    expect(await runStewardReportPublished({ pr: elsewhere }, steward())).toBe(1);
+    expect(err).toBe(
+      `${elsewhere} is in other/widgets, but this checkout's origin is acme/widgets. ` +
+      "Report the pull request opened from this checkout. Nothing was sent.\n",
+    );
+    expect(commands.some((command) => command.startsWith("gh "))).toBe(false);
+    expect(requests).toEqual([]);
+
+    // Same repository in another spelling, and an origin this cannot parse or read: not refused here.
+    for (const origin of ["https://github.com/Acme/Widgets", "/srv/git/widgets.git", null]) {
+      expect(await runStewardReportPublished({ pr: pull.url }, steward({ origin }))).toBe(0);
+    }
+    // A number names no repository, so the origin is not read for it.
+    commands = [];
+    expect(await runStewardReportPublished({ pr: "12" }, steward())).toBe(0);
+    expect(commands.some((command) => command.startsWith("git config"))).toBe(false);
+  });
+
   it.each([
     ["no pull request exists", { pr: new Error("no pull requests found for branch") }, "Open the pull request first"],
     ["the pull request is merged", { pr: { ...pull, state: "MERGED" } }, "Pull request #12 is merged, not open"],
@@ -194,6 +265,45 @@ describe("march steward report", () => {
       const slice = store.projectionFor("march").slices.s1;
       expect(slice.stewardReview).toMatchObject({ verdict: "passed", summary: "Checked the diff; tests pass." });
       expect(slice.stewardPublished).toMatchObject({ prNumber: 12, headSha: head, headBranch: "smithy/forge/s1", draft: false });
+    } finally {
+      await app.close();
+      store.close();
+    }
+  });
+
+  it.skipIf(!sqliteAvailable)("is refused once the slice is dispatched again under a new attempt", async () => {
+    const store = new EventStore({ dbPath: ":memory:" });
+    const app = Fastify();
+    await registerRoutes(app, { store });
+    try {
+      const deadline = "2026-11-27T12:00:00.000Z";
+      const dispatch = (attemptId: string) => store.append({
+        type: "slice.dispatched", source: "legate", profile: "march", sliceId: "s1", jobId: attemptId, attemptId,
+        stewardDeadline: deadline, branch: "smithy/forge/s1",
+      } as any);
+      dispatch("attempt-1");
+      fs.writeFileSync(stewardSessionFilePath(worktree), JSON.stringify({
+        profile: "march", sliceId: "s1", heraldUrl: HERALD, attemptId: "attempt-1",
+      }));
+      const viaHerald: StewardReportDeps = {
+        ...steward(),
+        fetchImpl: (async (url: string, init: RequestInit) => {
+          const res = await app.inject({
+            method: "POST", url: url.slice(HERALD.length), payload: JSON.parse(String(init.body)),
+          });
+          return new Response(res.body, { status: res.statusCode });
+        }) as unknown as typeof fetch,
+      };
+      expect(await runStewardReportReview({ verdict: "passed" }, viaHerald)).toBe(0);
+      expect(store.projectionFor("march").slices.s1.stewardReview?.verdict).toBe("passed");
+
+      dispatch("attempt-2");
+      expect(await runStewardReportReview({ verdict: "passed" }, viaHerald)).toBe(1);
+      expect(await runStewardReportPublished({}, viaHerald)).toBe(1);
+      expect(err).toContain("The result was not recorded: This Steward's dispatch was superseded");
+      const slice = store.projectionFor("march").slices.s1;
+      expect(slice.stewardReview).toBeUndefined();
+      expect(slice.stewardPublished).toBeUndefined();
     } finally {
       await app.close();
       store.close();

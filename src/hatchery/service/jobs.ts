@@ -142,9 +142,12 @@ export class JobStore {
     this.jobs.set(record.id, record);
     // Defer so create() returns a "pending" record (the 202 response value is
     // captured before execution flips it to "running").
-    const execution = !request.attemptId
-      ? { ...request, attemptId: id, stewardDeadline: stewardDeadlineFromNow() }
-      : request;
+    // Only the Legate names its attempt. An attempt id invented here marks a
+    // dispatch no Legate follows, whatever slice id it carries, so the worker
+    // asks the Steward to review and publish in one turn.
+    const execution: SpawnRequest = request.attemptId
+      ? { ...request, legateTracked: true }
+      : { ...request, attemptId: id, stewardDeadline: stewardDeadlineFromNow(), legateTracked: false };
     queueMicrotask(() => void this.execute(record, execution));
     return record;
   }

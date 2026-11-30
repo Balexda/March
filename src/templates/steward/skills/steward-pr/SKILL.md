@@ -98,9 +98,14 @@ work. Leave the whole section out when you only validated the worker's draft.
 
 This section steers the operator, so make it accurate.
 
-- Read the artifact's `## Specification Debt` table. List every row whose
-  status is `open` or `inherited` as `SD-NNN (open): <description>`. Skip
-  `resolved` rows.
+- Read the artifact's `## Specification Debt` section. Its table has one of
+  two layouts.
+  - An index with an `Origin` column and no `Status` column. Every row in the
+    index is outstanding. List each as `SD-NNN (open): <title>`, or as
+    `SD-NNN (inherited): <title>` when its `Origin` starts with `spec:`. Do
+    not list entries under `### Resolved`.
+  - A table with a `Status` column. List every row whose status is `open` or
+    `inherited` as `SD-NNN (<status>): <description>`. Skip `resolved` rows.
 - Read the spec's `## Assumptions` section. List any assumption that shaped
   this change.
 - Add any verification gap or uncertainty you hit while reviewing: an untested

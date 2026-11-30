@@ -201,6 +201,43 @@ describe("JobStore", () => {
     });
   });
 
+  it("marks a dispatch Legate-tracked only when the caller named the attempt", async () => {
+    const executor = vi.fn(async (_request: SpawnRequest) => fakeResult());
+    const store = new JobStore({ executor });
+    // The Legate names its attempt; a wire value for legateTracked is ignored.
+    const tracked = store.create({
+      ...request, sliceId: "slice-7", attemptId: "legate-attempt", stewardDeadline: "2099-01-01T00:00:00Z",
+      legateTracked: false,
+    });
+    // `march hatchery spawn --slice-id`: the store invents the attempt id.
+    const untracked = store.create({ ...request, sliceId: "slice-7", legateTracked: true });
+    await vi.waitFor(() => expect(executor).toHaveBeenCalledTimes(2));
+    expect(executor.mock.calls[0]![0]).toMatchObject({ attemptId: "legate-attempt", legateTracked: true });
+    expect(executor.mock.calls[1]![0]).toMatchObject({
+      attemptId: untracked.id, stewardDeadline: expect.any(String), legateTracked: false,
+    });
+    expect(tracked.id).toBe("legate-attempt");
+  });
+
+  it("carries a kept Steward from the outcome error into the job error", async () => {
+    const outcome = {
+      spawnId: "s-1", status: "failed" as const, failureReason: "persistence" as const,
+      diagnostic: "Brood could not confirm the integration attempt or its outcome.", completedAt: "2026-11-29T00:00:00.000Z",
+    };
+    const store = new JobStore({
+      executor: async () => { throw new IntegrationOutcomeError(outcome).withDetails({ stewardKept: true }); },
+    });
+    const record = store.create(request);
+    await vi.waitFor(() => expect(store.get(record.id)?.status).toBe("failed"));
+    expect(record.error).toMatchObject({
+      stewardKept: true,
+      message: "Brood could not confirm the integration attempt or its outcome. " +
+        "The Steward had already been prompted, so its session, checkout and branch were kept.",
+      failure: { class: "persistence", retry: "auto" },
+    });
+    expect(record.integrationOutcome).toEqual(outcome);
+  });
+
   it("assigns distinct ids to concurrent jobs", () => {
     const store = new JobStore({ executor: async () => fakeResult() });
     const a = store.create(request);

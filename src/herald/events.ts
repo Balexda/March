@@ -257,18 +257,24 @@ export type EventBody =
    * corrected) the applied change. Unlike `slice.steward.report`, nothing is
    * inferred from the Steward's prose. `questions` are the open decisions behind
    * a `steering` verdict. Herald only RECORDS this; the Legate acts on the fold.
+   * `attemptId` is the dispatch attempt the reporting Steward was launched for
+   * (from its session record); the fold ignores a result whose attempt is not
+   * the slice's current one, so a superseded Steward cannot speak for the new
+   * dispatch. Absent from a Steward launched before the record carried it.
    */
-  | { type: "slice.steward.review"; sliceId: string; verdict: StewardReviewVerdict; summary?: string; questions?: string[] }
+  | { type: "slice.steward.review"; sliceId: string; attemptId?: string; verdict: StewardReviewVerdict; summary?: string; questions?: string[] }
   /**
    * The pull request a Steward skill opened, sent with `march steward report
    * published`. The command reads the facts from GitHub in the Steward's
    * checkout, so the Steward does not transcribe them. `steeringHeld` records
    * that a `steering` verdict's pull request was a draft carrying the steering
-   * label when Herald accepted the report.
+   * label when Herald accepted the report. `attemptId` is as on
+   * `slice.steward.review`.
    */
   | {
       type: "slice.steward.published";
       sliceId: string;
+      attemptId?: string;
       prNumber: number;
       url: string;
       headSha: string;
@@ -506,13 +512,13 @@ export interface SliceState extends SliceActionKey {
   stewardReport?: { status?: "awaiting_input" | "reported" | "working"; summary?: string; classified: boolean };
   /** The Steward's latest typed review verdict (`slice.steward.review`) and the
    *  event time. A fact about the work, not the session, so a relaunch keeps
-   *  it; a fresh dispatch clears it. */
+   *  it; a dispatch under a new attempt clears it. */
   stewardReview?: { verdict: StewardReviewVerdict; summary?: string; questions?: string[]; at: string };
   /** The pull request the Steward reported opening (`slice.steward.published`)
-   *  and the event time. Kept across a relaunch; cleared by a fresh dispatch.
-   *  `steeringHeld` is true once a `steering` verdict's pull request was
-   *  reported as a draft with the steering label; from then on the label
-   *  alone decides the hold. */
+   *  and the event time. Kept across a relaunch; cleared by a dispatch under a
+   *  new attempt. `steeringHeld` is true once a `steering` verdict's pull
+   *  request was reported as a draft with the steering label; from then on the
+   *  label alone decides the hold, until the next review verdict clears it. */
   stewardPublished?: {
     prNumber: number;
     url: string;
@@ -642,6 +648,32 @@ export function emptySystemState(): SystemState {
 
 function sliceOf(state: SystemState, sliceId: string): SliceState {
   return (state.slices[sliceId] ??= { sliceId });
+}
+
+/**
+ * True when a typed Steward result names a dispatch attempt that is not the
+ * slice's current one: the Steward that sent it was superseded by a newer
+ * dispatch. A result with no attempt (a session record written before it was
+ * carried) and a slice with none (a dispatch that tracks no integration) are
+ * not comparable, so they are never superseded. Herald's report routes refuse
+ * such a result; the fold ignores one that reaches the log another way.
+ */
+export function stewardAttemptSuperseded(slice: Pick<SliceState, "attemptId">, attemptId: string | undefined): boolean {
+  return attemptId !== undefined && slice.attemptId !== undefined && attemptId !== slice.attemptId;
+}
+
+/**
+ * The branch names that count as a slice's own for `branch`: the name itself
+ * and its `feature/` twin, as pull request discovery matches them
+ * (`addBranchVariants` in `src/observe/sense-io.ts`).
+ */
+export function sliceBranchVariants(branch: string | undefined): Set<string> {
+  const variants = new Set<string>();
+  const name = String(branch ?? "").trim().replace(/^refs\/heads\//, "");
+  if (!name) return variants;
+  variants.add(name);
+  variants.add(name.startsWith("feature/") ? name.slice("feature/".length) : `feature/${name}`);
+  return variants;
 }
 
 /** A slice the fold holds as an OWN entry. A plain-object lookup of `__proto__`
@@ -799,6 +831,11 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       // job-less hatchery-pending slice that the poll skips forever (and that
       // bounded auto-recovery no longer sees as escalated). The inner
       // slice.dispatched sets the stage once the job id exists.
+      // The same attempt dispatched again (a repeated event) is still the same
+      // work. `slice.recovery.dispatched` carries no attempt and always starts
+      // new work.
+      const sameAttempt = event.type === "slice.dispatched" &&
+        event.attemptId !== undefined && event.attemptId === slice.attemptId;
       if (event.type === "slice.dispatched") {
         if (event.attemptId !== slice.attemptId || event.attemptId === undefined) {
           delete slice.integrationFailure;
@@ -827,11 +864,13 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       slice.archived = false;
       delete slice.recovered; // a fresh dispatch re-establishes the slice (#238)
       delete slice.recoveryRung; // …and ends any graduated-recovery walk (#412)
-      // A dispatch starts new work: the previous attempt's verdict and pull
+      // A new attempt starts new work: the previous attempt's verdict and pull
       // request say nothing about it.
-      delete slice.stewardReview;
-      delete slice.stewardPublished;
-      delete slice.implementingAt;
+      if (!sameAttempt) {
+        delete slice.stewardReview;
+        delete slice.stewardPublished;
+        delete slice.implementingAt;
+      }
       break;
     }
     case "slice.integration.failed": {
@@ -990,18 +1029,22 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       // Only for a slice the fold holds and has not tombstoned: a typed report
       // drives the Legate, so it never creates a slice or revives a recovered one.
       const slice = ownSlice(state, event.sliceId);
-      if (!slice || slice.recovered) break;
+      if (!slice || slice.recovered || stewardAttemptSuperseded(slice, event.attemptId)) break;
       slice.stewardReview = {
         verdict: event.verdict,
         ...(event.summary !== undefined && { summary: event.summary }),
         ...(event.questions?.length && { questions: [...event.questions] }),
         at: event.ts,
       };
+      // A new verdict is a new decision. A steering hold confirmed for an
+      // earlier one does not cover it, so the hold is unconfirmed again until
+      // the Steward reports the pull request as a labelled draft.
+      if (slice.stewardPublished) delete slice.stewardPublished.steeringHeld;
       break;
     }
     case "slice.steward.published": {
       const slice = ownSlice(state, event.sliceId);
-      if (!slice || slice.recovered) break;
+      if (!slice || slice.recovered || stewardAttemptSuperseded(slice, event.attemptId)) break;
       slice.stewardPublished = {
         prNumber: event.prNumber,
         url: event.url,

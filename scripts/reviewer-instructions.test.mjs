@@ -138,6 +138,26 @@ function yamlBlock(yaml, key) {
 }
 
 /**
+ * The entries of a YAML list, each as its own text. An entry starts at a `- `
+ * line at the list's own indentation and runs to the next one.
+ */
+function yamlListItems(block) {
+  const lines = block.split(/\r?\n/);
+  const first = lines.find((line) => /^\s*- /.test(line));
+  if (first === undefined) return [];
+  const indent = first.search(/\S/);
+  const items = [];
+  for (const line of lines) {
+    if (line.search(/\S/) === indent && line.trimStart().startsWith("- ")) items.push([]);
+    items.at(-1)?.push(line);
+  }
+  return items.map((item) => item.join("\n"));
+}
+
+/** The custom check that judges a pull request's description. */
+const DESCRIPTION_CHECK = "Description states the change";
+
+/**
  * Problems with CodeRabbit's check of a pull request's title and description.
  * It is the one place `.coderabbit.yaml` holds rule text: CodeRabbit reads
  * those criteria from `reviews.pre_merge_checks` and nowhere else. With no
@@ -157,9 +177,14 @@ function checkPreMergeChecks(yaml) {
   if (!yamlBlock(title, "requirements")?.trim()) {
     problems.push(".coderabbit.yaml: the title check has no requirements block — CodeRabbit reports it as inconclusive");
   }
-  const custom = yamlBlock(checks, "custom_checks") ?? "";
-  if (!/^\s*mode:\s*error\s*$/m.test(custom) || !yamlBlock(custom, "instructions")?.trim()) {
-    problems.push(".coderabbit.yaml: no `mode: error` custom check with instructions — a metadata-only description is approved");
+  // The description check is judged by itself: another custom check in
+  // `mode: error` must not stand in for it.
+  const description = yamlListItems(yamlBlock(checks, "custom_checks") ?? "").find((item) =>
+    new RegExp(`^\\s*- name:\\s*["']?${DESCRIPTION_CHECK}["']?\\s*$`, "m").test(item));
+  if (description === undefined) {
+    problems.push(`.coderabbit.yaml: no custom check named "${DESCRIPTION_CHECK}" — a metadata-only description is approved`);
+  } else if (!/^\s*mode:\s*error\s*$/m.test(description) || !yamlBlock(description, "instructions")?.trim()) {
+    problems.push(`.coderabbit.yaml: the "${DESCRIPTION_CHECK}" check is not \`mode: error\` with instructions — a metadata-only description is approved`);
   }
   return problems;
 }
@@ -392,7 +417,7 @@ describe("reviewer instructions — the CodeRabbit path map", () => {
 });
 
 /** A `.coderabbit.yaml` `reviews` block with the title and description checks set as given. */
-function plantChecks({ titleMode = "error", requirements = "|\n        Says what the change does.", customMode = "error", instructions = "|\n          Fail an empty description." } = {}) {
+function plantChecks({ titleMode = "error", requirements = "|\n        Says what the change does.", customMode = "error", instructions = "|\n          Fail an empty description.", name = "Description states the change", otherChecks = [] } = {}) {
   return [
     "reviews:",
     "  pre_merge_checks:",
@@ -400,7 +425,8 @@ function plantChecks({ titleMode = "error", requirements = "|\n        Says what
     `      mode: ${titleMode}`,
     `      requirements: ${requirements}`,
     "    custom_checks:",
-    '      - name: "Description states the change"',
+    ...otherChecks,
+    `      - name: "${name}"`,
     `        mode: ${customMode}`,
     `        instructions: ${instructions}`,
     "",
@@ -440,6 +466,15 @@ describe("reviewer instructions — CodeRabbit judges the title and description"
   it("detects a planted description check left as a warning, or with no instructions", () => {
     expect(checkPreMergeChecks(plantChecks({ customMode: "warning" }))).toHaveLength(1);
     expect(checkPreMergeChecks(plantChecks({ instructions: '""' }))).toHaveLength(1);
+  });
+
+  it("does not let another error-mode custom check stand in for the description check", () => {
+    const other = ['      - name: "Tests accompany the change"', "        mode: error", "        instructions: |", "          Fail a change with no test."];
+    expect(checkPreMergeChecks(plantChecks({ otherChecks: other }))).toEqual([]);
+    expect(checkPreMergeChecks(plantChecks({ otherChecks: other, customMode: "warning" }))).toHaveLength(1);
+    expect(checkPreMergeChecks(plantChecks({ otherChecks: other, instructions: '""' }))).toHaveLength(1);
+    // Renamed away: the other check is still there, in error mode, and judges something else.
+    expect(checkPreMergeChecks(plantChecks({ otherChecks: other, name: "Something else" }))).toHaveLength(1);
   });
 
   it("does not count a commented-out block", () => {

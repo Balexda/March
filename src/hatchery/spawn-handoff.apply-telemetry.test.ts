@@ -113,6 +113,8 @@ vi.mock("../spawn/container-launch.js", () => {
 });
 
 import { runHatcherySpawn } from "./spawn-handoff.js";
+import { removeSpawnContainer } from "../spawn/container-launch.js";
+import { removeSpawnImage } from "../spawn/snapshot-build.js";
 
 const backend: SpawnBackend = {
   name: "codex",
@@ -326,16 +328,29 @@ it.each(["success", "persistence unavailable", "late send"] as const)("ends at t
   vi.stubGlobal("fetch", fetch);
   const spans = captureSpans();
 
+  vi.mocked(removeSpawnWorktree).mockClear();
+  // The Legate named the attempt, so it follows the handoff: review mode.
   const completion = runHatcherySpawn({
     repoPath, branch, prompt: "do the thing", backend, baseBranch: "release", homeDir, sliceId, ...brood.request,
+    legateTracked: true,
   });
   if (mode === "persistence unavailable") {
-    await expect(completion).rejects.toMatchObject({
+    const failure = await completion.catch((error: unknown) => error);
+    expect(failure).toMatchObject({
       outcome: { status: "failed", failureReason: "persistence", application: { status: "applied" } },
+      details: { stewardKept: true },
+      message: "Brood could not confirm the integration attempt or its outcome. " +
+        "The Steward had already been prompted, so its session, checkout and branch were kept.",
     });
-    // No recorded handoff means a re-dispatch, so the prompted Steward is removed.
+    // The Steward has the prompt and what Brood recorded is unknown, so its
+    // session, checkout and branch stay. The Legate reconciles against Brood.
     expect(sendPrompt).toHaveBeenCalledTimes(1);
-    expect(removeSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "ad-xyz", pruneWorktree: true }));
+    expect(removeSession).not.toHaveBeenCalled();
+    expect(vi.mocked(removeSpawnWorktree)).not.toHaveBeenCalled();
+    expect(gitAt(target, "diff", "--cached", "--name-only")).toBe("new file.txt\n");
+    expect(spans.find((span) => span.name === "spawn.rollback")?.attributes).toMatchObject({
+      "march.failure_stage": "steward_send", "march.rollback.steward_kept": true,
+    });
     return;
   }
   if (mode === "late send") {
@@ -400,7 +415,7 @@ it("asks a spawn with no slice to review and publish in one prompt", async () =>
 
   expect(sendPrompt).toHaveBeenCalledTimes(1);
   const [{ prompt }] = sendPrompt.mock.calls[0];
-  expect(prompt).toContain("This spawn has no slice and no Legate, so nothing asks you to publish later.");
+  expect(prompt).toContain("No Legate follows this spawn, so nothing asks you to publish later.");
   expect(prompt).toContain("Review first. Use the march-steward:steward-review skill.");
   expect(prompt).toContain("Otherwise publish now. Use the march-steward:steward-pr skill.");
   expect(prompt).toContain("Do not run `march steward report review` or `march steward report published`.");
@@ -424,6 +439,73 @@ it("asks a spawn with no slice to review and publish in one prompt", async () =>
   });
 });
 
+it("asks a spawn that names a slice the Legate did not dispatch to review and publish in one prompt", async () => {
+  workerPatch.value = ADD_PATCH;
+  const spans = captureSpans();
+  // `march hatchery spawn --slice-id`: the job store invented the attempt id, so
+  // no Legate will read a verdict or ask for publication.
+  const brood = integrationFixture();
+
+  const result = await runHatcherySpawn({
+    repoPath, branch, prompt: "do the thing", backend, homeDir: makeHome(), sliceId: "operator-slice",
+    ...brood.request, legateTracked: false,
+  });
+
+  const [{ prompt }] = sendPrompt.mock.calls[0];
+  expect(prompt).toContain("No Legate follows this spawn, so nothing asks you to publish later.");
+  expect(prompt).toContain("Otherwise publish now. Use the march-steward:steward-pr skill.");
+  expect(prompt).toContain("Do not run `march steward report review` or `march steward report published`.");
+  expect(prompt).not.toContain("The Legate asks for publication");
+  expect(result.summary).toContain("to review and open the pull request.");
+  // The handoff itself is still recorded for the attempt.
+  expect(result.integrationOutcome).toMatchObject({ status: "succeeded", branch: "feature/" + branch });
+  expect(spans.find((span) => span.name === "steward.send")?.attributes).toMatchObject({
+    "march.slice_id": "operator-slice", "march.steward.handoff_mode": "standalone",
+  });
+});
+
+it.each([
+  ["parking off", ""],
+  ["parking on", "1"],
+])("keeps the prompted Steward when the handoff cannot be recorded (%s)", async (_, park) => {
+  vi.stubEnv("MARCH_HATCHERY_PARK_FAILED", park);
+  workerPatch.value = ADD_PATCH;
+  const brood = integrationFixture();
+  brood.write.mockRejectedValue(new Error("unavailable"));
+  brood.read.mockRejectedValue(new Error("unavailable"));
+  const spans = captureSpans();
+  vi.mocked(removeSpawnWorktree).mockClear();
+  vi.mocked(removeSpawnContainer).mockClear();
+  vi.mocked(removeSpawnImage).mockClear();
+  const homeDir = makeHome();
+
+  const failure = await runHatcherySpawn({
+    repoPath, branch, prompt: "do the thing", backend, homeDir, sliceId: "kept-slice", ...brood.request,
+    legateTracked: true,
+  }).catch((error: unknown) => error);
+
+  expect(failure).toMatchObject({
+    name: "IntegrationOutcomeError",
+    outcome: { failureReason: "persistence", stewardSessionId: "ad-xyz", worktreePath: worktreePath.value },
+    details: { stewardKept: true },
+  });
+  expect(jobFailure(failure)).toMatchObject({ class: "persistence", retry: "auto" });
+  // Nothing of the Steward is removed or parked aside.
+  expect(sendPrompt).toHaveBeenCalledTimes(1);
+  expect(removeSession).not.toHaveBeenCalled();
+  expect(vi.mocked(removeSpawnWorktree)).not.toHaveBeenCalled();
+  expect(spans.some((span) => span.name === "manager.park")).toBe(false);
+  expect(fs.existsSync(path.join(homeDir, ".march", "hatchery", "parked"))).toBe(false);
+  expect(gitAt(worktreePath.value, "rev-parse", "--abbrev-ref", "HEAD").trim()).toBe("feature/" + branch);
+  expect(gitAt(worktreePath.value, "diff", "--cached", "--name-only")).toBe("new file.txt\n");
+  // The worker's container and image are not the Steward's: they still go.
+  expect(vi.mocked(removeSpawnContainer)).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(removeSpawnImage)).toHaveBeenCalledTimes(1);
+  expect(spans.find((span) => span.name === "spawn.rollback")?.attributes).toMatchObject({
+    "march.failure_stage": "steward_send", "march.rollback.steward_kept": true,
+  });
+});
+
 it("fails the spawn at steward_send and rolls back when the prompt cannot be delivered", async () => {
   workerPatch.value = ADD_PATCH;
   sendPrompt.mockRejectedValue(new Error("session not accepting input"));
@@ -443,7 +525,9 @@ it("fails the spawn at steward_send and rolls back when the prompt cannot be del
   expect(send?.spanContext().traceId).toBe(traceIdForDispatch(sliceId));
   expect(spans.find((span) => span.name === "hatchery.spawn")?.attributes["march.failure_stage"]).toBe("steward_send");
   // The unprompted Steward and its checkout are removed, so a retry starts clean.
-  expect(spans.find((span) => span.name === "spawn.rollback")?.attributes["march.failure_stage"]).toBe("steward_send");
+  expect(spans.find((span) => span.name === "spawn.rollback")?.attributes).toMatchObject({
+    "march.failure_stage": "steward_send", "march.rollback.steward_kept": false,
+  });
   expect(removeSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "ad-xyz", pruneWorktree: true }));
   expect(vi.mocked(removeSpawnWorktree)).toHaveBeenCalledWith(repoPath, expect.objectContaining({
     branch: "feature/" + branch, worktreePath: worktreePath.value,
@@ -657,7 +741,8 @@ function integrationFixture() {
 
 function runTracked(request: ReturnType<typeof integrationFixture>["request"]) {
   return runHatcherySpawn({
-    ...request, repoPath, branch, prompt: "do the thing", backend, homeDir: makeHome(), sliceId: "tracked-slice",
+    ...request, legateTracked: true,
+    repoPath, branch, prompt: "do the thing", backend, homeDir: makeHome(), sliceId: "tracked-slice",
   });
 }
 

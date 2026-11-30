@@ -87,6 +87,26 @@ describe("validateSpawnRequest", () => {
     expect(r.ok).toBe(false);
   });
 
+  it("accepts any Git branch name as the pull request base, and rejects what Git would refuse", () => {
+    const withBase = (baseBranch: unknown) =>
+      validateSpawnRequest({ prompt: "x", backend: "codex", repoPath: "/r", baseBranch: baseBranch as string });
+    expect(withBase("release")).toMatchObject({ ok: true, request: { baseBranch: "release" } });
+    expect(withBase(" release/été ")).toMatchObject({ ok: true, request: { baseBranch: "release/été" } });
+    for (const invalid of ["", "  ", "bad name", "a..b", "-x", "x.lock", "main^", 7]) {
+      expect(withBase(invalid)).toEqual({
+        ok: false,
+        error: "baseBranch must be a valid Git branch name (the rules of `git check-ref-format --branch`, at most 255 bytes).",
+      });
+    }
+  });
+
+  it("never takes legateTracked from the request body", () => {
+    const r = validateSpawnRequest({
+      prompt: "x", backend: "codex", repoPath: "/r", sliceId: "s-1", legateTracked: true,
+    } as Parameters<typeof validateSpawnRequest>[0]);
+    expect(r.ok && "legateTracked" in r.request).toBe(false);
+  });
+
   it("rejects a non-string toolchain (would crash resolveToolchain)", () => {
     // A raw HTTP body can carry any JSON type; `7`/`{}` must not reach
     // resolveToolchain() where `override?.trim()` would throw.

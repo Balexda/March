@@ -190,6 +190,15 @@ describe("babysit assess", () => {
     expect(kindsOf(assess(state))).toEqual(["steward-awaiting-input"]);
   });
 
+  it("does NOT raise awaiting-input for a running steward: its report is the previous turn's", () => {
+    const state = loopState({
+      slices: { s: { worker_session_id: "w", stage: "pr-open", pr: { number: 346 } } },
+      sessions: [session("w", "running")],
+      perSlice: { s: { stewardReport: { status: "awaiting_input", summary: "How should I resolve the reviewer's concern?", classified: true }, pr: { number: 346, state: "OPEN", checks: "PASS" } } },
+    });
+    expect(assess(state)).toEqual([]);
+  });
+
   it("does NOT escalate a steward whose self-report is a non-awaiting state (working)", () => {
     const state = loopState({
       slices: { s: { worker_session_id: "w", stage: "pr-open", pr: { number: 346 }, pr_open_at: T_30M_AGO } },
@@ -1327,6 +1336,24 @@ describe("Steward publication (review verdict → publish prompt → reported PR
       const next = await tick(state, deps());
       expect(kindsOf(next.decisions)).toEqual(["steward-awaiting-input"]);
       expect(state.slices.s).toMatchObject({ stage: "escalated", escalated_reason: "steward_awaiting_input", pre_awaiting_stage: "implementing" });
+    });
+
+    it("does not escalate a Steward that is running the publish turn from the review turn's report", async () => {
+      const state = parked({}, { stewardReview: review("passed"), stewardReport: awaiting });
+      const d = deps();
+      expect(kindsOf((await tick(state, d)).decisions)).toEqual(["steward-publish"]);
+      // The Steward took the prompt and is working. The hook has not reported
+      // again, so the fold still holds the report from before the prompt.
+      state.sessions = [session("w", "running")];
+      for (let i = 0; i < 3; i++) {
+        const { decisions, c } = await tick(state, d);
+        expect(decisions).toEqual([]);
+        expect(c.emitTransition).not.toHaveBeenCalled();
+      }
+      expect(state.slices.s.stage).toBe("implementing");
+      // It parks with that same report: now it is the failure signal.
+      state.sessions = [session("w", "waiting")];
+      expect(kindsOf((await tick(state, d)).decisions)).toEqual(["steward-awaiting-input"]);
     });
 
     it("releases a slice that was latched as awaiting input before the verdict arrived", async () => {

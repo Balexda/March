@@ -473,7 +473,13 @@ export function assess(state: LoopState): BabysitDecision[] {
       } else {
         continue; // still awaiting — hold the escalation, take no other action.
       }
-    } else if (awaitingNow) {
+    } else if (awaitingNow && workerStatus !== "running") {
+      // The hook reports when a turn ends, so while the Steward runs, the report
+      // in the fold is the previous turn's: the reply that came before the
+      // publish prompt, or before an operator's answer. Raising the latch from it
+      // would escalate a working Steward, and the running check above would then
+      // clear and re-raise it tick after tick. The same report still escalates
+      // once the Steward parks with it.
       out.push({ kind: "steward-awaiting-input", sliceId, sessionId, detail: awaitingInputDetail(report?.summary) });
       continue;
     }

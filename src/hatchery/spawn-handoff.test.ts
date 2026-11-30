@@ -169,17 +169,22 @@ describe("spawn-handoff", () => {
     }
   });
 
-  describe("standalone handoff (a spawn with no slice)", () => {
-    it("is chosen when the dispatch has no slice id", () => {
-      expect(stewardHandoffMode(undefined)).toBe("standalone");
-      expect(stewardHandoffMode("  ")).toBe("standalone");
-      expect(stewardHandoffMode("tessera-us3-s1-forge")).toBe("review");
+  describe("standalone handoff (a spawn the Legate does not follow)", () => {
+    it("is chosen unless the dispatch names a slice and the Legate tracks it", () => {
+      expect(stewardHandoffMode("tessera-us3-s1-forge", true)).toBe("review");
+      // No slice: nothing to report a verdict for.
+      expect(stewardHandoffMode(undefined, true)).toBe("standalone");
+      expect(stewardHandoffMode("  ", true)).toBe("standalone");
+      // A slice id alone does not mean a Legate will ask for publication
+      // (`march hatchery spawn --slice-id`).
+      expect(stewardHandoffMode("tessera-us3-s1-forge", false)).toBe("standalone");
+      expect(stewardHandoffMode("tessera-us3-s1-forge", undefined)).toBe("standalone");
     });
 
     it("asks for the review and the pull request in one turn", () => {
       const prompt = buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone", baseBranch: "release" });
       expect(STEWARD_PR_SKILL).toBe("march-steward:steward-pr");
-      expect(prompt).toContain("This spawn has no slice and no Legate, so nothing asks you to publish later.");
+      expect(prompt).toContain("No Legate follows this spawn, so nothing asks you to publish later.");
       expect(prompt).toContain("Original request:\nDo the work.");
       expect(prompt).toContain("Review first. Use the march-steward:steward-review skill.");
       expect(prompt).toContain("Otherwise publish now. Use the march-steward:steward-pr skill.");
@@ -198,6 +203,7 @@ describe("spawn-handoff", () => {
     it("tells the Steward to skip the report commands, and how to end the turn", () => {
       const prompt = buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone" });
       expect(prompt).toContain("Do not run `march steward report review` or `march steward report published`.");
+      expect(prompt).toContain("they record a result for a dispatch the Legate tracks, and this is not");
       expect(prompt).toContain("Do not end the turn on a `REVIEW:` line either.");
       expect(prompt).toContain("If the verdict is failed, do not commit or push.");
       expect(prompt).toContain("`NEED: review failed — <what must be corrected>`");
@@ -218,7 +224,41 @@ describe("spawn-handoff", () => {
       expect(sliced).toContain("Use the march-steward:steward-review skill now.");
       expect(sliced).toContain("Do not commit, push or open a pull request in this turn.");
       expect(sliced).not.toContain("steward-pr");
-      expect(sliced).not.toContain("no slice and no Legate");
+      expect(sliced).not.toContain("No Legate follows this spawn");
+    });
+  });
+
+  describe("the pull request base branch", () => {
+    it("keeps a plain name bare in both prompts", () => {
+      expect(buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone", baseBranch: " release " }))
+        .toContain("`gh pr create` and `--base release`");
+      expect(buildManagerPrompt({ operatorPrompt: "Do the work.", baseBranch: "release/2026.11" }))
+        .toContain("The pull request you are later asked to open targets `release/2026.11`.");
+    });
+
+    it("keeps a valid name outside ASCII, quoted as one shell argument", () => {
+      const standalone = buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone", baseBranch: "release/été" });
+      expect(standalone).toContain("The pull request targets `release/été`.");
+      expect(standalone).toContain("`gh pr create` and `--base 'release/été'`");
+      expect(buildManagerPrompt({ operatorPrompt: "Do the work.", baseBranch: "release/été" }))
+        .toContain("The pull request you are later asked to open targets `release/été` (pass `--base 'release/été'`).");
+    });
+
+    it("quotes shell and Markdown metacharacters that Git allows in a name", () => {
+      const prompt = buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone", baseBranch: "fix/$(id)'`x" });
+      // One single-quoted argument, with the quote escaped; the inline code fence outgrows the backtick.
+      expect(prompt).toContain("``--base 'fix/$(id)'\\''`x'``");
+      expect(prompt).toContain("The pull request targets ``fix/$(id)'`x``.");
+    });
+
+    it("refuses a name Git would refuse instead of dropping it", () => {
+      for (const baseBranch of ["bad name", "a..b", "-x", "main~1", "refs/heads/x.lock", "HEAD"]) {
+        expect(() => buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone", baseBranch }))
+          .toThrow("baseBranch must be a valid Git branch name");
+      }
+      // Blank is "not given", as before.
+      expect(buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone", baseBranch: "  " }))
+        .not.toContain("--base");
     });
   });
 

@@ -89,6 +89,7 @@ export function runSpawnInWorker(
         if (message.integrationOutcome) {
           reject(carry(new IntegrationOutcomeError(message.integrationOutcome, message.agentFailureReason).withDetails({
             ...(message.application && { application: message.application }),
+            ...(message.stewardKept && { stewardKept: true as const }),
           })));
         }
         else if (request.stewardDeadline) fail(carry(new Error(message.error)));
@@ -138,6 +139,7 @@ export async function runSpawnWorkerBody(data: SpawnWorkerData): Promise<void> {
       sliceId: request.sliceId,
       attemptId: request.attemptId,
       stewardDeadline: request.stewardDeadline,
+      legateTracked: request.legateTracked,
       toolchain: request.toolchain,
       artifactPaths: request.artifactPaths,
     });
