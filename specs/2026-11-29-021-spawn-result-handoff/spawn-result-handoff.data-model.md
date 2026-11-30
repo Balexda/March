@@ -130,7 +130,7 @@ Conditions decided before the mapping is consulted:
 |--------|-------|------------------------|
 | `LaunchFailure` | Hatchery, shared with the legate and Herald | Gains the class `result_missing`, default retry `auto`, and the six `result_*` reasons. Under `extraction_rejected` its `reason` also takes the five `patch_*` reasons. |
 | `ExtractionResult` | Feature 5, stored by Brood | Shape unchanged. Its free-text failure reason, which is `patch_extraction_failed` for every rejection today, also takes `patch_missing`, `patch_empty`, `patch_not_regular_file`, `patch_oversized`, `patch_mismatch`. Written only when `outcome` is `patch_produced`. |
-| `SpawnPatch` | Feature 5 | Unchanged. Its digest, computed by Hatchery, stays the one downstream steps use. |
+| `SpawnPatch` | Feature 5 | Shape unchanged. Brood's bound on `patchText` rises from 1 MiB to 16 MiB in UTF-8 (spec FR-024). Its digest, computed by Hatchery, stays the one downstream steps use. |
 | `SpawnOutputEnvelope` | Feature 5 | Transcript and diagnostics only. It is not the source of a patch. |
 
 ## Relationships

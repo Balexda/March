@@ -129,6 +129,28 @@ interface WorkerResult {
 
 The extraction result keeps its shape. It is written only when the outcome is `patch_produced`. A decline or an agent failure writes none, as today.
 
+### Brood patch text bound
+
+| Aspect | Contract |
+|--------|----------|
+| Purpose | Let Brood hold any patch the retrieval accepts, so one bound applies from the worker to the registry (spec FR-024). |
+| Provider | Brood, from User Story 2. |
+| Consumers | Any producer that sends an extraction result to Brood, the teardown archive, and every reader that shares Brood's check. |
+
+| Aspect | Today | From User Story 2 |
+|--------|-------|-------------------|
+| Bound on `patch.patchText` | 1 MiB in UTF-8 | 16 MiB in UTF-8 |
+| Request body limit on the routes that accept an extraction result | The server default of 1 MiB | Large enough that a result within the bound is never refused for its size before the check runs |
+| Where the bound applies | A request that registers or updates a session, a read of a stored row, the teardown archive | Unchanged |
+| A patch text over the bound | The request is refused as an invalid extraction result. A stored row reads as having no extraction result. | Unchanged |
+| Record shape, routes and archive sources | — | Unchanged |
+
+The retrieval bound and Brood's bound are the same number on two forms of the patch. Retrieval measures the file's bytes, and Brood measures the stored text in UTF-8. The two agree for a patch that is valid UTF-8. A patch that is not can be larger as text, and Brood refuses it when it exceeds the bound.
+
+```json
+{ "error": "invalid extractionResult." }
+```
+
 ### Container exit code
 
 | Value | Meaning | Status in this feature |
@@ -179,7 +201,7 @@ Any dashboard panel that breaks spawns down by failure class gains `result_missi
 | Hatchery ↔ stopped container | Hatchery reads | Bounded copy of regular files after the wait | Absence and bad content give `result_missing`. A runtime failure gives `docker_error`. |
 | Hatchery ↔ legate and Herald | Hatchery reports | Launch failure with the shared class list | An older legate keeps retrying as an unclassified failure, and an older Herald rejects the escalation event. The three are upgraded together. |
 | Feature 7 ↔ Feature 5 | Patch flows downstream | Retrieved patch bytes, then Feature 5 validation and recording | A failed check gives `extraction_rejected` and a failed extraction result. |
-| Hatchery ↔ Brood | No new traffic | The archive keeps sourcing the extraction result from the registry. No archive path is added, which meets the lifecycle-teardown rule that a new output path must update the archive contract. | None added. |
+| Hatchery ↔ Brood | No new traffic | The archive keeps sourcing the extraction result from the registry. No archive path is added, which meets the lifecycle-teardown rule that a new output path must update the archive contract. Brood's bound on the patch text rises to 16 MiB (spec FR-024). | None added. A patch text over the bound is refused as today. |
 | Hatchery ↔ telemetry | Hatchery emits | Attributes and reasons from fixed sets | A missing attribute is a defect in the same change. |
 | Legacy dispatch command ↔ container | Command reads | Exit code and transcript, unchanged | Unchanged. |
 | Feature 7 ↔ Feature 4 | Constraint on Feature 4 | Feature 4's open question about writable paths under a read-only root must not be answered by backing the workspace or the result location with a memory filesystem. | A result on a memory filesystem cannot be read after the container stops, and every spawn reads as `result_missing`. |
@@ -200,6 +222,6 @@ Documents that change with the code, and documents that do not:
 |----------|--------|
 | `docs/subsystems/spawn/contract.md` | The handoff payload, the statement that the entrypoint reports its outcome on standard output, the exit-code statements, the result location's path, and the error-mode rows for output parsing and validation. |
 | `docs/subsystems/hatchery/contract.md` | The launch-failure class list, the classification rule that names exit 3 and the no-commit sentence, and the unstated mapping for exit 4. |
-| `docs/subsystems/brood/contract.md` | None. |
+| `docs/subsystems/brood/contract.md` | The bound it states for `patchText`, from 1 MiB to 16 MiB in UTF-8 (spec FR-024). Nothing else. |
 | `specs/2026-05-12-004-spawn-sandbox-security/spawn-sandbox-security.contracts.md` | Its handoff sentence is corrected in the change that adds this spec. |
 | `specs/2026-05-21-005-spawn-output-extraction/` | A dated clarification and the closing of its User Story 2 slice, in the change that adds this spec. |

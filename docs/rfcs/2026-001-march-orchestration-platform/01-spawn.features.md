@@ -78,8 +78,8 @@ kind: backend
 **User-Facing Value**: The operator gets a spawn whose ending is classified from what the worker reported. A decline is held until its inputs change, a real failure is retried, and a worker that never finished is told apart from both. Nothing March classifies or applies is parsed out of text the agent controls.
 
 **Scope Boundaries**:
-- Includes: Typed worker result with a closed outcome set, the agent's own exit code and a stopped-by-signal flag; patch handed off as a file beside the result; retrieval from the stopped container with size, time and file-type bounds; launch-failure classification from the outcome, with a distinct class for an absent or unusable result; the retrieved result kept with the spawn's evidence. This feature realizes the retrieval from the stopped container that Feature 5 names and produces the patch Feature 5 validates.
-- Excludes: Changes to Feature 5's extraction result or to Brood's teardown archive, deriving the result on the trusted side, changes to the container's exit codes, the legacy dispatch command's handling of the result, one event schema across backends (#137), any network callback from the worker
+- Includes: Typed worker result with a closed outcome set, the agent's own exit code and a stopped-by-signal flag; patch handed off as a file beside the result; retrieval from the stopped container with size, time and file-type bounds; launch-failure classification from the outcome, with a distinct class for an absent or unusable result; the retrieved result kept with the spawn's evidence; one 16 MiB bound on the patch from retrieval to Brood's registry, which raises Brood's bound on a stored patch from 1 MiB. This feature realizes the retrieval from the stopped container that Feature 5 names and produces the patch Feature 5 validates.
+- Excludes: Changes to the shape of Feature 5's extraction result or to Brood's teardown archive, deriving the result on the trusted side, changes to the container's exit codes, the legacy dispatch command's handling of the result, one event schema across backends (#137), any network callback from the worker
 
 ## Dependency Order
 

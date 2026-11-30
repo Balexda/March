@@ -24,7 +24,8 @@
 - The container's exit code keeps today's values and becomes evidence only. In-container telemetry and the legacy dispatch command still read it.
 - Feature 5's extraction result and patch records keep their shape and are still written only when a worker produced a patch. Brood's teardown archive is unchanged.
 - Feature 5's unbuilt User Story 2 slice is closed by supersession in the same change that adds this spec. Its envelope-parsing premise was retired by commit-based capture, and what remained of it is owned here.
-- The bound on a patch's size at retrieval is 16 MiB, decided by the operator on 2026-11-29 (SD-001, resolved). It equals the buffer the transcript read uses today, so no patch the live path accepts today is newly rejected. Brood's 1 MiB limit on a stored patch belongs to Brood's registry. It is not on the spawn path and is not changed here.
+- The bound on a patch's size at retrieval is 16 MiB, decided by the operator on 2026-11-29 (SD-001, resolved). It equals the buffer the transcript read uses today, so no patch the live path accepts today is newly rejected.
+- Brood's bound on a stored patch rises from 1 MiB to the same 16 MiB, decided by the operator on 2026-11-29 (FR-024). The 1 MiB bound sits on Brood's registry API. The handoff reads the extraction result from Hatchery's own spawn record, which applies no size limit, and nothing on the live spawn path sends an extraction result to Brood today. So the old bound never blocked a spawn, and raising it changes no live spawn. It removes the mismatch for the first producer that sends one.
 - No engraved decisions, invariants or principles exist at the user or repo level, and no project level is in play.
 
 ## Artifact Hierarchy
@@ -50,7 +51,7 @@ As an operator who relies on the legate, I want Hatchery to classify how a worke
 3. **Given** an agent that exits with code 3 of its own accord, **When** its container stops, **Then** the worker result states `agent_failed` with agent exit code 3 and Hatchery reports `worker_exit` with retry `auto`.
 4. **Given** an agent that left changes the scaffold could not commit, **When** its container stops, **Then** the worker result states `uncommitted_changes` and Hatchery reports `worker_exit` with retry `auto`.
 5. **Given** a worker that receives a graceful stop while the agent runs, **When** its container stops, **Then** the worker result states `agent_failed` with the stopped-by-signal flag set, Hatchery reports `worker_exit` unless the agent CLI reported a failure of its own first (scenario 8), and no patch is handed off.
-6. **Given** a container killed before the scaffold finished, with nothing written to the result location by the agent, **When** Hatchery retrieves the result, **Then** it finds none and reports `result_missing` with retry `auto` and reason `result_absent`, and the spawn's trace shows an errored span with that class.
+6. **Given** a container killed before the scaffold finished, with nothing written to the result location by the agent and no failure reported by the agent CLI, **When** Hatchery retrieves the result, **Then** it finds none and reports `result_missing` with retry `auto` and reason `result_absent`, and the spawn's trace shows an errored span with that class.
 7. **Given** a result that is malformed, of an unknown version, over the size bound, not a regular file, or self-contradictory, **When** Hatchery retrieves it, **Then** it reports `result_missing` with the matching reason and reads no more than the bound.
 8. **Given** a transcript in which the agent CLI reports a failure of its own, such as an authentication failure or a rate limit, **When** a worker result also exists, **Then** the class that failure has today is reported, whatever the worker result states. This holds over every ending in scenarios 1 to 7, including a result that is absent or unusable.
 9. **Given** a transcript that contains the old no-commit sentence on a line by itself and a worker result that states `agent_failed`, **When** Hatchery classifies the spawn, **Then** the class follows the worker result.
@@ -62,7 +63,7 @@ As an operator and security reviewer, I want the worker's patch to arrive as a f
 
 **Why this priority** — The patch is the one thing a spawn exists to deliver, and today it is an encoded line in the same stream as the agent's own output. Moving it completes the handoff the RFC describes and removes the last control data from the transcript.
 
-**Independent Test** — Run a worker that commits a change through the real scaffold and the real retrieval on both runtimes. Check that the applied patch is byte-identical to the worker's diff, that the saved transcript holds no patch, and that each tampered or missing patch case is rejected.
+**Independent Test** — Run a worker that commits a change through the real scaffold and the real retrieval on both runtimes. Check that the applied patch is byte-identical to the worker's diff, that the saved transcript holds no patch, and that each tampered or missing patch case is rejected. Send Brood one extraction result whose patch text is between 1 MiB and 16 MiB and one whose patch text is over 16 MiB, and check that the first is stored and returned and the second is refused.
 
 **Acceptance Scenarios**
 
@@ -72,6 +73,7 @@ As an operator and security reviewer, I want the worker's patch to arrive as a f
 4. **Given** a transcript that contains a line shaped like the old patch marker, **When** Hatchery handles the spawn, **Then** the line has no effect and no patch is taken from the transcript.
 5. **Given** any spawn after this story, **When** its transcript is saved, **Then** the saved transcript contains no encoded copy of the patch.
 6. **Given** a transcript in which the agent CLI reports an authentication failure, a rate limit or token usage, **When** Hatchery handles the spawn, **Then** each is detected as it is today.
+7. **Given** an extraction result whose patch text is larger than 1 MiB and no larger than 16 MiB, **When** it is sent to Brood's registry, read back from it, or archived at teardown, **Then** Brood accepts, returns and archives it as it does a smaller one. A patch text over 16 MiB is refused, as one over 1 MiB is today.
 
 ### User Story 3: Keep the Worker Result with the Spawn Evidence (Priority: P2)
 
@@ -100,6 +102,8 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 - A container created by an earlier Hatchery build, such as one parked before the upgrade, holds no worker result. It reads as `result_missing`, and its transcript is not consulted for a verdict.
 - A legate or Herald older than Hatchery receives the new class. The legate keeps retrying the slice as an unclassified failure, and Herald rejects the escalation event. This is why the three are upgraded together.
 - Hatchery restarts while a spawn runs. The job is lost as it is today and nothing is retrieved.
+- A patch within the 16 MiB bound on its bytes is not valid UTF-8. Each invalid byte becomes a longer replacement character in the text an extraction result stores, so that text can exceed 16 MiB. Brood refuses such a result as over its bound.
+- Brood is rolled back to a build from before this change while its registry holds a patch text over 1 MiB. The older build reads that row as having no extraction result, and the teardown archive carries its existing warning that the result is unavailable.
 
 ## Dependency Order
 <!-- audience: builder+ai-input; mode: reference; length: tables only; diagram: optional; examples: discouraged -->
@@ -121,8 +125,8 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 - **FR-004** (US1) — Hatchery treats every field of the worker result as untrusted. It bounds the size and nesting depth of the result and the time retrieval may take, rejects anything at the location that is not a regular file, never follows a link, and rejects an unknown version and a result whose fields contradict each other.
 - **FR-005** (US1) — Hatchery derives the launch-failure class from the outcome through one mapping, which is the only place a class is derived from a worker result: `no_changes` gives `agent_declined` with retry `until_input_changes`, and `uncommitted_changes` and `agent_failed` give `worker_exit` with retry `auto`. Every other class keeps its current trigger and retry policy.
 - **FR-006** (US1) — A worker result that is absent or unusable is reported as the new class `result_missing` with retry `auto`. It is never folded into `agent_declined`, `worker_exit` or `extraction_rejected`. Its reason is one of a fixed set: `result_absent`, `result_malformed`, `result_unsupported_version`, `result_oversized`, `result_not_regular_file`, `result_inconsistent`.
-- **FR-007** (US1) — A failure the agent CLI reports in its own events in the transcript, such as an authentication failure, a rate limit or a failed turn, keeps the class it has today and takes precedence over the mapping. A wait timeout keeps `timeout`. A container runtime failure during retrieval, other than absence, is `docker_error`. The order is: wait timeout, then the agent CLI's own failure, then `docker_error`, then the mapping.
-- **FR-008** (US1) — A worker stopped gracefully while the agent runs writes a result that states `agent_failed` with the stopped-by-signal flag, and never hands off a patch. A worker killed before the scaffold finishes leaves no result from the scaffold and is reported as `result_missing`. The one exception is a result the agent itself wrote to the location before the kill, which is read as any untrusted result and bounded by FR-011.
+- **FR-007** (US1) — A failure the agent CLI reports in its own events in the transcript, such as an authentication failure, a rate limit or a failed turn, keeps the class it has today and takes precedence over the mapping. A wait timeout keeps `timeout`. A container runtime failure during retrieval, other than absence, is `docker_error`. The order is: wait timeout, then the agent CLI's own failure, then `docker_error`, then the mapping. Every class this spec states for a worker ending, in its scenarios, its edge cases, FR-006 and FR-008, is the class when no earlier condition in this order decided it.
+- **FR-008** (US1) — A worker stopped gracefully while the agent runs writes a result that states `agent_failed` with the stopped-by-signal flag, and never hands off a patch. A worker killed before the scaffold finishes leaves no result from the scaffold and, when no earlier condition in FR-007's order decided the class, is reported as `result_missing`. The one exception is a result the agent itself wrote to the location before the kill, which is read as any untrusted result and bounded by FR-011.
 - **FR-009** (US1) — The container's exit code keeps today's values. It is evidence only and never decides the class when a usable worker result exists.
 - **FR-010** (US1) — From this story on, Hatchery reads no verdict from the transcript. Text in the transcript cannot change the class, apart from the agent CLI's own events named in FR-007 and, until User Story 2, the patch marker line. The worker may still print notes for a human reader, and none of them is a contract.
 - **FR-011** (US1) — No claim in a worker result lets a worker cause anything it cannot cause today. A forged `no_changes` holds the slice as a forged decline does today, and a forged patch passes the same checks as an honest one. Size and digest are integrity checks, not trust controls.
@@ -137,7 +141,8 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 - **FR-020** (US3) — For every spawn whose result was retrieved, Hatchery saves the worker result with the spawn's evidence. When retrieval did not succeed, it saves a bounded diagnostic with the retrieval status and the container's exit code. Retrieval copies and leaves the result location intact.
 - **FR-021** (US3) — The feature adds no path to Brood's teardown archive. The archive keeps its current source, the extraction result held in the registry.
 - **FR-022** (US1, US2) — The legacy `march spawn dispatch` command keeps its exit status and its echo of the transcript.
-- **FR-023** (US1, US2) — The Spawn and Hatchery subsystem contracts change in the same change as the behavior they describe: the handoff payload, the exit-code statements, the error modes and the launch-failure class list.
+- **FR-023** (US1, US2) — The Spawn and Hatchery subsystem contracts change in the same change as the behavior they describe: the handoff payload, the exit-code statements, the error modes and the launch-failure class list. Brood's subsystem contract changes with FR-024, in the bound it states for the patch text.
+- **FR-024** (US2) — Brood's bound on the patch text of an extraction result rises from 1 MiB to 16 MiB, the value in FR-015, measured in UTF-8 as it is today. The one bound applies wherever Brood's check is used: on a request that registers or updates a session, on a read of a stored row, at the teardown archive, and in every other reader that shares the check. The request body limit on the routes that accept an extraction result rises with it, so a result within the bound is never refused for its size before the check runs. A patch text over the bound is refused as it is today. Nothing else in Brood changes.
 
 ### Key Entities
 
@@ -146,7 +151,7 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 - **Result retrieval** — Hatchery's own record of what it found at the result location and when.
 - **Outcome-to-class mapping** — The single table that turns an outcome or a retrieval status into a launch-failure class and retry policy.
 - **Launch failure** — The existing structured failure the legate acts on. It gains the class `result_missing`.
-- **Extraction result** — The existing Feature 5 record of a validated or rejected patch. Its shape does not change.
+- **Extraction result** — The existing Feature 5 record of a validated or rejected patch. Its shape does not change. Brood's bound on its patch text rises to 16 MiB.
 
 ## Assumptions
 <!-- audience: reviewer; mode: reference; length: tables only; diagram: optional; examples: discouraged -->
@@ -155,7 +160,8 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 - The base and head commits in a worker result are local to the container, because the scaffold creates its own base commit. Hatchery cannot compare them with a commit it knows, so they serve self-consistency checks and diagnosis only. They are never copied into a launch failure's evidence, whose base commit stays the host commit the worker's snapshot was taken from.
 - Nothing outside March's own code reads the patch marker or the no-commit sentence, so removing them breaks no outside consumer.
 - A spawn that reached container stop without a wait timeout still has its container when Hatchery retrieves, because removal and parking happen after retrieval.
-- Feature 5's extraction result carries its failure reason as free text, so the reasons in FR-016 need no change to Brood.
+- Feature 5's extraction result carries its failure reason as free text, so the reasons in FR-016 need no change to the shape of Brood's record.
+- Brood's bound on a stored patch guards its registry against an oversized row and an oversized request. 16 MiB still does both: it is a fixed bound, and Brood's API is published only on localhost and on the stack's own network.
 - The stories can be tested against a real container runtime with the same disposable-runtime approach the decline fix used. A standing real-runtime test lane is separate work.
 - [Critical Assumption] The stories of this spec are built by spawn workers that run on the path the feature changes. A story that merges broken, once deployed, turns every spawn into `result_missing`, including the spawn that would fix it. Rolling Hatchery back to the previous build restores the previous handoff.
 
@@ -171,7 +177,7 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 
 **Question:** What is the bound on a patch's actual size at retrieval? The choice was between 1 MiB, which matches the limit Brood's registry applies to a stored patch, and a bound near today's effective ceiling of about 12 MiB, which is set by the transcript read buffer.
 
-**Answer:** Resolved 2026-11-29 by the operator: 16 MiB. Larger patches must stay allowed. Patches over 1 MiB succeed on the live path today, and the lower bound would have newly rejected them. 16 MiB is the size of the transcript read buffer, so every patch that fits today still fits. FR-015 carries the value.
+**Answer:** Resolved 2026-11-29 by the operator: 16 MiB. Larger patches must stay allowed. Patches over 1 MiB succeed on the live path today, and the lower bound would have newly rejected them. 16 MiB is the size of the transcript read buffer, so every patch that fits today still fits. FR-015 carries the value. The same day the operator decided that Brood's 1 MiB limit rises to the same value, so the two bounds no longer differ. FR-024 carries that change.
 
 ## Out of Scope
 <!-- audience: reviewer; mode: reference; length: tables only; diagram: optional; examples: discouraged -->
@@ -180,7 +186,7 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 - Changing the container's exit code values now that the verdict has its own channel.
 - Making the legacy `march spawn dispatch` command retrieve and save the worker result.
 - Giving Brood's teardown archive a record for endings that produce no extraction result.
-- Raising Brood's 1 MiB limit on a stored patch. A patch between 1 MiB and this feature's 16 MiB bound is applied and published as it is today, and Brood's registry does not accept it as an extraction result.
+- Sending the extraction result from Hatchery to Brood's registry. Nothing on the live spawn path sends one today, and this feature adds no such traffic.
 - Rolling out Feature 4's read-only root and no-network settings.
 - A standing real-runtime Hatchery test lane, and saving the worker's standard error as its own artifact.
 - One event schema across agent backends (issue #137, "Unify spawn output format across backends via transformer layer"), and any change to how the agent CLI's own failure and token-usage events are read.
@@ -195,7 +201,8 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 - **SC-001** — A replay of the 2026-11-29 incident, a forge worker that declines, yields `agent_declined` with retry `until_input_changes` when no verdict text appears on any output stream, with the real scaffold in a real container.
 - **SC-002** — Each worker ending in the mapping yields exactly one class. An agent's own exit code of 3 or 4 never yields `agent_declined`.
 - **SC-003** — After User Story 2, no text an agent writes to its output changes the class or the applied patch, apart from the agent CLI's own failure events.
-- **SC-004** — A spawn whose scaffold never finished, and whose agent wrote no result of its own, is reported as `result_missing`, and telemetry tells it apart from a decline, a worker exit and a rejected patch.
+- **SC-004** — A spawn whose scaffold never finished, whose agent wrote no result of its own, and whose class no earlier condition in FR-007's order decided, is reported as `result_missing`, and telemetry tells it apart from a decline, a worker exit and a rejected patch.
 - **SC-005** — After User Story 2, the applied patch is byte-identical to the worker's diff and the saved transcript contains no patch.
 - **SC-006** — For every spawn that reached container stop without a wait timeout, the spawn's evidence holds either the worker result or a retrieval diagnostic.
 - **SC-007** — The Spawn and Hatchery contracts, Feature 4's handoff statement and Feature 5's records describe one handoff, and none states that a verdict or a patch is read from standard output.
+- **SC-008** — After User Story 2, one bound of 16 MiB applies to a patch from retrieval to Brood's registry. Brood stores and returns a patch text of any size up to that bound, and no check on that path refuses a patch for its size below it.
