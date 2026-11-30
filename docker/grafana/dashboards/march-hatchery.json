@@ -722,7 +722,7 @@
           "displayMode": "table",
           "placement": "right",
           "calcs": [
-            "sum"
+            "max"
           ]
         },
         "tooltip": {
@@ -736,7 +736,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (reason) (increase(march_hatchery_dispatches_total{outcome=\"failure\"}[$__rate_interval]))",
+          "expr": "sum by (reason) (increase(march_hatchery_dispatches_total{backend=~\"$backend\", task_type=~\"$task_type\", profile=~\"$profile\", outcome=\"failure\"}[$__rate_interval]))",
           "legendFormat": "{{reason}}"
         }
       ]

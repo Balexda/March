@@ -7,7 +7,7 @@
  * this pins the mapping where that lane skips (no daemon, no node:sqlite).
  */
 import { describe, expect, it } from "vitest";
-import { classifyLaunchThrow, HatcherySpawnError } from "./spawn-handoff.js";
+import { classifyLaunchThrow, HatcherySpawnError, integrationFailureReason, StewardApplyError } from "./spawn-handoff.js";
 import { integrationDiagnostic } from "./integration-outcome.js";
 import { HatcheryGitHubError } from "./github-read.js";
 import { BuildError } from "../spawn/snapshot-build.js";
@@ -42,6 +42,27 @@ describe("classifyLaunchThrow", () => {
   it("is `other` for an unknown error before the patch, and leaves later stages to the integration reason", () => {
     expect(classifyLaunchThrow(new Error("?"), "image_build")).toMatchObject({ class: "other" });
     expect(classifyLaunchThrow(new Error("?"), "patch_extract")).toBeUndefined();
+  });
+});
+
+describe("integrationFailureReason", () => {
+  const applyError = new StewardApplyError({ spawnId: "s", status: "failed", touchedPaths: [], diagnostic: "integration_target_unavailable" }, false);
+
+  it("is spawn_failed before the worker produced a patch, even for a Steward-target check while pinning the base", () => {
+    expect(integrationFailureReason(new BuildError("x"), "image_build", false)).toBe("spawn_failed");
+    expect(integrationFailureReason(applyError, "pin_base", false)).toBe("spawn_failed");
+  });
+
+  it("is patch_conflict for an apply failure, handoff_failed for the send, extraction_rejected for a missing or refused patch", () => {
+    expect(integrationFailureReason(applyError, "patch_apply", false)).toBe("patch_conflict");
+    expect(integrationFailureReason(new Error("?"), "steward_send", false)).toBe("handoff_failed");
+    expect(integrationFailureReason(new HatcherySpawnError("Spawn produced no committed patch"), "patch_extract", false))
+      .toBe("extraction_rejected");
+  });
+
+  it("is timeout whenever the deadline expired", () => {
+    expect(integrationFailureReason(applyError, "patch_apply", true)).toBe("timeout");
+    expect(integrationFailureReason(new Error("?"), "container_run", true)).toBe("timeout");
   });
 });
 
