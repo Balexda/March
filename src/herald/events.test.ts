@@ -3,6 +3,7 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  stewardAttemptSuperseded,
   emptyMultiProfileState,
   emptySystemState,
   entityRefOf,
@@ -126,7 +127,9 @@ describe("reduce / fold", () => {
 
     // A dispatch starts new work, so neither result describes it.
     for (const type of ["slice.dispatched", "slice.recovery.dispatched"]) {
-      const fresh = foldEvents([ev({ type, sliceId: "s1", branch: "smithy/forge/s1" })], structuredClone(state));
+      // Recovery only follows an escalation (#774).
+      const lead = type === "slice.recovery.dispatched" ? [ev({ type: "slice.escalated", sliceId: "s1", reason: "hatchery_dispatch_failed" })] : [];
+      const fresh = foldEvents([...lead, ev({ type, sliceId: "s1", branch: "smithy/forge/s1" })], structuredClone(state));
       expect(fresh.slices.s1.stewardReview).toBeUndefined();
       expect(fresh.slices.s1.stewardPublished).toBeUndefined();
     }
@@ -185,7 +188,9 @@ describe("reduce / fold", () => {
 
     // Recovery clears the results but the old attempt id is still the slice's:
     // a late report that names it, or names none, must not put them back.
+    // Recovery only re-dispatches an escalated slice.
     const gap = foldEvents([
+      ev({ type: "slice.escalated", sliceId: "s1", reason: "hatchery_dispatch_failed" }),
       ev({ type: "slice.recovery.dispatched", sliceId: "s1" }),
       ev({ ...review, attemptId: "a1" }),
       ev({ ...published, attemptId: "a1" }),
@@ -211,6 +216,34 @@ describe("reduce / fold", () => {
     ], structuredClone(gap));
     expect(adopted.slices.s1).not.toHaveProperty("awaitingDispatch");
     expect(adopted.slices.s1.stewardReview?.verdict).toBe("passed");
+  });
+
+  it("ignores a slice.recovery.dispatched sequenced after the dispatch it announced (#774)", () => {
+    seq = 0;
+    const deadline = "2026-05-20T01:00:00.000Z";
+    const review = { type: "slice.steward.review", sliceId: "s1", verdict: "passed" };
+    // The live order: escalated, then the re-dispatch's slice.dispatched, then the
+    // recovery event the loop sent first.
+    const folded = foldEvents([
+      ev({ type: "slice.dispatched", sliceId: "s1", jobId: "a1", attemptId: "a1", stewardDeadline: deadline }),
+      ev({ type: "slice.escalated", sliceId: "s1", reason: "hatchery_dispatch_failed" }),
+      ev({ type: "slice.dispatched", sliceId: "s1", jobId: "a2", attemptId: "a2", stewardDeadline: deadline }),
+      ev({ type: "retry.counted", key: "dispatch-recovery:s1", count: 17 }),
+      ev({ type: "slice.recovery.dispatched", sliceId: "s1" }),
+      ev({ type: "slice.stage.changed", sliceId: "s1", stage: "implementing", attemptId: "a2" }),
+      ev({ ...review, attemptId: "a2" }),
+    ]);
+    expect(folded.slices.s1).not.toHaveProperty("awaitingDispatch");
+    expect(folded.slices.s1).toMatchObject({ attemptId: "a2", stage: "implementing" });
+    expect(stewardAttemptSuperseded(folded.slices.s1, "a2")).toBe(false);
+    expect(folded.slices.s1.stewardReview?.verdict).toBe("passed");
+
+    // Even after the Steward reported, a late twin drops nothing.
+    const late = foldEvents([
+      ev({ type: "slice.recovery.dispatched", sliceId: "s1" }),
+    ], structuredClone(folded));
+    expect(late.slices.s1.stewardReview?.verdict).toBe("passed");
+    expect(late.slices.s1).not.toHaveProperty("awaitingDispatch");
   });
 
   it("ignores a typed Steward result from a superseded dispatch attempt", () => {
@@ -273,7 +306,8 @@ describe("reduce / fold", () => {
       { type: "slice.dispatched", sliceId: "s1", jobId: "job-9" },
       { type: "slice.recovery.dispatched", sliceId: "s1" },
     ]) {
-      const fresh = foldEvents([ev(next)], structuredClone(state));
+      const lead = next.type === "slice.recovery.dispatched" ? [ev({ type: "slice.escalated", sliceId: "s1", reason: "hatchery_dispatch_failed" })] : [];
+      const fresh = foldEvents([...lead, ev(next)], structuredClone(state));
       expect(fresh.slices.s1.stewardReview).toBeUndefined();
       expect(fresh.slices.s1.stewardPublished).toBeUndefined();
       expect(fresh.slices.s1.implementingAt).toBeUndefined();
@@ -300,7 +334,8 @@ describe("reduce / fold", () => {
     expect(stale.slices.s1.implementingAt).toBe("2026-05-20T00:00:04Z");
 
     for (const type of ["slice.dispatched", "slice.recovery.dispatched"]) {
-      const fresh = foldEvents([ev({ type, sliceId: "s1", branch: "smithy/forge/s1" })], structuredClone(again));
+      const lead = type === "slice.recovery.dispatched" ? [ev({ type: "slice.escalated", sliceId: "s1", reason: "hatchery_dispatch_failed" })] : [];
+      const fresh = foldEvents([...lead, ev({ type, sliceId: "s1", branch: "smithy/forge/s1" })], structuredClone(again));
       expect(fresh.slices.s1.implementingAt).toBeUndefined();
     }
   });

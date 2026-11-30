@@ -101,6 +101,13 @@ dispatch that recovery replaced. The next `slice.dispatched`, a
 `slice.steward.attached` or a `steward.relaunched` clears the mark. The fold ignores such a result on
 replay too.
 
+Recovery only re-dispatches an escalated slice. A `slice.recovery.dispatched`
+that finds the slice no longer escalated, with a job recorded, arrived after the
+`slice.dispatched` it announced, and the fold ignores it (#774): applying it
+would leave `awaitingDispatch` set for good. The Legate also sends each
+profile's transition events one at a time, in the order the loop emits them, so
+Herald sequences them in that order.
+
 `POST /steward-report/published` returns 409, and appends nothing, when the
 pull request's address is not in the profile's repository: the `origin` remote
 of the registered profile's checkout (`src/shared/github-remote.ts`, the rule
