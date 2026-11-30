@@ -12,9 +12,11 @@ import os from "node:os";
 import path from "node:path";
 import type { Span } from "@opentelemetry/sdk-trace-base";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readSpawnRecordExtractionResult } from "../brood/spawn-record.js";
 import { getActiveOtel, initOtel } from "../observability/otel.js";
-import { codexBackend, PATCH_SENTINEL } from "../spawn/backends.js";
-import { readSpawnWorkerResult } from "../spawn/container-launch.js";
+import { codexBackend } from "../spawn/backends.js";
+import { MAX_PATCH_TEXT_BYTES } from "../shared/patch-limit.js";
+import { readSpawnWorkerPatch, readSpawnWorkerResult } from "../spawn/container-launch.js";
 import { WORKER_RESULT_DIR } from "../spawn/worker-result.js";
 import { canRunSpawnScaffold, installFakeDocker, type FakeDocker } from "../testing/fake-docker.js";
 
@@ -156,6 +158,8 @@ afterEach(() => {
   fs.rmSync(home, { recursive: true, force: true });
 });
 
+const PATCH_SENTINEL = "__MARCH_PATCH_B64__";
+
 describe.skipIf(!canRunSpawnScaffold).each([
   { label: "bare entrypoint", telemetry: false },
   { label: "telemetry-wrapped entrypoint", telemetry: true },
@@ -280,35 +284,46 @@ describe.skipIf(!canRunSpawnScaffold).each([
     }
   });
 
-  it.each(["", "corrupt"])("rejects a missing or corrupt marker while recording the scaffold metadata (%s)", async (replacement) => {
-    // Capture the real scaffold's marker before replacing only the transcript.
-    useAgent("echo change > change.txt; git add change.txt; git commit -qm change", [
-      'cp "$root/stdout" "$root/original"',
-      replacement ? `echo '${PATCH_SENTINEL}:Y29ycnVwdA==' > "$root/stdout"` : ': > "$root/stdout"',
-    ].join("\n"));
+  const patchFile = `"$root${WORKER_RESULT_DIR}/patch.diff"`;
+  const resultJson = `"$root${WORKER_RESULT_DIR}/result.json"`;
+  const refreshMetadata = [
+    `size=$(wc -c < ${patchFile}); hash=$(sha256sum < ${patchFile} | cut -d ' ' -f 1)`,
+    `sed -i 's/"byteLength":[0-9]*/"byteLength":'$size'/; s/"sha256":"[^"]*"/"sha256":"'$hash'"/' ${resultJson}`,
+  ].join("\n");
+  it.each([
+    ["patch_missing", `rm ${patchFile}; echo '__MARCH_PATCH_B64__:Y29ycnVwdA==' > "$root/stdout"`],
+    ["patch_empty", `: > ${patchFile}`],
+    ["patch_not_regular_file", `mv ${patchFile} "$root/saved"; ln -s "$root/saved" ${patchFile}`],
+    ["patch_not_regular_file", `rm ${patchFile}; mkdir ${patchFile}`],
+    ["patch_oversized", `truncate -s 16777217 ${patchFile}`],
+    ["patch_mismatch", `printf x >> ${patchFile}`],
+    ["patch_mismatch", `sed -i 's/"sha256":"[^"]*"/"sha256":"${"0".repeat(64)}"/' ${resultJson}`],
+    ["patch_not_utf8", `printf '\\377' >> ${patchFile}\n${refreshMetadata}`],
+    ["patch_extraction_failed", ""],
+  ])("records %s for a rejected worker patch (%s)", async (reason, afterStop) => {
+    useAgent(reason === "patch_extraction_failed"
+      ? "ln -s ../outside escape; git add escape; git commit -qm change"
+      : "echo change > change.txt; git add change.txt; git commit -qm change", afterStop);
     const created = spans();
-    expect(launchFailureOf(await spawnFailure())).toMatchObject({ class: "extraction_rejected", retry: "auto" });
-    const logs = fs.readFileSync(path.join(docker!.root, "original"), "utf8");
-    const bytes = Buffer.from(logs.split(`${PATCH_SENTINEL}:`)[1]!.trim(), "base64");
+    expect(launchFailureOf(await spawnFailure())).toMatchObject({ class: "extraction_rejected", retry: "auto", reason });
     const [spawnId] = fs.readdirSync(path.join(home, ".march", "logs", "hatchery-spawns"));
-    const metadataPath = path.join(home, ".march", "logs", "hatchery-spawns", spawnId, "metadata.json");
-    expect(JSON.parse(fs.readFileSync(metadataPath, "utf8")).workerPatch).toEqual({
-      byteLength: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
+    expect(readSpawnRecordExtractionResult(spawnId, home)).toMatchObject({
+      status: "failed", failureReason: reason,
     });
     if (telemetry) {
       const root = created.find((span) => span.name === "hatchery.spawn")!;
       expect(root.attributes).toMatchObject({
         "march.spawn_outcome": "patch_produced", "march.failure_class": "extraction_rejected",
-        "march.retry_policy": "auto", "march.failure_stage": "patch_extract",
+        "march.retry_policy": "auto", "march.failure_stage": "patch_extract", "march.failure_reason": reason,
       });
       expect(root.status.code).toBe(2);
     }
   });
 
-  it("applies the scaffold marker when a valid patch result disagrees with the container exit status and digest", async () => {
-    useAgent("echo change > change.txt; git add change.txt; git commit -qm change", [
+  it("applies the exact scaffold file despite a transcript marker and a different exit status", async () => {
+    useAgent("echo change > change.txt; mkdir dir; ln -s ../change.txt dir/link; git add -A; git commit -qm change", [
       'echo 3 > "$root/exit-code"',
-      `sed -i 's/"sha256":"[^"]*"/"sha256":"${"0".repeat(64)}"/' "$root${WORKER_RESULT_DIR}/result.json"`,
+      "echo '__MARCH_PATCH_B64__:Y29ycnVwdA==' > \"$root/stdout\"",
     ].join("\n"));
     const repo = path.join(home, "repo");
     steward.path = path.join(home, "steward");
@@ -322,7 +337,14 @@ describe.skipIf(!canRunSpawnScaffold).each([
     expect(result.exitCode).toBe(3);
     expect(result.application.status).toBe("applied");
     expect(fs.readFileSync(path.join(steward.path, "change.txt"), "utf8")).toBe("change\n");
-    expect(JSON.parse(fs.readFileSync(result.artifacts.metadataPath, "utf8")).workerPatch.sha256).toBe("0".repeat(64));
+    expect(fs.readlinkSync(path.join(steward.path, "dir/link"))).toBe("../change.txt");
+    const bytes = fs.readFileSync(path.join(docker!.root, WORKER_RESULT_DIR, "patch.diff"));
+    expect(fs.readFileSync(result.artifacts.patchPath)).toEqual(bytes);
+    expect(readSpawnRecordExtractionResult(result.spawnId, home)).toMatchObject({
+      status: "succeeded", patch: { patchText: bytes.toString("utf8") },
+    });
+    expect(JSON.parse(fs.readFileSync(result.artifacts.metadataPath, "utf8")).workerPatch.sha256)
+      .toBe(createHash("sha256").update(bytes).digest("hex"));
     if (telemetry) {
       expect(created.find((span) => span.name === "hatchery.spawn")!.attributes["march.spawn_outcome"]).toBe("patch_produced");
     }
@@ -354,6 +376,17 @@ describe.skipIf(!canRunSpawnScaffold).each([
   ])("reports $failure when the runtime archive command fails", async ({ command, failure }) => {
     useAgent(command, `printf '#!/bin/sh\\nexit 5\\n' > "$root/bin/tar"; chmod +x "$root/bin/tar"`);
     expect(launchFailureOf(await spawnFailure())).toEqual({ class: failure, retry: "auto", reason: failure });
+  });
+
+  it("copies a stopped-container patch at the exact size limit", async () => {
+    useAgent(DECLINING_AGENT);
+    fs.writeFileSync(path.join(docker!.root, "waited"), "");
+    const dir = path.join(docker!.root, WORKER_RESULT_DIR);
+    fs.mkdirSync(dir);
+    const bytes = Buffer.alloc(MAX_PATCH_TEXT_BYTES, "x");
+    fs.writeFileSync(path.join(dir, "patch.diff"), bytes);
+    const entry = await readSpawnWorkerPatch("fake-container");
+    expect(entry.kind === "entry" && entry.bytes?.equals(bytes)).toBe(true);
   });
 
   it("kills a hung result copy at the retrieval deadline", async () => {

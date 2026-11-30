@@ -39,7 +39,7 @@
 
 ### Feature 4: Spawn Sandbox Security
 
-**Description**: Evaluate and mitigate the known attack surfaces enumerated in Appendix A of the RFC. Ensure that spawn containers enforce the security guarantees the system depends on: no network exfiltration, no host filesystem access, no concurrent extraction, and no secret leakage.
+**Description**: Evaluate and mitigate the known attack surfaces enumerated in Appendix A of the RFC. Ensure that spawn containers enforce the security guarantees the system depends on: no network exfiltration, no host filesystem access, no concurrent extraction, and no secret leakage. Keep the worker result directory writable on the container filesystem and readable after stop for the bounded handoff.
 
 **User-Facing Value**: The operator can trust that a spawn running an LLM in full-auto mode cannot cause damage beyond the sandbox. Verification commands confirm the sandbox posture.
 
@@ -49,12 +49,12 @@
 
 ### Feature 5: Spawn Output Extraction
 
-**Description**: After the LLM process fully terminates, a deterministic extraction process retrieves the structured JSON output from the stopped container, validates it, and parses the git patch payload.
+**Description**: After the LLM process fully terminates, a deterministic extraction process retrieves the typed worker result and its separate patch file from the stopped container. It validates the exact patch bytes against the declared size and digest, then checks UTF-8, diff structure, and repository-relative paths and links.
 
 **User-Facing Value**: The operator gets a validated, structured result from the spawn — including the code changes as a git patch — without needing to interact with the container directly.
 
 **Scope Boundaries**:
-- Includes: Sequential handoff enforcement (LLM stopped before extraction begins), JSON retrieval from stopped container (realized by Feature 7), JSON structure validation, git patch parsing, treating all spawn output as untrusted input (defense against A6: output manipulation)
+- Includes: Sequential handoff enforcement (LLM stopped before extraction begins), bounded result and patch file retrieval from the stopped container (realized by Feature 7), JSON structure validation, git patch parsing, treating all spawn output as untrusted input (defense against A6: output manipulation)
 - Excludes: Applying the patch to the worktree (Feature 6), streaming or real-time output observation (future capability)
 
 ### Feature 6: PR Integration

@@ -1,4 +1,11 @@
 export const WORKER_RESULT_DIR = "/march/.march-worker-result";
+export const WORKER_PATCH_NAME = "patch.diff";
+export const PATCH_FAILURE_REASONS = [
+  "patch_missing", "patch_empty", "patch_not_regular_file",
+  "patch_oversized", "patch_mismatch", "patch_not_utf8",
+] as const;
+export type PatchFailureReason = (typeof PATCH_FAILURE_REASONS)[number];
+
 export const WORKER_RESULT_MAX_BYTES = 64 * 1024;
 /** The retrieval deadline for every copy of one worker result. */
 export const WORKER_RESULT_TIMEOUT_MS = 15_000;

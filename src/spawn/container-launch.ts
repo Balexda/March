@@ -7,10 +7,12 @@ import {
   resolveCredentialMounts,
   type SpawnBackend,
 } from "./backends.js";
+import { MAX_PATCH_TEXT_BYTES } from "../shared/patch-limit.js";
 import { SPAWN_CONFIG } from "../hatchery/spawn-config.js";
 import { spawnImageTag } from "./snapshot-build.js";
 import {
   parseWorkerResult,
+  WORKER_PATCH_NAME,
   WORKER_RESULT_DIR,
   WORKER_RESULT_MAX_BYTES,
   WORKER_RESULT_TIMEOUT_MS,
@@ -580,7 +582,7 @@ const DOCKER_LOGS_TIMEOUT_MS = 15_000;
  * The container's STDOUT, as text. `docker logs` replays a non-TTY container's
  * stderr on its own stderr, which is not returned (it is kept only for the
  * error message when the command itself fails). Whatever a caller parses or
- * reads from this string — the patch sentinel and the agent's JSON events —
+ * reads from this string — the agent's JSON events —
  * therefore has to be written to stdout.
  */
 export function readSpawnContainerLogs(containerId: string): string {
@@ -672,7 +674,7 @@ function readSpawnArchiveEntry(
   containerId: string,
   source: string,
   timeoutMs: number,
-  readFile: boolean,
+  maxBytes: number,
 ): Promise<ArchiveEntry> {
   return new Promise((resolve, reject) => {
     const child = spawn("docker", ["cp", `${containerId}:${source}`, "-"], { stdio: ["ignore", "pipe", "pipe"] });
@@ -717,7 +719,7 @@ function readSpawnArchiveEntry(
         if (!header || header.length < TAR_HEADER_BYTES) return;
       }
       const type = header[156];
-      if (!readFile || (type !== 0 && type !== 48) || header[0] === 0) {
+      if (maxBytes === 0 || (type !== 0 && type !== 48) || header[0] === 0) {
         result = { kind: "entry", type };
         stop();
         return;
@@ -728,7 +730,7 @@ function readSpawnArchiveEntry(
         stop();
         return;
       }
-      if (size > WORKER_RESULT_MAX_BYTES) {
+      if (size > maxBytes) {
         result = { kind: "oversized" };
         stop();
         return;
@@ -761,8 +763,8 @@ export async function readSpawnWorkerResult(
   timeoutMs = WORKER_RESULT_TIMEOUT_MS,
 ): Promise<ResultRetrieval> {
   const deadline = performance.now() + Math.min(timeoutMs, WORKER_RESULT_TIMEOUT_MS);
-  const copy = (source: string, readFile = false) =>
-    readSpawnArchiveEntry(containerId, source, Math.max(1, deadline - performance.now()), readFile);
+  const copy = (source: string, maxBytes = 0) =>
+    readSpawnArchiveEntry(containerId, source, Math.max(1, deadline - performance.now()), maxBytes);
 
   // /march cannot be replaced by the worker. Probe the writable directory
   // itself before accessing children so docker never resolves a parent link.
@@ -770,14 +772,25 @@ export async function readSpawnWorkerResult(
   if (dir.kind === "absent") return { status: "absent" };
   if (dir.kind !== "entry" || dir.type !== 53) return { status: "not_regular_file" };
 
-  const file = await copy(`${WORKER_RESULT_DIR}/result.json`, true);
+  const file = await copy(`${WORKER_RESULT_DIR}/result.json`, WORKER_RESULT_MAX_BYTES);
   if (file.kind !== "entry") return { status: file.kind };
   if (!file.bytes) return { status: "not_regular_file" };
 
   const retrieval = parseWorkerResult(file.bytes);
   if (retrieval.status === "retrieved" && retrieval.result.outcome !== "patch_produced") {
-    const patch = await copy(`${WORKER_RESULT_DIR}/patch.diff`);
+    const patch = await copy(`${WORKER_RESULT_DIR}/${WORKER_PATCH_NAME}`);
     if (patch.kind !== "absent") return { status: "inconsistent" };
   }
   return retrieval;
+}
+
+/** Read the patch after validating its parent directory and worker result. */
+export async function readSpawnWorkerPatch(
+  containerId: string,
+  timeoutMs = WORKER_RESULT_TIMEOUT_MS,
+) {
+  return readSpawnArchiveEntry(
+    containerId, `${WORKER_RESULT_DIR}/${WORKER_PATCH_NAME}`,
+    Math.min(timeoutMs, WORKER_RESULT_TIMEOUT_MS), MAX_PATCH_TEXT_BYTES,
+  );
 }

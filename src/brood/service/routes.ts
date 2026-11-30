@@ -378,7 +378,9 @@ export async function registerRoutes(
     return { ready, state: ready ? "ok" : "down", docker, daemon: probe.daemon, git, castra, reasons };
   });
 
-  app.post("/sessions", async (request, reply) => {
+  // Allow six bytes of JSON escaping per patch byte plus 4 MiB of metadata.
+  const extractionBodyLimit = { bodyLimit: 100 * 1024 * 1024 };
+  app.post("/sessions", extractionBodyLimit, async (request, reply) => {
     const validation = validateRegister(
       (request.body ?? {}) as Partial<RegisterSessionInput>,
     );
@@ -538,7 +540,7 @@ export async function registerRoutes(
     }
   });
 
-  app.patch("/sessions/:id", async (request, reply) => {
+  app.patch("/sessions/:id", extractionBodyLimit, async (request, reply) => {
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as Partial<UpdateSessionInput>;
     if (body.status && !SESSION_STATUSES.includes(body.status)) {

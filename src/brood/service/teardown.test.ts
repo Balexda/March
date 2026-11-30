@@ -1,6 +1,7 @@
 /**
  * @l1 @deterministic @ci
  */
+import { MAX_PATCH_TEXT_BYTES } from "./extraction.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -475,7 +476,7 @@ describe.skipIf(!sqliteAvailable)("teardownSession", () => {
     const worktreePath = path.join(home, "worktree");
     fs.mkdirSync(worktreePath);
     fs.writeFileSync(path.join(worktreePath, "unrelated.txt"), "worktree evidence");
-    const patchText = "registry patch\n";
+    const patchText = "\0".repeat(MAX_PATCH_TEXT_BYTES / 8);
     const sha256 = createHash("sha256").update(patchText).digest("hex");
     const extractionResult: ExtractionResult = {
       spawnId, backend: "codex", status: "succeeded", extractedAt: "2026-08-19T00:00:00Z",

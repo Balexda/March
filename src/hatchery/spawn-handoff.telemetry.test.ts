@@ -83,7 +83,25 @@ vi.mock("../spawn/snapshot-build.js", () => {
   };
 });
 
-vi.mock("../spawn/container-launch.js", () => {
+vi.mock("../spawn/container-launch.js", async () => {
+  // Produce the patch the way the scaffold does: `git diff base..head` over a
+  // real repository, so the fixture is git's output rather than hand-written.
+  const { execFileSync } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "spawn-telemetry-patch-"));
+  const git = (...args: string[]) => execFileSync("git", [
+    "-c", "user.name=March Spawn", "-c", "user.email=spawn@march.local", "-c", "commit.gpgsign=false", ...args,
+  ], { cwd: repo, encoding: "utf8" });
+  git("init", "-q");
+  fs.writeFileSync(path.join(repo, "f"), "a\n");
+  git("add", "-A");
+  git("commit", "-q", "-m", "base");
+  fs.writeFileSync(path.join(repo, "f"), "b\n");
+  git("commit", "-q", "-am", "change");
+  const patchText = git("diff", "HEAD~1..HEAD");
+  fs.rmSync(repo, { recursive: true, force: true });
   class LaunchError extends Error {}
   return {
     LaunchError,
@@ -92,16 +110,9 @@ vi.mock("../spawn/container-launch.js", () => {
     copyOtelEmitterToContainer: vi.fn(),
     startSpawnContainer: vi.fn(),
     waitForSpawnContainer: vi.fn(() => ({ exitCode: 0 })),
-    // A valid unified diff on the deterministic sentinel line so patch
-    // extraction succeeds and we reach git apply.
-    readSpawnWorkerResult: vi.fn(async () => recordedPatchResult()),
-    readSpawnContainerLogs: vi.fn(
-      () =>
-        `__MARCH_PATCH_B64__:${Buffer.from(
-          "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n",
-          "utf-8",
-        ).toString("base64")}`,
-    ),
+    readSpawnWorkerResult: vi.fn(async () => recordedPatchResult(patchText)),
+    readSpawnWorkerPatch: vi.fn(async () => ({ kind: "entry", type: 48, bytes: Buffer.from(patchText) })),
+    readSpawnContainerLogs: vi.fn(() => ""),
     removeSpawnContainer: vi.fn(),
   };
 });

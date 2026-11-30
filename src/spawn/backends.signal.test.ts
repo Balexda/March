@@ -13,7 +13,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { IN_SPAWN_EMITTER_PATH, wrapEntrypointWithEmitter } from "../observability/in-spawn-emitter.js";
 import { isAgentDeclined, NO_COMMIT_LINE } from "../hatchery/launch-failure.js";
-import { claudeCodeBackend, codexBackend, CONTAINER_WORKDIR, PATCH_SENTINEL } from "./backends.js";
+import { claudeCodeBackend, codexBackend, CONTAINER_WORKDIR } from "./backends.js";
 import { WORKER_RESULT_DIR } from "./worker-result.js";
 
 const hasSetsid = spawnSync("sh", ["-c", "command -v setsid"]).status === 0;
@@ -217,6 +217,8 @@ async function goneWithin(pid: number, timeoutMs = 5_000): Promise<boolean> {
   return true;
 }
 
+const PATCH_SENTINEL = "__MARCH_PATCH_B64__";
+
 describe.skipIf(!hasSetsid).each([
   { label: "bare", telemetry: false },
   { label: "telemetry-wrapped", telemetry: true },
@@ -318,7 +320,8 @@ describe.skipIf(!hasSetsid).each([
     ].join("\n"), { telemetry });
 
     expect(await exited).toEqual({ code: 0, signal: null });
-    expect(stdout()).toContain(`${PATCH_SENTINEL}:`);
+    expect(fs.readFileSync(path.join(root, ".march-worker-result/patch.diff"), "utf8")).toContain("+change\n");
+    expect(stdout()).not.toContain(PATCH_SENTINEL);
     expect(emittedStatus(root)).toBe(telemetry ? "0" : undefined);
   }, 20_000);
 
