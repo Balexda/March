@@ -1,5 +1,5 @@
 /**
- * @l2 @deterministic @ci
+ * @l0 @deterministic @ci
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
