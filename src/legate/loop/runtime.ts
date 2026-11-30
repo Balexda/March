@@ -58,7 +58,8 @@ import { LABEL_SPECS } from "./pure/pr-labels.js";
 import { runTick as coordinatorRunTick } from "./coordinator.js";
 import { resolveMaxConcurrentSpawns } from "./meta.js";
 import { SpawnBreaker } from "./spawn-breaker.js";
-import { createSpawnBudget, liveSpawnCount, taskTypeForSlice, type DispatchDecisionRow, type SpawnBudget } from "./pure/slice.js";
+import { createSpawnBudget, liveSpawnCount, taskTypeForSlice, type SpawnBudget } from "./pure/slice.js";
+import type { BlockedRow, FrontierRow } from "./pure/waits-on.js";
 import { ReviewerBackoff, reviewSignals, verifyStartupIntent, type ReviewPostOutcome } from "./handlers/review-backoff.js";
 import type { ReviewRequestHistory } from "./handlers/coderabbit-rereview.js";
 import { reviewCapSamples, reviewRequestLimits } from "./pure/review-budget.js";
@@ -145,7 +146,10 @@ export interface DispatchSnapshot {
   readonly at: string;
   /** False when smithy could not be read this tick (no rows then). */
   readonly smithyOk: boolean;
-  readonly items: readonly DispatchDecisionRow[];
+  /** The dispatch rows, annotated, then the layer-0 nodes dispatch skips. */
+  readonly items: readonly FrontierRow[];
+  /** The layer-1 rows and the frontier rows each waits on. */
+  readonly blocked?: readonly BlockedRow[];
   /** The plan checkout's last-known default-branch sync status (Herald fold), or null. */
   readonly checkout: unknown;
 }
@@ -1265,6 +1269,7 @@ async function tickProfile(rt: ProfileRuntime, history: ReviewRequestHistory, sp
     at: out.tick.ts,
     smithyOk: out.tick.dispatchDecisions != null,
     items: out.tick.dispatchDecisions ?? [],
+    blocked: out.tick.queueBlocked ?? [],
     checkout: out.state.checkout ?? null,
   };
 

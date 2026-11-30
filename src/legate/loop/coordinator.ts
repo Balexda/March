@@ -17,7 +17,6 @@ import {
   DISPATCH_DECISIONS,
   dispatchableReady,
   summarizeSlicesByStage,
-  type DispatchDecisionRow,
   type SpawnBudget,
 } from "./pure/slice.js";
 import { isDeadSessionStatus, isWorkerSession } from "./pure/session.js";
@@ -86,7 +85,7 @@ export interface CoordinatorOutput {
 }
 
 /** Per-decision tally of the dispatch rows, every bounded decision present (#592). */
-export function countDispatchDecisions(rows: readonly DispatchDecisionRow[]): Record<string, number> {
+export function countDispatchDecisions(rows: readonly { readonly decision: string }[]): Record<string, number> {
   const counts: Record<string, number> = Object.fromEntries(DISPATCH_DECISIONS.map((d) => [d, 0]));
   for (const row of rows) counts[row.decision] = (counts[row.decision] ?? 0) + 1;
   return counts;
@@ -181,6 +180,7 @@ function buildTickResult(state: LoopState, r: CoordinatorOutput["results"], spaw
       ? { spawnCap: spawnBudget.cap, spawnsLive: spawnBudget.live, spawnsDeferred: spawnBudget.deferred }
       : {}),
     dispatchDecisions: state.smithy.ok ? (r.dispatch.dispatchDecisions ?? []) : null,
+    queueBlocked: state.smithy.ok ? (r.dispatch.queueBlocked ?? []) : null,
     ...(state.smithy.ok ? { dispatchDecisionCounts: countDispatchDecisions(r.dispatch.dispatchDecisions ?? []) } : {}),
   };
 }

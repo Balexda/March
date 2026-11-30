@@ -421,11 +421,42 @@ export function actionableLayer0Items(status: any): any[] {
   // record-level ready set so the frontier is never silently zeroed; with a graph
   // present, expand to the node-level actionable set.
   if (pending.length === 0) return readySmithyItems(status);
+  const out = layer0Frontier(status)
+    .filter((f) => f.skipped === null && f.item)
+    .map((f) => f.item);
+  return out
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => dispatchPriority(a.item) - dispatchPriority(b.item) || a.index - b.index)
+    .map((x) => x.item);
+}
+
+/** One pending layer-0 node and whether {@link actionableLayer0Items} serves it. */
+export interface FrontierNode {
+  readonly id: string;
+  readonly node: any;
+  /** The dispatch item for the node. For a skipped `in_progress` node it is the
+   *  item a fresh dispatch WOULD use, so its slice id matches the one that ran. */
+  readonly item: any | null;
+  /** Null when the node is in the dispatch set; otherwise why it is not:
+   *  `in_progress` (smithy marks it started) or `not_actionable` (a container
+   *  with no record whose `next_action` targets it). */
+  readonly skipped: null | "in_progress" | "not_actionable";
+}
+
+/**
+ * Every pending layer-0 node, served or not. The single derivation behind both
+ * the dispatch set ({@link actionableLayer0Items}: the `skipped === null` nodes)
+ * and the `/queue` frontier, which also reports the skipped ones.
+ */
+export function layer0Frontier(status: any): FrontierNode[] {
   const byPath = recordsByPath(status);
   const byTarget = recordsByTargetNode(status);
-  const out: any[] = [];
-  for (const n of pending) {
+  const out: FrontierNode[] = [];
+  for (const n of pendingGraphNodes(status)) {
     if (n.layer !== 0) continue;
+    const kind = nodeRowKind(n.node);
+    const actionable = kind === "US" || kind === "S" || byTarget.has(n.id);
+    const item = actionable ? dispatchItemForNode(byPath, byTarget, n) : null;
     // Defensive: never dispatch a node smithy already marks in-progress. Smithy
     // should exclude started work from the layers (Balexda/SmithyCLI#500), but a
     // leaf task-slice can still surface `in-progress` in layer-0; dispatching it
@@ -433,16 +464,96 @@ export function actionableLayer0Items(status: any): any[] {
     // are a fresh dispatch (done nodes are already dropped by pendingGraphNodes).
     // Case-normalized to match `dependencySatisfied` (a status-case flip upstream
     // must not silently defeat the guard and double-launch started work).
-    if (String(n.node?.status ?? "").toLowerCase() === "in-progress") continue;
-    const kind = nodeRowKind(n.node);
-    if (!(kind === "US" || kind === "S" || byTarget.has(n.id))) continue;
-    const item = dispatchItemForNode(byPath, byTarget, n);
-    if (item) out.push(item);
+    if (String(n.node?.status ?? "").toLowerCase() === "in-progress") {
+      out.push({ id: n.id, node: n.node, item, skipped: "in_progress" });
+      continue;
+    }
+    if (!actionable || !item) {
+      out.push({ id: n.id, node: n.node, item: null, skipped: "not_actionable" });
+      continue;
+    }
+    out.push({ id: n.id, node: n.node, item, skipped: null });
   }
-  return out
-    .map((item, index) => ({ item, index }))
-    .sort((a, b) => dispatchPriority(a.item) - dispatchPriority(b.item) || a.index - b.index)
-    .map((x) => x.item);
+  return out;
+}
+
+/** The pending layer-1 nodes (the `queue.blocked` count's members). */
+export function layer1Nodes(status: any): PendingNode[] {
+  return pendingGraphNodes(status).filter((n) => n.layer === 1);
+}
+
+/**
+ * The pending layer-0 node ids a node ultimately waits on, read from the graph
+ * alone. A dependency that is itself layer 0 is the answer; one deeper in the
+ * graph is followed through its own dependencies; a decomposed container (it
+ * left the layers, `row.artifact_path` names its child artifact) is followed
+ * into that artifact's pending rows. A dependency missing from the pending graph
+ * is done and drops out. Cycle-safe.
+ */
+export function frontierDependencies(status: any, nodeId: string): string[] {
+  const nodes = graphNodes(status);
+  const layers = nodeLayers(status);
+  const childrenByArtifact = new Map<string, string[]>();
+  for (const [id, node] of Object.entries(nodes)) {
+    const recordPath = String((node as any)?.record_path || "");
+    if (!recordPath) continue;
+    const list = childrenByArtifact.get(recordPath) ?? [];
+    list.push(id);
+    childrenByArtifact.set(recordPath, list);
+  }
+  const childRecordsByParent = new Map<string, string[]>();
+  for (const record of Array.isArray(status?.records) ? status.records : []) {
+    if (!record?.path || !record?.parent_path || !record?.parent_row_id) continue;
+    const parent = String(record.parent_path) + "#" + String(record.parent_row_id);
+    const list = childRecordsByParent.get(parent) ?? [];
+    list.push(String(record.path));
+    childRecordsByParent.set(parent, list);
+  }
+  // A row's child artifact is a file (a spec's US row → its tasks file) or a
+  // directory (a feature row → its spec folder); a folder's children are every
+  // pending row of the artifacts under it.
+  const childrenOf = (artifact: string): string[] => {
+    if (!artifact) return [];
+    if (/\.md$/.test(artifact)) return childrenByArtifact.get(artifact) ?? [];
+    const dir = artifact.replace(/\/+$/, "") + "/";
+    const out: string[] = [];
+    for (const [recordPath, ids] of childrenByArtifact) if (recordPath.startsWith(dir)) out.push(...ids);
+    return out;
+  };
+  const depsOf = (id: string): string[] => {
+    const node = nodes[id];
+    const recordPath = String(node?.record_path || "");
+    const raw = Array.isArray(node?.row?.depends_on) ? node.row.depends_on : [];
+    return raw
+      .map((dep: unknown) => String(dep || "").trim())
+      .filter(Boolean)
+      .map((dep: string) => (dep.includes("#") ? dep : recordPath + "#" + dep));
+  };
+  const out = new Set<string>();
+  const seen = new Set<string>([nodeId]);
+  const visit = (id: string): void => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    const node = nodes[id];
+    if (!node || String(node?.status) === "done") return;
+    const layer = layers.get(id);
+    if (layer === 0) {
+      out.add(id);
+      return;
+    }
+    if (layer === undefined) {
+      for (const child of childrenOf(String(node?.row?.artifact_path || ""))) visit(child);
+      // A child artifact whose parent row carries no `artifact_path` (an RFC
+      // milestone → its features file) links back through `parent_path`.
+      for (const childPath of childRecordsByParent.get(id) ?? []) {
+        for (const child of childrenByArtifact.get(childPath) ?? []) visit(child);
+      }
+      return;
+    }
+    for (const dep of depsOf(id)) visit(dep);
+  };
+  for (const dep of depsOf(nodeId)) visit(dep);
+  return [...out];
 }
 
 /** Pending-node queue depth by dependency layer: `blocked` is the next wave (layer

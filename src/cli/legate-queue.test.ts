@@ -34,6 +34,33 @@ describe("formatQueue (#592 march legate queue)", () => {
     expect(out).toContain("march legate requeue <held-by slice> --profile march");
   });
 
+  it("prints each row's reason and groups blocked rows by what they wait on (queue waitsOn)", () => {
+    const out = formatQueue({
+      ...body,
+      queue: { ...body.queue, stalledFrontier: 1, blockedOnStalled: 2 },
+      items: [
+        {
+          ...body.items[0],
+          node: "specs/x/02-spawn.tasks.md#S1",
+          reason: "PR #333 closed unmerged (x-us2-s1-forge). To retry: march legate requeue x-us2-s1-forge --profile march",
+          stalled: true,
+        },
+        { path: "docs/r.rfc.md", rowId: "M4", command: null, sliceId: null, node: "docs/r.rfc.md#M4", decision: "not_actionable", reason: "needs authoring", stalled: true },
+      ],
+      blocked: [
+        { node: "specs/x/x.spec.md#US3", stalled: true, waitsOn: [{ node: "specs/x/02-spawn.tasks.md#S1", decision: "archived_closed", stalled: true }] },
+        { node: "docs/r.rfc.md#M5", stalled: true, waitsOn: [{ node: "specs/x/02-spawn.tasks.md#S1", decision: "archived_closed", stalled: true }] },
+        { node: "docs/q.rfc.md#M2", stalled: false, waitsOn: [] },
+      ],
+    });
+    expect(out).toContain("stalled=1 (2 blocked rows behind them)");
+    expect(out).toContain("STALLED: PR #333 closed unmerged");
+    expect(out).toMatch(/not_actionable\s+r\.rfc\.md#M4/);
+    expect(out).toContain("2 wait on 02-spawn.tasks.md#S1 (archived_closed, stalled): x.spec.md#US3, r.rfc.md#M5");
+    expect(out).toContain("1 with no pending frontier dependency: q.rfc.md#M2");
+    expect(out).not.toContain("<held-by slice>");
+  });
+
   it("reports an unreadable smithy and an unknown checkout", () => {
     const out = formatQueue({ ok: true, by_profile: { smithy: { smithy_ok: false, checkout: null, items: [] } } });
     expect(out).toContain("checkout: unknown");

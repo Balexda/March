@@ -3,6 +3,7 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  queueForEntry,
   buildEscalations,
   buildLoopServer,
   buildStatus,
@@ -100,6 +101,43 @@ describe("loop http /queue (#592)", () => {
     } finally {
       await app.close();
     }
+  });
+
+  it("serves what each blocked row waits on and the stalled counts (queue waitsOn)", async () => {
+    const items = [
+      { ...rows[0], node: "a.tasks.md#S1", reason: "PR #333 closed unmerged", stalled: true, cause: "closed_unmerged" },
+      { path: "b.tasks.md", rowId: "S1", command: "smithy.forge", arguments: [], sliceId: "b-forge", branch: "b2", decision: "in_flight", node: "b.tasks.md#S1", reason: "in flight", stalled: false },
+    ];
+    const blocked = [
+      { node: "a.spec.md#US2", path: "a.spec.md", rowId: "US2", title: null, stalled: true, waitsOn: [{ node: "a.tasks.md#S1", sliceId: "a-forge", decision: "archived_closed", reason: "PR #333 closed unmerged", stalled: true, cause: "closed_unmerged", prNumber: 333 }] },
+      { node: "b.tasks.md#S2", path: "b.tasks.md", rowId: "S2", title: null, stalled: false, waitsOn: [{ node: "b.tasks.md#S1", sliceId: "b-forge", decision: "in_flight", reason: "in flight", stalled: false }] },
+    ];
+    const s = snapshot({
+      byProfile: {
+        march: {
+          lastHeartbeat: heartbeat,
+          workingState: { slices: {} },
+          lastDispatch: { at: "2026-11-19T00:00:00.000Z", smithyOk: true, items: items as any, blocked: blocked as any, checkout: null },
+        },
+      },
+    });
+    const app = buildLoopServer(ctxWith(s));
+    try {
+      const res = await app.inject({ method: "GET", url: "/queue?profile=march" });
+      expect(res.json()).toMatchObject({
+        queue: { dispatchable: 2, blocked: 1, total: 5, stalledFrontier: 1, blockedOnStalled: 1 },
+        items,
+        blocked,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("an engine snapshot without blocked rows serves today's body unchanged", () => {
+    const body = queueForEntry({ lastHeartbeat: heartbeat, lastDispatch: { at: "T", smithyOk: true, items: rows, checkout: null } });
+    expect(body).not.toHaveProperty("blocked");
+    expect(body.queue).toEqual({ dispatchable: 2, blocked: 1, total: 5 });
   });
 
   it("404s an unknown profile with the known ones", async () => {
