@@ -64,7 +64,7 @@ _None — no specification debt was recorded._
 
 | ID | Title | Depends On | Artifact |
 |----|-------|------------|----------|
-| F1 | Replayable PR Review Rounds | — | — |
+| F1 | Replayable PR Review Rounds | — | specs/2026-11-30-021-replayable-pr-review-rounds/ |
 | F2 | Restart-Safe Thread Fix Caps | F1 | — |
 | F3 | Opt-In PR Change-Request Round Cap | F1 | — |
 
