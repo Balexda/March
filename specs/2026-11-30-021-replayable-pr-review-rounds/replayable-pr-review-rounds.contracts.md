@@ -11,9 +11,23 @@
 |---|---|
 | Provider / consumer | Herald's GitHub observer → Herald event stream and fold. |
 | Input | All review pages for the observed PR, including reviewer identity, verdict, reviewed commit and submission ordering. Apply the existing March self-review exclusions. |
-| Output | Additive history evidence on `slice.pr.changed`, associated with a concrete PR and carrying enough ordering information to select each pair's latest decisive verdict. Preserve existing review snapshot fields for current consumers. |
+| Output | The optional `review_history` field on the `slice.pr.changed` PR snapshot, beside the existing landing evidence, for a concrete PR. See [Per-head review history fields](#per-head-review-history-fields). Existing snapshot fields, including `reviews` (latest verdict per reviewer), keep their current shape for current consumers. |
 | Change detection | New or changed per-head evidence can produce an observation event even when the latest per-reviewer landing verdict stays the same. |
-| Failure and compatibility | Follow the current observation error and completeness signals. An unfinished or inconsistent page walk cannot advance the round projection. Legacy events without history remain valid. |
+| Failure and compatibility | Follow the current observation error signal and the existing `reviews_complete` completeness signal. When `reviews_complete` is not `true`, the observation cannot advance the round projection. Legacy events without `review_history` remain valid. |
+
+#### Per-head review history fields
+
+`review_history` is an array with one entry per decisive review the observer read. Each field carries the [data model](replayable-pr-review-rounds.data-model.md)'s per-head review verdict.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `login` | string | Reviewer identity login, normalized as in `reviews`. |
+| `author_kind` | `"human"` \| `"bot"` | Reviewer identity actor kind. |
+| `commit_sha` | string \| null | Review head SHA, lowercase. `null` supplies no round identity. |
+| `state` | `"APPROVED"` \| `"CHANGES_REQUESTED"` \| `"DISMISSED"` | Verdict. |
+| `submitted_at` | RFC 3339 | Submission order: primary key. |
+| `review_id` | integer | Submission order: GitHub's review id, the tie-break when `submitted_at` values match. |
+| `reviews_complete` (existing snapshot field) | boolean | Completeness signal the fold uses. Only `true` lets the projection advance. |
 
 ### Per-PR Round Projection
 
