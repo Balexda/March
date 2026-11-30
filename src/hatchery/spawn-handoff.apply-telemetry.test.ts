@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { recordedPatchResult } from "../testing/recorded-worker-result.js";
 import type { Span } from "@opentelemetry/sdk-trace-base";
 import type { SpawnBackend } from "../spawn/backends.js";
 import { getActiveOtel, initOtel } from "../observability/otel.js";
@@ -107,6 +108,7 @@ vi.mock("../spawn/container-launch.js", () => {
     copyOtelEmitterToContainer: vi.fn(),
     startSpawnContainer: vi.fn(),
     waitForSpawnContainer: vi.fn(() => ({ exitCode: 0 })),
+    readSpawnWorkerResult: vi.fn(async () => recordedPatchResult()),
     readSpawnContainerLogs: vi.fn(() => "__MARCH_PATCH_B64__:" + Buffer.from(workerPatch.value).toString("base64")),
     removeSpawnContainer: vi.fn(),
   };

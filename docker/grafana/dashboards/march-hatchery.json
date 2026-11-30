@@ -694,7 +694,7 @@
       "id": 13,
       "type": "timeseries",
       "title": "Dispatch failures by reason",
-      "description": "Failed spawn jobs per reason (march_hatchery_dispatches_total{outcome=\"failure\"} by reason). The reason is bounded: the launch-failure class (castra_error, docker_error, worker_exit, agent_declined, branch_collision, timeout, \u2026), a known Tessera code for a credential failure (tessera:unconfigured, tessera:unreachable, \u2026), or an integration reason (patch_conflict, push_failed, pr_failed, extraction_rejected, persistence). A failure before the worker produced a patch names what failed here, not extraction_rejected.",
+      "description": "Failed spawn jobs per reason (march_hatchery_dispatches_total{outcome=\"failure\"} by reason). The reason is bounded: the launch-failure class (castra_error, docker_error, worker_exit, agent_declined, branch_collision, timeout, \u2026), a known Tessera code for a credential failure (tessera:unconfigured, tessera:unreachable, \u2026), or an integration reason (patch_conflict, push_failed, pr_failed, extraction_rejected, persistence). The result_missing class uses one of six reasons here: result_absent, result_malformed, result_unsupported_version, result_oversized, result_not_regular_file, or result_inconsistent.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

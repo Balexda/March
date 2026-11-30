@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { NO_COMMIT_LINE } from "../hatchery/launch-failure.js";
+import { WORKER_RESULT_DIR } from "./worker-result.js";
 
 /**
  * In-container working directory declared by the generated spawn Dockerfile.
@@ -97,8 +98,18 @@ function composeGitScaffoldedEntrypoint(
     `# status retrievable; 127 on a retry means the earlier status was final.`,
     `__march_rc=; while :; do __march_seen=$__march_sigs; __march_next=0; wait "$__march_agent" || __march_next=$?; if [ "$__march_next" -eq 127 ] && [ -n "$__march_rc" ]; then break; fi; __march_rc=$__march_next; if [ "$__march_seen" = "$__march_sigs" ] || [ "$__march_rc" -le 128 ]; then break; fi; done`,
     `trap - TERM INT`,
-    `if [ -n "$__march_term" ] && [ "$__march_rc" -eq 0 ]; then exit 143; fi`,
-    `if [ "$__march_rc" -ne 0 ]; then exit "$__march_rc"; fi`,
+    `__march_result=${shellQuote(WORKER_RESULT_DIR)}`,
+    `rm -rf -- "$__march_result" && mkdir -- "$__march_result" || exit 1`,
+    `__march_write_result() {`,
+    `  printf '{"schemaVersion":1,"outcome":"%s","agentExitCode":%s,"stoppedBySignal":%s,"scaffoldBaseCommit":"%s","scaffoldHeadCommit":"%s"%s}\\n' "$1" "$__march_rc" "$__march_stopped" "$__march_base" "$__march_head" "\${2:-}" > "$__march_result/.result.tmp" && mv -T -- "$__march_result/.result.tmp" "$__march_result/result.json"`,
+    `}`,
+    `__march_stopped=false; if [ -n "$__march_term" ]; then __march_stopped=true; fi`,
+    `if [ "$__march_stopped" = true ] || [ "$__march_rc" -ne 0 ]; then`,
+    `  __march_head=$(git rev-parse --verify HEAD) || __march_head=$__march_base`,
+    `  __march_write_result agent_failed`,
+    `  if [ "$__march_rc" -eq 0 ]; then exit 143; fi`,
+    `  exit "$__march_rc"`,
+    `fi`,
     `# Capture any edits the agent left uncommitted — even if it ALSO made a`,
     `# commit (e.g. it committed the main change, then ticked a tasks.md box or`,
     `# ran a formatter without amending). Running this unconditionally keeps`,
@@ -107,29 +118,28 @@ function composeGitScaffoldedEntrypoint(
     `  git add -A && git commit -q -m "spawn: capture uncommitted changes"`,
     `fi`,
     `__march_head=$(git rev-parse HEAD)`,
-    // The no-op verdict goes to STDOUT, like the patch sentinel: Hatchery
-    // classifies the exit from the log it captures, and that is the stdout of
-    // `docker logs` only (a container's stderr is replayed on a stream the
-    // read drops). The leading newline keeps the line whole when the agent's
-    // last output did not end in one.
-    //
-    // The verdict holds the slice until its plan changes, so it is given only
-    // when git itself reports a clean tree. Edits the capture commit above
-    // could not record (a commit hook rejected it, or `git add` failed) are a
-    // failed worker, not a decline: exit 4, which Hatchery retries.
     `if [ "$__march_head" = "$__march_base" ]; then`,
     `  if __march_dirty=$(git status --porcelain) && [ -z "$__march_dirty" ]; then`,
     `    printf '\\n%s\\n' ${shellQuote(NO_COMMIT_LINE)}`,
+    `    __march_write_result no_changes`,
     `    exit 3`,
     `  fi`,
     `  printf '\\n%s\\n' 'march-spawn: worker left changes that could not be committed'`,
+    `  __march_write_result uncommitted_changes`,
     `  exit 4`,
     `fi`,
-    `__march_patch=$(git diff "$__march_base".."$__march_head" | base64 | tr -d '\\n')`,
+    `__march_diff="$__march_result/.diff.tmp"`,
+    `git diff "$__march_base".."$__march_head" > "$__march_diff" || exit 1`,
+    `__march_bytes=$(wc -c < "$__march_diff") || exit 1`,
+    `__march_hash=$(sha256sum < "$__march_diff") || exit 1`,
+    `__march_patch=$(base64 -w0 < "$__march_diff") || exit 1`,
+    `rm -- "$__march_diff" || exit 1`,
+    `__march_patch_metadata=$(printf ',"patch":{"byteLength":%s,"sha256":"%s"}' "$__march_bytes" "\${__march_hash%% *}")`,
     `# Lead with a newline so the sentinel always starts its own line even when`,
     `# the agent's final stdout did not end in one (otherwise the '^...' anchor`,
     `# in extractPatchFromSpawnOutput would miss it).`,
     `printf '\\n%s:%s\\n' '${PATCH_SENTINEL}' "$__march_patch"`,
+    `__march_write_result patch_produced "$__march_patch_metadata"`,
   ].join("\n");
   return ["sh", "-c", script];
 }

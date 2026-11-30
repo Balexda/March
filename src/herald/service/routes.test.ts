@@ -104,6 +104,12 @@ describe("validateEvent", () => {
     expect(validateEvent({ ...body, retryAt: 1795738653815 }).ok).toBe(false);
   });
 
+  it("accepts the missing worker result class on escalation", () => {
+    const failure = { class: "result_missing", retry: "auto", reason: "result_absent" };
+    const res = validateEvent({ type: "slice.escalated", sliceId: "s1", reason: "hatchery_dispatch_failed", failure });
+    expect(res.ok && res.input).toMatchObject({ failure });
+  });
+
   it("validates integration attempt identity, deadline and terminal failure", () => {
     const launch = { type: "slice.dispatched", sliceId: "s1", attemptId: "attempt-1" };
     expect(validateEvent(launch).ok).toBe(false);

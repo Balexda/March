@@ -115,8 +115,9 @@ Steward-specific public interface details.
   fields are supplied.
 - Execution either launches and waits for the backend container or fails before
   launch with a clean diagnostic.
-- Terminal success means the backend container exited successfully and its
-  terminal logs were captured before extraction.
+- Legacy dispatch takes its exit status from the backend container. Hatchery
+  waits for the container to stop and captures its logs and worker result
+  before extraction.
 - Terminal failure means launch, runtime, timeout, output, validation, handoff,
   or cleanup behavior produced an externally visible diagnostic or lifecycle
   failure record instead of blocking for operator input.
@@ -124,9 +125,8 @@ Steward-specific public interface details.
   Spawn behavior is observed through Brood-managed session records, spawn
   records, steward links, terminal states, and cleanup attempts rather than by
   reverse-engineering transient CLI control flow.
-- Output extraction consumes only terminal successful spawn output. Nonterminal
-  output and output from a failed backend run are diagnostics, not handoff
-  material.
+- Output extraction in Hatchery runs for a validated `patch_produced` after
+  the container stops and agent CLI failure checks pass.
 - Raw backend output is untrusted until validated. The accepted handoff payload
   is the decoded patch emitted by the deterministic sentinel path and checked
   for non-empty git-diff shape and safe repository-relative paths.
@@ -135,14 +135,24 @@ Steward-specific public interface details.
   later validation boundary accepts or rejects it.
 - Missing, malformed, ambiguous, unsafe, failed, or no-op output prevents
   Steward handoff.
-- The spawn entrypoint reports its own outcome on the container's stdout, on a
-  line by itself: the patch sentinel after a commit, or
-  `march-spawn: worker produced no commit and the worktree is clean` followed
-  by exit 3 when the agent changed nothing. The no-commit line is printed only
-  when git reports a clean tree: changes that could not be committed end the
-  worker with exit 4 and no such line. Terminal log capture returns the
-  container's stdout only, so an outcome a consumer classifies is never
-  reported on stderr.
+- The shell entrypoint clears `/march/.march-worker-result` after the agent ends
+  and publishes `result.json` last by renaming a temporary file. This directory
+  lives on the container filesystem like the workspace, stays readable after
+  stop, and must stay writable with the workspace under Feature 4. It uses no
+  tmpfs, bind mount, or volume.
+- Result schema version 1 carries `outcome` (`patch_produced`, `no_changes`,
+  `uncommitted_changes`, or `agent_failed`), the integer `agentExitCode`, the
+  boolean `stoppedBySignal`, the container-local `scaffoldBaseCommit` and
+  `scaffoldHeadCommit`, and an optional string `diagnostic`. Only
+  `patch_produced` carries `patch` with the `byteLength` and `sha256` of the
+  diff encoded in the stdout marker. Every field is untrusted.
+- Container exit status remains evidence for Hatchery, and legacy dispatch
+  echoes stdout and uses the exit status as before. The scaffold exits 0
+  after a patch, 3 for a clean tree with the same commit, and 4 for changes it
+  could not commit with the same commit. An agent's nonzero status passes through.
+  A graceful stop while the agent runs records `agent_failed` with
+  `stoppedBySignal` true, produces no patch, and exits 143 if the agent exited
+  0. A hard kill before publication leaves no scaffold result.
 - Validated handoff eligibility only states that Spawn produced an eligible
   patch for the downstream manager or Steward boundary. Steward-specific role
   inputs, review behavior, and PR workflow remain outside this contract.
@@ -164,7 +174,8 @@ Steward-specific public interface details.
 | Image or build failure | The spawn reaches a failed dispatch outcome, build diagnostics are surfaced, and cleanup of image, worktree, branch, or related artifacts is attempted. |
 | Container launch failure | Launch fails with a bounded diagnostic, any partially created container is removed best-effort, lifecycle evidence is retained, and no output extraction or handoff occurs. |
 | Undeclared bind mount in launch argv | Launch is rejected before Docker creates the spawn container and flows through the normal launch rollback path. The SpawnRecord is marked failed with the validator diagnostic when the dispatch path has already created one; snapshot image, manager session, worktree, and branch cleanup are attempted in reverse order, except under the `MARCH_HATCHERY_PARK_FAILED` parking mode, which keeps the snapshot image and renames the worktree and branch aside for forensics instead. The diagnostic names the offending mount flag, explains that only backend-declared credential mounts are permitted, and lists the selected backend's declared mounts or reports none. Non-bind `--mount` types (named volumes and any other non-bind type) are rejected unconditionally. Only the Docker flag section is inspected — scanning stops at the image token. |
-| Backend runtime failure | A nonzero backend exit is recorded as terminal failure; captured logs are diagnostic material only and manager or Steward handoff is not attempted. |
+| Backend runtime failure | Legacy dispatch uses the nonzero status. Hatchery uses recognized agent CLI failures followed by the stopped worker result. |
+| Worker result unavailable | Hatchery distinguishes absence, malformed JSON or schema, unsupported version, oversized payload, non-regular file, inconsistent fields, and runtime copy failure. Only a validated `patch_produced` reaches the existing marker extractor. |
 | Timeout | The wait is bounded, the container is force-removed best-effort, the spawn is marked failed or surfaced as a launch/runtime diagnostic, and execution does not hang. |
 | Output capture failure | Failure to read terminal logs is reported as an output diagnostic; extraction and handoff do not proceed. |
 | Output parser failure | Unsupported backend names, malformed backend JSON, absent patch fields, or ambiguous candidate patch fields are reported with bounded diagnostics and do not produce a validated patch or handoff. |

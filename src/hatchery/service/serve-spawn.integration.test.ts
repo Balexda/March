@@ -9,7 +9,7 @@
  * Castra over HTTP, an in-process Brood, git with a bare local origin, and a
  * disposable Docker daemon. The worker image is `alpine` with a scripted agent
  * standing in for `codex` and `claude`, so the production scaffold, `docker
- * create`/`start`/`wait`/`logs`, the agent-failure scan, the exit-code class,
+ * create`/`start`/`wait`/`logs`, the agent-failure scan, typed result retrieval,
  * patch extraction and the steward apply all run for real. Assertions are on
  * what the job record, `spawn-output.log` and the repository say afterwards.
  *
@@ -99,6 +99,10 @@ case "$prompt" in
   *LANE_SCENARIO=crash*)
     echo 'fake-agent: crashing'
     exit 1 ;;
+  *LANE_SCENARIO=uncommitted*)
+    echo change > generated.txt
+    printf '#!/bin/sh\\nexit 1\\n' > .git/hooks/pre-commit
+    chmod +x .git/hooks/pre-commit ;;
   *LANE_SCENARIO=quote-exit3*)
     say "The scaffold prints '${NO_COMMIT_LINE}' when nothing changed."
     exit 3 ;;
@@ -113,6 +117,10 @@ RECORDED
     ;;
   *LANE_SCENARIO=hang*)
     sleep 600 ;;
+  *LANE_SCENARIO=signal*)
+    trap 'exit 0' TERM
+    echo "signal test ready"
+    while :; do sleep 1; done ;;
   *LANE_SCENARIO=empty-commit*)
     git commit -q --allow-empty -m "an empty commit"
     say "Committed nothing." ;;
@@ -650,15 +658,36 @@ exit 0
     expect(output.split("\n")).not.toContain(NO_COMMIT_LINE);
   }, 180_000);
 
-  it("codex: an agent that prints the no-commit line on its own line and exits 3 is a decline", async () => {
-    // The scaffold passes an agent's own exit 3 through, and the line is the
-    // scaffold's whole contract: Hatchery cannot tell who printed it. Held as a
-    // decline on purpose. A real agent CLI's own output is structured (codex
-    // JSON events, claude's one result object), so a bare line on stdout is a
-    // deliberate verdict, and the hold is reversible (Retry now, or a plan edit).
+  it("codex: an agent that prints the old verdict and exits 3 is a worker_exit", async () => {
     const stack = await startStack();
     const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=own-line-exit3", branch: "smithy/cut/own-line" });
-    expectDeclined(stack, job, "codex");
+    expectReported(job, WORKER_EXIT);
+    expect(spawnOutput(stack, job).split("\n")).toContain(NO_COMMIT_LINE);
+  }, 180_000);
+
+  it("codex: changes the scaffold cannot commit are a worker_exit", async () => {
+    const stack = await startStack();
+    const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=uncommitted", branch: "smithy/cut/uncommitted" });
+    expectReported(job, WORKER_EXIT);
+  }, 180_000);
+
+  it.each(["TERM", "KILL"])("codex: classifies a real container stopped with SIG%s during the agent run", async (signal) => {
+    const stack = await startStack();
+    const id = await submit(stack, { backend: "codex", prompt: "LANE_SCENARIO=signal", branch: "smithy/cut/signal" });
+    let container = "";
+    for (let i = 0; ; i++) {
+      container = daemon!.docker(["ps", "--filter", "name=march-spawn-", "--format", "{{.Names}}"]);
+      if (container && daemon!.docker(["logs", container]).includes("signal test ready")) break;
+      if (i >= 600) throw new Error("worker agent never started");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    daemon!.docker(["kill", "--signal", signal, container]);
+    const job = await poll(id);
+    expectReported(job, signal === "TERM" ? WORKER_EXIT : {
+      class: "result_missing", retry: "auto", reason: "result_absent",
+      failureReason: "spawn_failed", message: "The worker result was missing or unusable.",
+    });
+    expect(spawnOutput(stack, job)).not.toContain(PATCH_SENTINEL);
   }, 180_000);
 
   it("codex: the same request after a decline is accepted and reaches the same result", async () => {
