@@ -65,6 +65,7 @@ describe("taxonomy coverage lint", () => {
     const root = makeRepo({
       "src/a.test.ts": taggedTest("@l0 @deterministic @ci"),
       "src/nested/b.test.ts": taggedTest("@l1 @deterministic @ci"),
+      "scripts/c.test.mjs": taggedTest("@l0 @deterministic @ci"),
       "src/not-a-test.ts": taggedTest("@l0 @deterministic @ci"),
       "node_modules/pkg/ignored.test.ts": "",
       "dist/ignored.test.ts": "",
@@ -72,6 +73,7 @@ describe("taxonomy coverage lint", () => {
     });
 
     expect(discoverTestFiles(root)).toEqual([
+      "scripts/c.test.mjs",
       "src/a.test.ts",
       "src/nested/b.test.ts",
     ]);
@@ -213,5 +215,57 @@ describe("fixture", () => {
 
     expect(output).toContain("checked 1 test file(s)");
     expect(output).toContain("taxonomy tags complete");
+  });
+
+  it("rejects an @l2 or @l3 file that mocks node:child_process", () => {
+    const mocked = (tags, specifier) => `/**
+ * ${tags}
+ */
+import { it, vi } from "vitest";
+
+vi.mock("${specifier}", () => ({ execFileSync: vi.fn() }));
+
+it("passes", () => {});
+`;
+
+    expect(
+      validateTestFile(
+        "src/l2.test.ts",
+        mocked("@l2 @deterministic @ci", "node:child_process"),
+      ),
+    ).toEqual([
+      {
+        path: "src/l2.test.ts",
+        axis: "scope",
+        reason: "mocked-process-boundary",
+        detail: "@l2 file mocks node:child_process",
+      },
+    ]);
+    expect(
+      validateTestFile(
+        "src/l3.test.ts",
+        mocked("@l3 @deterministic @ci", "child_process"),
+      ),
+    ).toHaveLength(1);
+    expect(
+      validateTestFile(
+        "src/l0.test.ts",
+        mocked("@l0 @deterministic @ci", "node:child_process"),
+      ),
+    ).toEqual([]);
+    expect(
+      validateTestFile(
+        "src/l2-real.test.ts",
+        `/**
+ * @l2 @deterministic @ci
+ */
+import { execFileSync } from "node:child_process";
+`,
+      ),
+    ).toEqual([]);
+  });
+
+  it("this repo passes the taxonomy lint", () => {
+    expect(lintTaxonomy(repoRoot).failures).toEqual([]);
   });
 });

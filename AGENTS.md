@@ -66,6 +66,10 @@ paths they cover. The rules that matter most:
 - **Test files open with a JSDoc tag block** (`@l0`–`@l3`,
   `@deterministic`/`@stochastic`, `@ci`/`@scheduled`) at the narrowest true
   scope.
+- **Stand-ins are produced or recorded.** A test input standing in for
+  another component's output is produced by running it, or is a recorded
+  artifact with stated provenance; a hand-typed one is a finding (detail in
+  `.github/instructions/tests.instructions.md`).
 - **Planning artifacts are checked against the source.** A route, field, or
   file a spec names must exist as described.
 - **Do not flag** pre-existing bugs in moved code, auto permission mode for

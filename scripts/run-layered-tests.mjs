@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -12,6 +13,12 @@ const LAYERS = {
 };
 
 const REQUIRED_TAGS = ["@deterministic", "@ci"];
+const SCOPE_TAGS = Object.values(LAYERS).map((layer) => layer.scope);
+// Set in CI on the legs where every file is expected to run (see ci.yml). A
+// file whose tests all skipped there fails the layer instead of passing quietly.
+const FORBID_SKIPPED_FILES_ENV = "MARCH_TEST_FORBID_SKIPPED_FILES";
+// vitest's JSON reporter statuses for a test that did not run.
+const NOT_RUN_STATUSES = new Set(["skipped", "pending", "todo", "disabled"]);
 const TEST_FILE_RE = /\.test\.(?:mjs|ts)$/;
 const IGNORED_DIRS = new Set([".git", "dist", "node_modules"]);
 const QUARANTINE_PREFIX = "tests/quarantine/";
@@ -120,6 +127,142 @@ export function layerCommandContract() {
   );
 }
 
+// Why a non-quarantined test file is in no layer, or null when some layer
+// selects it. Mirrors `selectLayerTestFiles`: a layer needs its scope tag plus
+// every REQUIRED_TAGS entry.
+export function noLayerReason(source) {
+  const tags = tagsInLeadingBlock(source);
+  if (![...tags].some((tag) => TAXONOMY_TAGS.has(tag))) {
+    return "has no recognized taxonomy tag block";
+  }
+
+  const missing = [];
+  if (!SCOPE_TAGS.some((tag) => tags.has(tag))) {
+    missing.push(`a scope tag (${SCOPE_TAGS.join(", ")})`);
+  }
+  for (const required of REQUIRED_TAGS) {
+    if (!tags.has(required)) {
+      const axis = Object.values(TAXONOMY_AXES).find((axisTags) =>
+        axisTags.includes(required),
+      );
+      const instead = (axis ?? []).filter((tag) => tags.has(tag));
+      missing.push(
+        instead.length > 0
+          ? `${required} (tagged ${instead.join(", ")})`
+          : required,
+      );
+    }
+  }
+
+  return missing.length === 0
+    ? null
+    : `is in no layer: missing ${missing.join(", ")}`;
+}
+
+export function findUnlayeredTestFiles(rootDir) {
+  const out = [];
+  for (const relativePath of walkTestFiles(rootDir)) {
+    if (isQuarantined(relativePath)) {
+      continue;
+    }
+    const source = fs.readFileSync(path.join(rootDir, relativePath), "utf8");
+    const reason = noLayerReason(source);
+    if (reason) {
+      out.push({ path: relativePath, reason });
+    }
+  }
+  return out;
+}
+
+export function countQuarantinedTestFiles(rootDir) {
+  return walkTestFiles(rootDir).filter(isQuarantined).length;
+}
+
+// Per-file tallies from vitest's JSON reporter output. Paths are made
+// repo-relative so the report reads the same locally and in CI.
+export function summarizeVitestReport(report, rootDir) {
+  const files = [];
+  for (const result of report?.testResults ?? []) {
+    const counts = { passed: 0, failed: 0, notRun: 0 };
+    for (const assertion of result.assertionResults ?? []) {
+      if (assertion.status === "passed") {
+        counts.passed += 1;
+      } else if (NOT_RUN_STATUSES.has(assertion.status)) {
+        counts.notRun += 1;
+      } else {
+        counts.failed += 1;
+      }
+    }
+    const name = String(result.name ?? "");
+    const relative = path.isAbsolute(name)
+      ? toPosixPath(path.relative(rootDir, name))
+      : toPosixPath(name);
+    files.push({ path: relative, ...counts });
+  }
+  files.sort((a, b) => a.path.localeCompare(b.path));
+
+  const total = (key) => files.reduce((sum, file) => sum + file[key], 0);
+  return {
+    files,
+    passed: total("passed"),
+    failed: total("failed"),
+    notRun: total("notRun"),
+    // A file that ran nothing: every test skipped, or no tests at all.
+    skippedFiles: files.filter((file) => file.passed + file.failed === 0),
+    partlySkippedFiles: files.filter(
+      (file) => file.notRun > 0 && file.passed + file.failed > 0,
+    ),
+  };
+}
+
+export function formatSkipReport(script, summary) {
+  const lines = [
+    `${script}: ${summary.passed} passed, ${summary.failed} failed, ${summary.notRun} skipped across ${summary.files.length} file(s).`,
+  ];
+  if (summary.skippedFiles.length > 0) {
+    lines.push(`${script}: ${summary.skippedFiles.length} file(s) ran no tests:`);
+    for (const file of summary.skippedFiles.slice(0, MAX_DIAGNOSTICS)) {
+      lines.push(`${script}:   ${file.path} (${file.notRun} skipped)`);
+    }
+  }
+  if (summary.partlySkippedFiles.length > 0) {
+    lines.push(
+      `${script}: ${summary.partlySkippedFiles.length} file(s) skipped some tests:`,
+    );
+    for (const file of summary.partlySkippedFiles.slice(0, MAX_DIAGNOSTICS)) {
+      lines.push(
+        `${script}:   ${file.path} (${file.notRun} skipped, ${file.passed + file.failed} ran)`,
+      );
+    }
+  }
+  return lines;
+}
+
+function formatStepSummary(script, summary) {
+  const rows = [
+    `### ${script}`,
+    "",
+    `${summary.passed} passed, ${summary.failed} failed, ${summary.notRun} skipped across ${summary.files.length} file(s).`,
+    "",
+  ];
+  const skipped = [...summary.skippedFiles, ...summary.partlySkippedFiles];
+  if (skipped.length > 0) {
+    rows.push("| File | Skipped | Ran |", "| --- | ---: | ---: |");
+    for (const file of skipped.slice(0, MAX_DIAGNOSTICS)) {
+      rows.push(
+        `| \`${file.path}\` | ${file.notRun} | ${file.passed + file.failed} |`,
+      );
+    }
+    rows.push("");
+  }
+  return `${rows.join("\n")}\n`;
+}
+
+function envFlag(name) {
+  const value = process.env[name];
+  return value !== undefined && value !== "" && value !== "0";
+}
+
 function runLayer(layerName, rootDir = process.cwd()) {
   const layer = LAYERS[layerName];
   if (!layer) {
@@ -129,51 +272,100 @@ function runLayer(layerName, rootDir = process.cwd()) {
     return 2;
   }
 
-  const untaggedCandidates = findUntaggedCandidateTestFiles(rootDir);
-  if (untaggedCandidates.length > 0) {
+  const unlayered = findUnlayeredTestFiles(rootDir);
+  if (unlayered.length > 0) {
     console.error(
-      `${layer.script}: refused to run ${untaggedCandidates.length} untagged test file(s) outside ${QUARANTINE_PREFIX}.`,
+      `${layer.script}: refused to run: ${unlayered.length} test file(s) outside ${QUARANTINE_PREFIX} are in no layer.`,
     );
-    for (const relativePath of untaggedCandidates.slice(0, MAX_DIAGNOSTICS)) {
-      console.error(
-        `${layer.script}: ${relativePath} has no recognized taxonomy tag block.`,
-      );
+    for (const file of unlayered.slice(0, MAX_DIAGNOSTICS)) {
+      console.error(`${layer.script}: ${file.path} ${file.reason}.`);
     }
-    const undiagnosed = untaggedCandidates.length - MAX_DIAGNOSTICS;
+    const undiagnosed = unlayered.length - MAX_DIAGNOSTICS;
     if (undiagnosed > 0) {
       console.error(
-        `${layer.script}: … and ${undiagnosed} more untagged file(s) not listed.`,
+        `${layer.script}: … and ${undiagnosed} more file(s) in no layer not listed.`,
       );
     }
+    console.error(
+      `${layer.script}: tag each file "<scope> @deterministic @ci", or move it under ${QUARANTINE_PREFIX}.`,
+    );
     return 1;
   }
 
+  const quarantined = countQuarantinedTestFiles(rootDir);
+  console.log(
+    `${layer.script}: every test file outside ${QUARANTINE_PREFIX} is in a layer (${quarantined} quarantined).`,
+  );
+
   const selected = selectLayerTestFiles(rootDir, layerName);
   if (selected.length === 0) {
-    console.log(
-      `${layer.script}: no ${layer.scope} @deterministic @ci tests selected outside ${QUARANTINE_PREFIX}; layer passes empty.`,
+    console.error(
+      `${layer.script}: no ${layer.scope} @deterministic @ci test files selected outside ${QUARANTINE_PREFIX}; an empty layer is not a pass.`,
     );
-    return 0;
+    return 1;
   }
 
   console.log(
     `${layer.script}: running ${selected.length} ${layer.scope} @deterministic @ci test file(s) outside ${QUARANTINE_PREFIX}.`,
   );
 
-  const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
-  const result = spawnSync(
-    npmCommand,
-    ["run", "test:vitest", "--", ...selected],
-    { cwd: rootDir, stdio: "inherit" },
-  );
+  const reportDir = fs.mkdtempSync(path.join(os.tmpdir(), "march-layer-report-"));
+  const reportPath = path.join(reportDir, "vitest.json");
+  try {
+    const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
+    const result = spawnSync(
+      npmCommand,
+      [
+        "run",
+        "test:vitest",
+        "--",
+        "--reporter=default",
+        "--reporter=json",
+        `--outputFile.json=${reportPath}`,
+        ...selected,
+      ],
+      { cwd: rootDir, stdio: "inherit" },
+    );
 
-  if (result.error) {
-    console.error(`${layer.script}: failed to launch npm test runner`);
-    console.error(result.error.message);
-    return 1;
+    if (result.error) {
+      console.error(`${layer.script}: failed to launch npm test runner`);
+      console.error(result.error.message);
+      return 1;
+    }
+
+    const status = result.status ?? 1;
+    if (!fs.existsSync(reportPath)) {
+      console.error(
+        `${layer.script}: vitest wrote no JSON report, so what ran is unknown.`,
+      );
+      return status === 0 ? 1 : status;
+    }
+
+    const summary = summarizeVitestReport(
+      JSON.parse(fs.readFileSync(reportPath, "utf8")),
+      rootDir,
+    );
+    for (const line of formatSkipReport(layer.script, summary)) {
+      console.log(line);
+    }
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      fs.appendFileSync(
+        process.env.GITHUB_STEP_SUMMARY,
+        formatStepSummary(layer.script, summary),
+      );
+    }
+
+    if (envFlag(FORBID_SKIPPED_FILES_ENV) && summary.skippedFiles.length > 0) {
+      console.error(
+        `${layer.script}: ${summary.skippedFiles.length} file(s) ran no tests while ${FORBID_SKIPPED_FILES_ENV} is set; every file must run on this leg.`,
+      );
+      return status === 0 ? 1 : status;
+    }
+
+    return status;
+  } finally {
+    fs.rmSync(reportDir, { recursive: true, force: true });
   }
-
-  return result.status ?? 1;
 }
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";

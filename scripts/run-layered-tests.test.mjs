@@ -8,9 +8,13 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  findUnlayeredTestFiles,
   findUntaggedCandidateTestFiles,
+  formatSkipReport,
   layerCommandContract,
+  noLayerReason,
   selectLayerTestFiles,
+  summarizeVitestReport,
 } from "./run-layered-tests.mjs";
 
 const tmpDirs = [];
@@ -121,13 +125,15 @@ describe("layered test command contract", () => {
     }
   });
 
-  it("runs npm test as the sequential fail-fast aggregate over staged scripts", () => {
+  it("runs npm test as the sequential fail-fast aggregate over the non-empty staged scripts", () => {
     const packageJson = JSON.parse(
       fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"),
     );
 
+    // test:l3-cassette rejoins the aggregate with the first @l3 test: an
+    // empty layer fails, so keeping it here would fail every `npm test`.
     expect(packageJson.scripts.test).toBe(
-      "npm run test:l0 && npm run test:l1 && npm run test:l2-cassette && npm run test:l3-cassette",
+      "npm run test:l0 && npm run test:l1 && npm run test:l2-cassette",
     );
     expect(packageJson.scripts.test).not.toMatch(/\b(vitest|node|npx)\b/);
   });
@@ -249,8 +255,8 @@ describe("layered test command contract", () => {
 
     // A block carrying only a non-taxonomy JSDoc tag has no taxonomy tag, so
     // it would be silently omitted from every layer — the guard must catch it.
-    // A partial-but-recognized tuple (`@l0 @ci`) still routes through the
-    // tag-selection contract and is left to the whole-repo taxonomy lint.
+    // A partial-but-recognized tuple (`@l0 @ci`) is not "untagged"; the
+    // in-no-layer guard (`findUnlayeredTestFiles`) is what reports it.
     expect(findUntaggedCandidateTestFiles(root)).toEqual([
       "src/env-only.test.mjs",
     ]);
@@ -268,7 +274,7 @@ describe("layered test command contract", () => {
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(
-      "test:l0: refused to run 1 untagged test file(s)",
+      "test:l0: refused to run: 1 test file(s) outside tests/quarantine/ are in no layer.",
     );
     expect(result.stderr).toContain(
       "test:l0: src/untagged.test.ts has no recognized taxonomy tag block.",
@@ -290,28 +296,235 @@ describe("layered test command contract", () => {
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(
-      `test:l0: refused to run ${untaggedCount} untagged test file(s)`,
+      `test:l0: refused to run: ${untaggedCount} test file(s) outside tests/quarantine/ are in no layer.`,
     );
     const listedLines = result.stderr
       .split("\n")
       .filter((line) => line.includes("has no recognized taxonomy tag block."));
     expect(listedLines).toHaveLength(50);
     expect(result.stderr).toContain(
-      "test:l0: … and 5 more untagged file(s) not listed.",
+      "test:l0: … and 5 more file(s) in no layer not listed.",
     );
   });
 
-  it("exits cleanly with explicit diagnostics when a layer is empty", () => {
+  it("fails an empty layer instead of passing it", () => {
     const root = makeRepo({
       "src/only-l1.test.ts": taggedTest("@l1 @deterministic @ci"),
     });
 
-    const output = execFileSync("node", [runnerPath, "l0"], {
+    const result = spawnSync("node", [runnerPath, "l0"], {
       cwd: root,
       encoding: "utf8",
     });
 
-    expect(output).toContain("test:l0: no @l0 @deterministic @ci tests");
-    expect(output).toContain("layer passes empty");
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "test:l0: no @l0 @deterministic @ci test files selected outside tests/quarantine/; an empty layer is not a pass.",
+    );
+    expect(result.stdout).not.toContain("passes empty");
+  });
+
+  it("gives the missing tag for each file that no layer selects", () => {
+    expect(noLayerReason(taggedTest("@l2 @deterministic @ci"))).toBeNull();
+    expect(noLayerReason(untaggedTest)).toBe(
+      "has no recognized taxonomy tag block",
+    );
+    expect(noLayerReason(taggedTest("@l2"))).toBe(
+      "is in no layer: missing @deterministic, @ci",
+    );
+    expect(noLayerReason(taggedTest("@l1 @stochastic @ci"))).toBe(
+      "is in no layer: missing @deterministic (tagged @stochastic)",
+    );
+    expect(noLayerReason(taggedTest("@l0 @deterministic @scheduled"))).toBe(
+      "is in no layer: missing @ci (tagged @scheduled)",
+    );
+    expect(noLayerReason(taggedTest("@deterministic @ci"))).toBe(
+      "is in no layer: missing a scope tag (@l0, @l1, @l2, @l3)",
+    );
+  });
+
+  it("lists partly tagged, stochastic and scheduled files as in no layer, outside quarantine only", () => {
+    const root = makeRepo({
+      "src/l2-only.test.ts": taggedTest("@l2"),
+      "src/stochastic.test.ts": taggedTest("@l1 @stochastic @ci"),
+      "src/scheduled.test.mjs": taggedTest("@l0 @deterministic @scheduled"),
+      "src/fine.test.ts": taggedTest("@l0 @deterministic @ci"),
+      "tests/quarantine/scheduled.test.ts": taggedTest("@l0 @deterministic @scheduled"),
+    });
+
+    expect(findUnlayeredTestFiles(root)).toEqual([
+      {
+        path: "src/l2-only.test.ts",
+        reason: "is in no layer: missing @deterministic, @ci",
+      },
+      {
+        path: "src/scheduled.test.mjs",
+        reason: "is in no layer: missing @ci (tagged @scheduled)",
+      },
+      {
+        path: "src/stochastic.test.ts",
+        reason: "is in no layer: missing @deterministic (tagged @stochastic)",
+      },
+    ]);
+  });
+
+  it("refuses to run any layer while a file is in no layer, naming the file and the reason", () => {
+    const root = makeRepo({
+      "src/l2-only.test.ts": taggedTest("@l2"),
+      "src/l0.test.ts": taggedTest("@l0 @deterministic @ci"),
+    });
+
+    const result = spawnSync("node", [runnerPath, "l0"], {
+      cwd: root,
+      encoding: "utf8",
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "test:l0: src/l2-only.test.ts is in no layer: missing @deterministic, @ci.",
+    );
+    expect(result.stderr).not.toContain("src/l0.test.ts");
+  });
+
+  it("every test file in this repo is in a layer", () => {
+    expect(findUnlayeredTestFiles(repoRoot)).toEqual([]);
+  });
+});
+
+describe("layer skip report", () => {
+  const root = path.join(path.sep, "repo");
+  const report = {
+    testResults: [
+      {
+        name: path.join(root, "src", "ran.test.ts"),
+        assertionResults: [{ status: "passed" }, { status: "passed" }],
+      },
+      {
+        name: path.join(root, "src", "sqlite.test.ts"),
+        assertionResults: [{ status: "skipped" }, { status: "skipped" }],
+      },
+      {
+        name: path.join(root, "src", "partial.test.ts"),
+        assertionResults: [
+          { status: "passed" },
+          { status: "pending" },
+          { status: "todo" },
+          { status: "failed" },
+        ],
+      },
+    ],
+  };
+
+  it("counts what ran and what skipped, per file", () => {
+    const summary = summarizeVitestReport(report, root);
+
+    expect(summary.passed).toBe(3);
+    expect(summary.failed).toBe(1);
+    expect(summary.notRun).toBe(4);
+    expect(summary.skippedFiles.map((file) => file.path)).toEqual([
+      "src/sqlite.test.ts",
+    ]);
+    expect(summary.partlySkippedFiles.map((file) => file.path)).toEqual([
+      "src/partial.test.ts",
+    ]);
+  });
+
+  it("treats a file with no tests as one that ran nothing", () => {
+    const summary = summarizeVitestReport(
+      { testResults: [{ name: path.join(root, "empty.test.ts"), assertionResults: [] }] },
+      root,
+    );
+
+    expect(summary.skippedFiles.map((file) => file.path)).toEqual([
+      "empty.test.ts",
+    ]);
+  });
+
+  it("prints the totals and names each skipped file", () => {
+    const lines = formatSkipReport("test:l1", summarizeVitestReport(report, root));
+
+    expect(lines).toEqual([
+      "test:l1: 3 passed, 1 failed, 4 skipped across 3 file(s).",
+      "test:l1: 1 file(s) ran no tests:",
+      "test:l1:   src/sqlite.test.ts (2 skipped)",
+      "test:l1: 1 file(s) skipped some tests:",
+      "test:l1:   src/partial.test.ts (2 skipped, 2 ran)",
+    ]);
+  });
+
+  // A stand-in for `npm run test:vitest` that writes the JSON report the real
+  // reporter would, so the runner's post-run check runs end to end.
+  function repoWithFakeVitest(statuses) {
+    const fake = `import fs from "node:fs";
+import path from "node:path";
+const out = process.argv.find((a) => a.startsWith("--outputFile.json=")).split("=")[1];
+const files = process.argv.filter((a) => a.endsWith(".test.ts"));
+fs.writeFileSync(out, JSON.stringify({ testResults: files.map((f) => ({
+  name: path.resolve(f),
+  assertionResults: ${JSON.stringify(statuses)}.map((status) => ({ status })),
+})) }));
+`;
+    return makeRepo({
+      "package.json": JSON.stringify({
+        scripts: { "test:vitest": "node fake-vitest.mjs" },
+      }),
+      "fake-vitest.mjs": fake,
+      "src/l1.test.ts": taggedTest("@l1 @deterministic @ci"),
+    });
+  }
+
+  function runL1(root, env) {
+    const childEnv = { ...process.env, ...env };
+    delete childEnv.GITHUB_STEP_SUMMARY;
+    return spawnSync("node", [runnerPath, "l1"], {
+      cwd: root,
+      encoding: "utf8",
+      env: childEnv,
+    });
+  }
+
+  it("reports a whole-file skip and passes when skips are allowed", () => {
+    const result = runL1(repoWithFakeVitest(["skipped"]), {
+      MARCH_TEST_FORBID_SKIPPED_FILES: "",
+    });
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("test:l1: 0 passed, 0 failed, 1 skipped across 1 file(s).");
+    expect(result.stdout).toContain("test:l1:   src/l1.test.ts (1 skipped)");
+  });
+
+  it("fails a whole-file skip when MARCH_TEST_FORBID_SKIPPED_FILES is set", () => {
+    const result = runL1(repoWithFakeVitest(["skipped"]), {
+      MARCH_TEST_FORBID_SKIPPED_FILES: "1",
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "test:l1: 1 file(s) ran no tests while MARCH_TEST_FORBID_SKIPPED_FILES is set",
+    );
+  });
+
+  it("allows a partly skipped file when MARCH_TEST_FORBID_SKIPPED_FILES is set", () => {
+    const result = runL1(repoWithFakeVitest(["passed", "skipped"]), {
+      MARCH_TEST_FORBID_SKIPPED_FILES: "1",
+    });
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("test:l1:   src/l1.test.ts (1 skipped, 1 ran)");
+  });
+
+  it("CI forbids whole-file skips on the legs where every file must run", () => {
+    const ci = fs.readFileSync(
+      path.join(repoRoot, ".github", "workflows", "ci.yml"),
+      "utf8",
+    );
+    const forbids = ci.match(/MARCH_TEST_FORBID_SKIPPED_FILES: .+/g) ?? [];
+
+    expect(forbids).toHaveLength(3);
+    for (const line of forbids) {
+      expect(line).toContain("matrix.node-version != 20");
+    }
+    expect(ci).toContain("npm run test:taxonomy");
+    expect(ci).not.toMatch(/run: npm run test:l3-cassette/);
   });
 });
