@@ -130,10 +130,13 @@ describe("layered test command contract", () => {
       fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"),
     );
 
-    // test:l3-cassette rejoins the aggregate with the first @l3 test: an
-    // empty layer fails, so keeping it here would fail every `npm test`.
+    // test:l3-cassette is in the aggregate exactly when an @l3 test exists:
+    // an empty layer fails, and an @l3 test nothing schedules never runs.
+    const hasL3 = selectLayerTestFiles(repoRoot, "l3-cassette").length > 0;
     expect(packageJson.scripts.test).toBe(
-      "npm run test:l0 && npm run test:l1 && npm run test:l2-cassette",
+      hasL3
+        ? "npm run test:l0 && npm run test:l1 && npm run test:l2-cassette && npm run test:l3-cassette"
+        : "npm run test:l0 && npm run test:l1 && npm run test:l2-cassette",
     );
     expect(packageJson.scripts.test).not.toMatch(/\b(vitest|node|npx)\b/);
   });
@@ -392,6 +395,14 @@ describe("layered test command contract", () => {
 });
 
 describe("layer skip report", () => {
+  afterEach(() => {
+    // rmSync removes the node_modules symlink, not what it points to.
+    for (const dir of tmpDirs) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    tmpDirs.length = 0;
+  });
+
   const root = path.join(path.sep, "repo");
   const report = {
     testResults: [
@@ -452,25 +463,21 @@ describe("layer skip report", () => {
     ]);
   });
 
-  // A stand-in for `npm run test:vitest` that writes the JSON report the real
-  // reporter would, so the runner's post-run check runs end to end.
-  function repoWithFakeVitest(statuses) {
-    const fake = `import fs from "node:fs";
-import path from "node:path";
-const out = process.argv.find((a) => a.startsWith("--outputFile.json=")).split("=")[1];
-const files = process.argv.filter((a) => a.endsWith(".test.ts"));
-fs.writeFileSync(out, JSON.stringify({ testResults: files.map((f) => ({
-  name: path.resolve(f),
-  assertionResults: ${JSON.stringify(statuses)}.map((status) => ({ status })),
-})) }));
-`;
-    return makeRepo({
-      "package.json": JSON.stringify({
-        scripts: { "test:vitest": "node fake-vitest.mjs" },
-      }),
-      "fake-vitest.mjs": fake,
-      "src/l1.test.ts": taggedTest("@l1 @deterministic @ci"),
+  // The real vitest, with its real JSON reporter, against fixture files in a
+  // throwaway repo, so a reporter flag or format change fails here.
+  function repoWithVitestFixture(body) {
+    const root = makeRepo({
+      "package.json": JSON.stringify({ type: "module", scripts: { "test:vitest": "vitest run" } }),
+      "src/l1.test.ts": `/**
+ * @l1 @deterministic @ci
+ */
+import { describe, it } from "vitest";
+
+${body}
+`,
     });
+    fs.symlinkSync(path.join(repoRoot, "node_modules"), path.join(root, "node_modules"), "dir");
+    return root;
   }
 
   function runL1(root, env) {
@@ -483,18 +490,22 @@ fs.writeFileSync(out, JSON.stringify({ testResults: files.map((f) => ({
     });
   }
 
+  const wholeFileSkip = `describe.skip("needs a capability", () => {
+  it("would run", () => {});
+});`;
+
   it("reports a whole-file skip and passes when skips are allowed", () => {
-    const result = runL1(repoWithFakeVitest(["skipped"]), {
+    const result = runL1(repoWithVitestFixture(wholeFileSkip), {
       MARCH_TEST_FORBID_SKIPPED_FILES: "",
     });
 
-    expect(result.status).toBe(0);
+    expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain("test:l1: 0 passed, 0 failed, 1 skipped across 1 file(s).");
     expect(result.stdout).toContain("test:l1:   src/l1.test.ts (1 skipped)");
-  });
+  }, 60_000);
 
   it("fails a whole-file skip when MARCH_TEST_FORBID_SKIPPED_FILES is set", () => {
-    const result = runL1(repoWithFakeVitest(["skipped"]), {
+    const result = runL1(repoWithVitestFixture(wholeFileSkip), {
       MARCH_TEST_FORBID_SKIPPED_FILES: "1",
     });
 
@@ -502,15 +513,26 @@ fs.writeFileSync(out, JSON.stringify({ testResults: files.map((f) => ({
     expect(result.stderr).toContain(
       "test:l1: 1 file(s) ran no tests while MARCH_TEST_FORBID_SKIPPED_FILES is set",
     );
-  });
+  }, 60_000);
 
   it("allows a partly skipped file when MARCH_TEST_FORBID_SKIPPED_FILES is set", () => {
-    const result = runL1(repoWithFakeVitest(["passed", "skipped"]), {
-      MARCH_TEST_FORBID_SKIPPED_FILES: "1",
-    });
+    const result = runL1(
+      repoWithVitestFixture(`describe("partly", () => {
+  it("runs", () => {});
+  it.skip("skips", () => {});
+});`),
+      { MARCH_TEST_FORBID_SKIPPED_FILES: "1" },
+    );
 
-    expect(result.status).toBe(0);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("test:l1: 1 passed, 0 failed, 1 skipped across 1 file(s).");
     expect(result.stdout).toContain("test:l1:   src/l1.test.ts (1 skipped, 1 ran)");
+  }, 60_000);
+
+  it("counts a selected file the report omits as one that ran nothing", () => {
+    const summary = summarizeVitestReport({ testResults: [] }, root, ["src/missing.test.ts"]);
+
+    expect(summary.skippedFiles.map((file) => file.path)).toEqual(["src/missing.test.ts"]);
   });
 
   it("CI forbids whole-file skips on the legs where every file must run", () => {
@@ -520,11 +542,14 @@ fs.writeFileSync(out, JSON.stringify({ testResults: files.map((f) => ({
     );
     const forbids = ci.match(/MARCH_TEST_FORBID_SKIPPED_FILES: .+/g) ?? [];
 
-    expect(forbids).toHaveLength(3);
+    expect(forbids.length).toBeGreaterThanOrEqual(3);
     for (const line of forbids) {
       expect(line).toContain("matrix.node-version != 20");
     }
     expect(ci).toContain("npm run test:taxonomy");
-    expect(ci).not.toMatch(/run: npm run test:l3-cassette/);
+    // The l3-cassette job runs exactly when an @l3 test exists (see the
+    // npm test aggregate check above).
+    const hasL3 = selectLayerTestFiles(repoRoot, "l3-cassette").length > 0;
+    expect(/run: npm run test:l3-cassette/.test(ci)).toBe(hasL3);
   });
 });

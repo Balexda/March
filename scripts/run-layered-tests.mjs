@@ -179,8 +179,9 @@ export function countQuarantinedTestFiles(rootDir) {
 }
 
 // Per-file tallies from vitest's JSON reporter output. Paths are made
-// repo-relative so the report reads the same locally and in CI.
-export function summarizeVitestReport(report, rootDir) {
+// repo-relative so the report reads the same locally and in CI. A selected
+// file the report does not mention counts as one that ran no tests.
+export function summarizeVitestReport(report, rootDir, selected = []) {
   const files = [];
   for (const result of report?.testResults ?? []) {
     const counts = { passed: 0, failed: 0, notRun: 0 };
@@ -198,6 +199,12 @@ export function summarizeVitestReport(report, rootDir) {
       ? toPosixPath(path.relative(rootDir, name))
       : toPosixPath(name);
     files.push({ path: relative, ...counts });
+  }
+  const reported = new Set(files.map((file) => file.path));
+  for (const relativePath of selected) {
+    if (!reported.has(relativePath)) {
+      files.push({ path: relativePath, passed: 0, failed: 0, notRun: 0 });
+    }
   }
   files.sort((a, b) => a.path.localeCompare(b.path));
 
@@ -344,6 +351,7 @@ function runLayer(layerName, rootDir = process.cwd()) {
     const summary = summarizeVitestReport(
       JSON.parse(fs.readFileSync(reportPath, "utf8")),
       rootDir,
+      selected,
     );
     for (const line of formatSkipReport(layer.script, summary)) {
       console.log(line);
