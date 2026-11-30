@@ -590,7 +590,7 @@ exit 0
     it("claude-code: a worker whose change lands also keeps its stderr", async () => {
       const stack = await startStack();
       const job = await spawn(stack, { backend: "claude-code", prompt: "LANE_SCENARIO=commit", branch: "smithy/cut/stderr-commit" });
-      expect(failureReason(job)).toBe("pr_failed");
+      expect(job.status, JSON.stringify(job.error)).toBe("succeeded");
       expect(artifactText(stack, job, "spawn-output.log")).not.toContain(AGENT_STDERR);
       expect(artifactText(stack, job, "spawn-stderr.log").split("\n")).toContain(AGENT_STDERR);
     }, 180_000);
