@@ -136,8 +136,9 @@ available artifact identifiers. Stable reasons are `spawn_failed`,
 `push_failed`, `pr_failed`, `timeout`, and `persistence`. `spawn_failed` means
 the spawn failed before its worker produced a patch (Castra, Docker, Tessera,
 the agent, a leftover branch); Hatchery's job record names the launch-failure
-class, and the diagnostic is that class's fixed text. `extraction_rejected` is
-only a worker patch that was produced and then refused. A Brood older than
+class, and the diagnostic is that class's fixed text. A deadline expiry and a
+failed attempt binding keep `timeout` and `persistence`. `extraction_rejected`
+is a worker that exited 0 without yielding an eligible patch. A Brood older than
 `spawn_failed` rejects it, so Brood is upgraded with or before Hatchery.
 
 `POST /integration-attempts/:attemptId/confirm-failure` returns the attempt

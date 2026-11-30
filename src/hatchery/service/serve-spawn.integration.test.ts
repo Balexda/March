@@ -114,8 +114,12 @@ RECORDED
     git commit -q --allow-empty -m "an empty commit"
     say "Committed nothing." ;;
   *LANE_SCENARIO=conflict*)
-    # Long enough for the test to move the steward checkout under the snapshot.
-    sleep 8
+    # Wait until the test has moved the steward checkout and released us.
+    i=0
+    until [ -f /march/lane-release ]; do
+      i=$((i + 1)); if [ "$i" -gt 600 ]; then echo 'fake-agent: never released' >&2; exit 42; fi
+      sleep 0.2
+    done
     printf 'agent edit\n' > README.md
     git commit -qam "agent edits README"
     say "Edited README.md." ;;
@@ -828,13 +832,18 @@ exit 0
     const branch = "smithy/cut/conflict";
     const id = await submit(stack, { backend: "codex", prompt: "LANE_SCENARIO=conflict", branch });
     // Once the worker is running (its snapshot taken), move the checkout.
-    for (let i = 0; daemon!.docker(["ps", "-q", "--filter", "name=march-spawn-"]) === ""; i++) {
+    let container = "";
+    for (let i = 0; !(container = daemon!.docker(["ps", "--filter", "name=march-spawn-", "--format", "{{.Names}}"])); i++) {
       if (i > 600) throw new Error("worker container never started");
       await new Promise((r) => setTimeout(r, 100));
     }
     const worktree = managerWorktree(stack, branch);
     fs.writeFileSync(path.join(worktree, "README.md"), "steward edit\n");
     git(worktree, "-c", "commit.gpgsign=false", "commit", "-qam", "steward edits README");
+    // Only now let the agent make its own edit (the worker waits for this file).
+    const release = path.join(caseDir, "lane-release");
+    fs.writeFileSync(release, "go\n");
+    daemon!.docker(["cp", release, `${container}:/march/lane-release`]);
     const job = await poll(id);
     expectReported(job, {
       class: "patch_conflict", retry: "auto", reason: "patch_conflict",
