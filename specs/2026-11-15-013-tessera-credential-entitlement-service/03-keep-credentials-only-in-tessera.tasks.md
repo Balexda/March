@@ -18,7 +18,7 @@
 
 - [ ] **Isolate the Tessera secret store**
 
-  Extend `docker/tessera.docker-compose.yml` and Tessera startup validation for AS 3.1, AS 3.2 and AS 3.5. Resolve SD-001 and SD-006 before forging this slice.
+  Extend `docker/tessera.docker-compose.yml` and Tessera startup validation for AS 3.1, AS 3.2 and AS 3.5. SD-001 and SD-006 are resolved: the secret store is the `march-tessera-secrets` named volume.
 
   _Acceptance criteria_
   - Rendered compose mounts the provider secret store only in Tessera. Tessera has no host HOME mount, publishes on loopback only and joins the March network.
@@ -51,7 +51,7 @@
 
 - [ ] **Wire per-service Tessera access into stack startup**
 
-  Extend `src/stack/services.ts`, `src/stack/up.ts` and affected compose assets for AS 3.3. Forge this slice after SD-002 and SD-007 are resolved and US2 production authorization is available. US5 owns steward key delivery, and US6 owns consumer call-site migration.
+  Extend `src/stack/services.ts`, `src/stack/up.ts` and affected compose assets for AS 3.3. SD-002 and SD-007 are resolved (digests only; fresh keys per `march up`). Forge this slice once US2 production authorization is available. Castra is one of the managed consumers: its key lets it request steward session keys and grants no GitHub identity. US5 owns steward session key delivery, and US6 owns consumer call-site migration.
 
   _Acceptance criteria_
   - Tessera starts after the March network is available and becomes ready before consumers start. A bounded startup failure prevents dependent services from starting.
@@ -68,15 +68,17 @@ Both slices follow [March's vision](../../docs/vision.md) and [operating philoso
 
 | ID | Title | Source Category | Impact | Confidence | Origin |
 |----|-------|-----------------|--------|------------|--------|
-| SD-001 | Provider secret store | Non-Functional Quality | High | Medium | spec:SD-001 |
-| SD-002 | Plaintext service key persistence | Domain & Data Model | High | Medium | spec:SD-002 |
-| SD-003 | Steward key delivery | Interaction & UX | Medium | Low | spec:SD-003 |
-| SD-004 | Steward commit identity | Domain & Data Model | High | Medium | spec:SD-004 |
-| SD-005 | Steward workflow-file permissions | Integration | Medium | Medium | spec:SD-005 |
-| SD-006 | Mandatory stdin import conflicts with open SD-001 | plan-review:Internal contradiction | Important | Low | spec:SD-006 |
-| SD-007 | Per-service key isolation conflicts with open SD-002 | plan-review:Internal contradiction | Important | Low | spec:SD-007 |
 
-SD-006 and SD-007 stay open until the parent spec records their resolution. Slice 1 must not be forged until SD-001 and SD-006 are both resolved, and Slice 2 must not be forged until SD-002 and SD-007 are both resolved.
+### Resolved
+
+The parent spec resolved these on 2026-11-29; see its Specification Debt section.
+
+- **SD-001, SD-006** (provider secret store): the `march-tessera-secrets` named volume, filled by `march tessera secrets import`. Slice 1 migrates off the interim `~/.march/tessera` host directory.
+- **SD-002, SD-007** (service key persistence and isolation): Tessera keeps only key digests, and `march up` mints and injects fresh per-service keys on every run.
+- **SD-003** (steward key delivery): Castra requests a key per steward session from Tessera, using the key this slice gives it. US5 delivers it.
+- **SD-004** (steward commit identity) and **SD-005** (workflow-file pushes): US5 concerns, recorded in the parent spec.
+
+These resolutions lift only the debt gates. Slice 2 still waits for US2 production authorization, as its task says.
 
 ## Open Implementation Questions
 <!-- audience: builder; mode: reference; length: one table row per question; diagram: optional; examples: discouraged -->
