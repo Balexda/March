@@ -1,32 +1,9 @@
 // Spawn Output Extraction — Feature 5, User Story 1 / Slice 1 (the capture
 // boundary). Spec: specs/2026-05-21-005-spawn-output-extraction/.
 //
-// SCOPE / WIRING: this module is intentionally a pure, service-free boundary
-// and is NOT yet wired into the live dispatch path. Production patch capture
-// today is the deterministic git-commit harness, NOT this module: the spawn
-// container scaffolds its own git and emits a `__MARCH_PATCH_B64__` sentinel
-// (`composeGitScaffoldedEntrypoint`, src/spawn/backends.ts), which Hatchery
-// reads + applies via `extractPatchFromSpawnOutput` /
-// `applyPatchToManagerWorktree` (src/hatchery/spawn-handoff.ts). That sentinel
-// path exists *because* scraping the agent's JSON stdout for patch bytes
-// truncated large patches ("corrupt patch" bug); patch bytes must keep coming
-// from the git diff, not from re-parsed JSON.
-//
-// ROLE (settled on PR #344): the sentinel harness recovers *only* the patch
-// bytes — every other piece of backend output (summary, metadata, diagnostics,
-// failure context) is dropped on the floor today. And it works only because the
-// spawn is not yet truly locked down: the container is trusted to scaffold its
-// own git and emit the sentinel. Both of those are the gap this feature fills.
-//
-// So the division of labor is: this envelope is the durable capture of the
-// backend's JSON output — the context the sentinel path loses — and it becomes
-// the patch-carrying path too once spawns are sandboxed and can no longer
-// self-scaffold git. The later slices add an `OutputSource` adapter for
-// `"container"` that wraps the existing container-log read, then layer
-// validation (US2), a persisted backend-neutral result (US3), and the Steward
-// handoff (US4) on top. Until the sandbox lockdown lands, the sentinel diff
-// remains the source of truth for the patch and this envelope carries the
-// surrounding context alongside it.
+// The live Hatchery path obtains the patch from the bounded worker-result
+// directory. This standalone envelope parses backend JSON output.
+
 export type SpawnOutputSourceLabel =
   | "container"
   | "castra-session"

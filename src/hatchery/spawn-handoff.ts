@@ -7,7 +7,6 @@ import {
   formatMissingBackendAuthError,
   missingCredentialMounts,
   missingRequiredEnvVars,
-  PATCH_SENTINEL,
   type SpawnBackend,
 } from "../spawn/backends.js";
 import {
@@ -16,6 +15,8 @@ import {
   createSpawnContainer,
   LaunchError,
   readSpawnContainerLogs,
+  readSpawnWorkerPatch,
+  readSpawnWorkerResult,
   removeSpawnContainer,
   startSpawnContainer,
   waitForSpawnContainer,
@@ -107,7 +108,8 @@ import {
   type LaunchFailure,
   type LaunchFailureClass,
 } from "./launch-failure.js";
-import { collisionFailure, workerExitFailure } from "./launch-failure-evidence.js";
+import { agentDeclinedFailure, collisionFailure, headCommit } from "./launch-failure-evidence.js";
+import { RESULT_FAILURE_REASONS, WORKER_RESULT_TIMEOUT_MS, type PatchFailureReason, type ResultRetrieval, type WorkerResult } from "../spawn/worker-result.js";
 import { INVALID_BASE_BRANCH, inlineCode, isGitBranchName, shellArgument } from "./git-branch-name.js";
 import { dispatchReasonCode } from "./dispatch-reason.js";
 import { attemptDeadlineSignal, stewardDeadlineExpired, stewardTimeRemaining, withStewardDeadline } from "./integration-deadline.js";
@@ -173,7 +175,7 @@ export interface HatcherySpawnOptions {
   readonly toolchain?: string;
   /**
    * Repo-relative plan artifacts this dispatch builds from (the slice's task
-   * file and its parent spec). When the agent declines (exit 3, no commit),
+   * file and its parent spec). When the worker reports no changes,
    * Hatchery records each one's blob id at the snapshot base so the legate can
    * re-dispatch once the plan changes (`agent_declined`).
    */
@@ -349,7 +351,7 @@ export function classifyLaunchThrow(err: unknown, stage: SpawnFailureStage): Lau
  * write that fails at any stage is also `spawn_failed`, with the `persistence`
  * class's text: the failure is Hatchery's storage, not the worker's output. A
  * worker that exited 0 but whose output yielded no eligible patch (no patch
- * line, an empty patch, or one the eligibility check refused) is
+ * file, an empty patch, or one the eligibility check refused) is
  * `extraction_rejected`.
  */
 export function integrationFailureReason(
@@ -632,35 +634,33 @@ export function buildSpawnCommitPrompt(operatorPrompt: string): string {
   ].join("\n");
 }
 
-export function extractPatchFromSpawnOutput(output: string): string {
-  // The deterministic in-container wrapper prints
-  // `__MARCH_PATCH_B64__:<base64 of git diff base..HEAD>` as its final stdout
-  // line, after the agent has committed its work. Decode that — we never scrape
-  // the agent's free-text `agent_message`, which truncated on large patches and
-  // produced the downstream "corrupt patch" failure (the bug this fix removes).
-  const encoded = lastPatchSentinel(output);
-  if (encoded === null) {
-    throw new HatcherySpawnError(
-      `Spawn produced no committed patch: the \`${PATCH_SENTINEL}\` sentinel line ` +
-        "was absent from its output. The worker is expected to commit its change in " +
-        "the container-local git repo; the wrapper then emits the patch.",
-    );
+class PatchRejection extends Error {
+  constructor(readonly reason: PatchFailureReason, options?: ErrorOptions) {
+    super(`Worker patch rejected (${reason})`, options);
   }
+}
 
-  const patch = Buffer.from(encoded, "base64").toString("utf-8");
-  if (patch.trim().length === 0) {
-    throw new HatcherySpawnError(
-      "Spawn emitted an empty committed patch; the worker produced no diff.",
-    );
+function validateWorkerPatch(
+  file: Awaited<ReturnType<typeof readSpawnWorkerPatch>>,
+  metadata: NonNullable<WorkerResult["patch"]>,
+  worktree: string,
+): string {
+  if (file.kind === "absent") throw new PatchRejection("patch_missing");
+  if (file.kind === "oversized") throw new PatchRejection("patch_oversized");
+  if (file.kind !== "entry" || !file.bytes) throw new PatchRejection("patch_not_regular_file");
+  if (!file.bytes.length) throw new PatchRejection("patch_empty");
+  const sha256 = crypto.createHash("sha256").update(file.bytes).digest("hex");
+  if (file.bytes.length !== metadata.byteLength || sha256 !== metadata.sha256.toLowerCase()) {
+    throw new PatchRejection("patch_mismatch");
   }
-  if (!patch.includes("diff --git ")) {
-    throw new HatcherySpawnError(
-      "Spawn patch sentinel did not decode to a git diff (no `diff --git` header). " +
-        "The wrapper output may be corrupted.",
-    );
+  let patch: string;
+  try {
+    patch = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(file.bytes);
+  } catch (cause) {
+    throw new PatchRejection("patch_not_utf8", { cause });
   }
-  assertPatchPathsSafe(patch);
-  return normalizeTrailingNewline(patch);
+  validatePatchText(patch, worktree);
+  return patch;
 }
 
 const GIT_QUOTE_ESCAPES: Readonly<Record<string, number>> = {
@@ -724,6 +724,7 @@ interface PatchFileOp {
   readonly newPath: string;
   /** The block carries `copy from`/`copy to`: the old path is left unchanged. */
   readonly copy: boolean;
+  readonly block: string;
 }
 
 /**
@@ -769,7 +770,7 @@ function patchFileOps(patch: string): PatchFileOp[] {
         "Spawn patch has an unparseable `diff --git` header; refusing to apply.",
       );
     }
-    ops.push({ oldPath, newPath, copy: /^copy from /m.test(block) });
+    ops.push({ oldPath, newPath, copy: /^copy from /m.test(block), block });
   }
   return ops;
 }
@@ -809,33 +810,155 @@ function patchHasRealChange(patch: string): boolean {
   );
 }
 
-const PATCH_SENTINEL_RE = new RegExp(`^${PATCH_SENTINEL}:(.*)$`);
-
-/** The base64 payload of the LAST patch-sentinel line, or null if none. */
-function lastPatchSentinel(output: string): string | null {
-  const lines = output.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const match = lines[i].match(PATCH_SENTINEL_RE);
-    if (match) return match[1].trim();
+function worktreeLink(pathname: string): string | undefined {
+  try {
+    return fs.readlinkSync(pathname);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EINVAL" || code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw error;
   }
-  return null;
 }
 
-/**
- * Reject a decoded patch that touches an absolute path or escapes the worktree
- * via `..` (the 2026-05-21-005 spec's untrusted-input contract). A patch from
- * `git diff` is always repo-relative, so this only fires on a tampered or
- * malformed sentinel — but it keeps the downstream `git apply` from writing
- * outside the manager worktree.
- */
-function assertPatchPathsSafe(patch: string): void {
-  for (const candidate of patchHeaderPaths(patch)) {
-    if (candidate.startsWith("/") || candidate.split("/").includes("..")) {
-      throw new HatcherySpawnError(
-        `Spawn patch references an unsafe path "${candidate}" ` +
-          "(absolute or parent-directory escape); refusing to apply.",
-      );
+/** Validate the diff against the destination before recording it as eligible. */
+export function validatePatchText(patch: string, worktree: string): void {
+  const ops = patchFileOps(patch);
+  if (!ops.length) throw new HatcherySpawnError("Worker patch has no git diff header.");
+  const links = new Map<string, string>();
+  const replaced = new Set<string>();
+  for (const { oldPath, newPath, copy, block } of ops) {
+    for (const candidate of [oldPath, newPath]) {
+      if (path.isAbsolute(candidate) || candidate.split("/").some((part) => !part || part === "." || part === "..") || candidate.includes("\0")) {
+        throw new HatcherySpawnError("Spawn patch references an unsafe path; refusing to apply.");
+      }
     }
+    if (!copy) replaced.add(oldPath);
+    replaced.add(newPath);
+    const hunkStart = block.search(/^@@ /m);
+    const header = hunkStart === -1 ? block : block.slice(0, hunkStart);
+    for (const [, label, raw] of header.matchAll(/^(---|\+\+\+|rename from|rename to|copy from|copy to) (.+)$/gm)) {
+      const hunkPath = label === "---" || label === "+++";
+      const from = label === "---" || label.endsWith("from");
+      const name = from ? oldPath : newPath;
+      const expected = hunkPath ? (from ? "a/" : "b/") + name : name;
+      const token = hunkPath ? raw.replace(/\t.*$/, "") : raw;
+      const decoded = token.startsWith('"') ? decodeGitQuotedPath(token) : token;
+      if (decoded !== expected && !(hunkPath && decoded === "/dev/null")) {
+        throw new HatcherySpawnError("Spawn patch has inconsistent paths; refusing to apply.");
+      }
+    }
+    const modes = [...header.matchAll(/^(?:new file mode|new mode|index [\da-fA-F]+\.\.[\da-fA-F]+) ([^\n]+)$/gm)];
+    const mode = modes[0]?.[1].trim();
+    if (modes.length > 1 || (mode !== undefined && !/^[0-7]{6}$/.test(mode))) {
+      throw new HatcherySpawnError("Spawn patch has ambiguous file modes; refusing to apply.");
+    }
+    const modeIsLink = mode !== undefined && (Number.parseInt(mode, 8) & 0o170000) === 0o120000;
+    const deleted = /^deleted file mode /m.test(header);
+    if (deleted && mode !== undefined) {
+      throw new HatcherySpawnError("Spawn patch has ambiguous file modes; refusing to apply.");
+    }
+    if (deleted || (mode !== undefined && !modeIsLink)) continue;
+
+    const existingLink = worktreeLink(path.join(worktree, oldPath));
+    if (!modeIsLink && existingLink === undefined) continue;
+    if (/^GIT binary patch$/m.test(header)) {
+      throw new HatcherySpawnError("Spawn patch contains a binary symbolic link; refusing to apply.");
+    }
+    const original = existingLink ?? "";
+    const target = hunkStart === -1 ? original : patchedLinkTarget(block.slice(hunkStart), original);
+    if (!target || target.includes("\0")) {
+      throw new HatcherySpawnError("Spawn patch has an invalid symbolic link target; refusing to apply.");
+    }
+    if (links.has(newPath)) {
+      throw new HatcherySpawnError("Spawn patch has duplicate symbolic link changes; refusing to apply.");
+    }
+    links.set(newPath, target);
+  }
+  for (const [name, target] of links) {
+    assertLinkInsideWorktree(worktree, name, target, links, replaced);
+  }
+}
+
+/** Reconstruct the entire link target, including unchanged lines between hunks. */
+function patchedLinkTarget(hunks: string, original: string): string {
+  const before = original.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const after: string[] = [];
+  let offset = 0;
+  let consumed = 0;
+  const invalid = () => new HatcherySpawnError("Spawn patch has an invalid symbolic link hunk; refusing to apply.");
+  for (const hunk of hunks.matchAll(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@[^\n]*\n([\s\S]*?)(?=^@@ |(?![\s\S]))/gm)) {
+    if (hunk.index !== consumed) throw invalid();
+    consumed += hunk[0].length;
+    const oldCount = Number(hunk[2] ?? 1);
+    const newCount = Number(hunk[3] ?? 1);
+    const start = Number(hunk[1]) - (oldCount ? 1 : 0);
+    if (start < offset || start > before.length) throw invalid();
+    after.push(...before.slice(offset, start));
+    offset = start;
+    let added = 0;
+    const lines = hunk[4].split("\n");
+    lines.pop();
+    for (let i = 0; i < lines.length; i++) {
+      const prefix = lines[i][0];
+      let line = lines[i].slice(1) + "\n";
+      if (lines[i + 1] === "\\ No newline at end of file") {
+        line = line.slice(0, -1);
+        i++;
+      }
+      if (prefix !== "+" && prefix !== "-" && prefix !== " ") throw invalid();
+      if (prefix !== "+" && before[offset++] !== line) throw invalid();
+      if (prefix !== "-") {
+        after.push(line);
+        added++;
+      }
+    }
+    if (offset - start !== oldCount || added !== newCount) throw invalid();
+  }
+  if (consumed !== hunks.length) throw invalid();
+  return after.concat(before.slice(offset)).join("");
+}
+
+/** Walk components in filesystem order, including links introduced by this patch. */
+function assertLinkInsideWorktree(
+  worktree: string,
+  name: string,
+  target: string,
+  links: ReadonlyMap<string, string>,
+  replaced: ReadonlySet<string>,
+): void {
+  const pending: string[] = [];
+  const resolved: string[] = [];
+  let followed = 0;
+  const unsafe = () => new HatcherySpawnError("Spawn patch references an unsafe symbolic link; refusing to apply.");
+  const enqueueTarget = (link: string) => {
+    if (path.isAbsolute(link)) {
+      const root = fs.realpathSync(worktree);
+      const prefix = [path.resolve(worktree), root].find((base) => link === base || link.startsWith(base + "/"));
+      if (!prefix) throw unsafe();
+      link = link.slice(prefix.length);
+      resolved.length = 0;
+    }
+    pending.push(...link.split("/").reverse());
+  };
+  enqueueTarget(target);
+  if (!path.isAbsolute(target)) pending.push(...path.posix.dirname(name).split("/").reverse());
+  while (pending.length) {
+    const part = pending.pop()!;
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (!resolved.length) throw unsafe();
+      resolved.pop();
+      continue;
+    }
+    const relative = [...resolved, part].join("/");
+    const absolute = path.join(worktree, relative);
+    const link = links.get(relative) ?? (replaced.has(relative) ? undefined : worktreeLink(absolute));
+    if (link === undefined) {
+      resolved.push(part);
+      continue;
+    }
+    if (++followed > 40) throw unsafe();
+    enqueueTarget(link);
   }
 }
 
@@ -1029,16 +1152,6 @@ const NOOP_DISPATCH_TRACE: DispatchTrace = {
   traceparent: () => undefined,
   end: () => {},
 };
-
-// Strip only trailing newlines, then add exactly one. Unlike trimEnd(), this
-// preserves trailing whitespace-only context lines (e.g., " \n") that are part
-// of the hunk content — stripping them changes the hunk's line count and makes
-// `git apply` reject the patch as corrupt.
-function normalizeTrailingNewline(text: string): string {
-  let end = text.length;
-  while (end > 0 && text.charCodeAt(end - 1) === 0x0a) end--;
-  return text.slice(0, end) + "\n";
-}
 
 /**
  * The planning verb (`cut`, `render`, …) a spawn ran, from the Smithy command in
@@ -1248,6 +1361,48 @@ async function stopTimedOutSteward(
   await dispatch.spanAsync("steward.timeout.stop", () => castra.removeSession({
     sessionId, profile, pruneWorktree: false, traceKey, signal: AbortSignal.timeout(20_000),
   })).catch(() => {});
+}
+
+const RESULT_RETRIEVAL_DIAGNOSTICS = {
+  absent: "No worker result at the result location.",
+  malformed: "The worker result has invalid JSON or fields.",
+  unsupported_version: "The worker result schema version is unsupported.",
+  oversized: "The worker result exceeds the size limit.",
+  not_regular_file: "The worker result location is not a regular file in the result directory.",
+  inconsistent: "The worker result contradicts itself or its patch evidence.",
+  runtime_error: "The container runtime could not copy the worker result.",
+} satisfies Record<keyof typeof RESULT_FAILURE_REASONS | "runtime_error", string>;
+
+function saveWorkerResultEvidence(
+  spawnId: string,
+  homeDir: string | undefined,
+  containerExitCode: number,
+  retrieval: ResultRetrieval | { readonly status: "runtime_error" },
+): void {
+  const dir = hatcherySpawnLogDir(spawnId, homeDir);
+  const file = path.join(dir, "worker-result.json");
+  const temp = `${file}.tmp-${crypto.randomBytes(6).toString("hex")}`;
+  const evidence = {
+    spawnId,
+    status: retrieval.status,
+    containerExitCode,
+    retrievedAt: new Date().toISOString(),
+    ...(retrieval.status === "retrieved"
+      ? { result: retrieval.result }
+      : { diagnostic: RESULT_RETRIEVAL_DIAGNOSTICS[retrieval.status] }),
+  };
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(temp, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(temp, file);
+  } catch (err) {
+    try {
+      fs.rmSync(temp, { force: true });
+    } catch {
+      // Preserve the original write failure.
+    }
+    throw new SpawnRecordError(`Failed to save worker result evidence at "${file}": ${(err as Error).message}`);
+  }
 }
 
 export function createHatcherySpawnArtifacts(input: {
@@ -2220,6 +2375,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
 
     stage = "image_build";
     imageBuildStarted = true;
+    const snapshotBase = headCommit(managerWorktree);
     dispatch.span("image.build", (buildSpan) => {
       const handle = createBuildContext(managerWorktree);
       try {
@@ -2284,78 +2440,78 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       markSpawnRecordRunning(spawnId, containerId, input.homeDir);
     });
 
-    const waitResult = dispatch.span("spawn.end", () => {
-      const r = waitForSpawnContainer(containerId!, attempt ? stewardTimeRemaining(2_147_483_647) : undefined);
-      logs = readSpawnContainerLogs(containerId!);
-      markSpawnRecordStopped(spawnId, r.exitCode, input.homeDir);
-      return r;
-    });
+    const waitResult = dispatch.span("spawn.end", () =>
+      waitForSpawnContainer(containerId!, attempt ? stewardTimeRemaining(2_147_483_647) : undefined));
     exitCode = waitResult.exitCode;
-    // Agent-level failure detection runs BEFORE the exit-code gate: the codex
-    // CLI exits 0 even on `turn.failed` (an expired OAuth token makes the
-    // *process* succeed while the turn failed with "refresh token already
-    // used"). Keying off the exit code alone would miss that and let the spawn
-    // fall through to a confusing patch-extraction failure. Scanning the logs
-    // regardless of exit code makes the auth / rate-limit / timeout case a
-    // first-class alarm (march_spawn_agent_failures_total{reason}) and stamps
-    // the reason into the dispatch detail so the legate's circuit-breaker can
-    // read it. A clean run classifies as "none" and falls through.
+    // The read is capped by the Steward deadline. A result that arrives after
+    // it is a timeout, like the wait it follows, so the recorded reason and the
+    // job's class name the same failure.
+    const workerResult = await dispatch.spanAsync("spawn.result", async () =>
+      readSpawnWorkerResult(containerId!, attempt ? stewardTimeRemaining(WORKER_RESULT_TIMEOUT_MS) : undefined))
+      .catch(() => ({ status: "runtime_error" } as const));
+    dispatch.span("spawn.result.persist", () =>
+      saveWorkerResultEvidence(spawnId, input.homeDir, waitResult.exitCode, workerResult));
+    logs = readSpawnContainerLogs(containerId!);
+    markSpawnRecordStopped(spawnId, waitResult.exitCode, input.homeDir);
+    // Agent CLI events outrank retrieval errors and the worker's own result.
     agentFailureReason = classifyAgentFailure(logs);
+    const deadlinePassed = attempt !== undefined && stewardDeadlineExpired();
+    const result = workerResult.status === "retrieved" ? workerResult.result : undefined;
+    if (result) dispatch.setAttributes({ "march.spawn_outcome": result.outcome });
+
     if (agentFailureReason !== "none") {
-      const managerPrompt = buildManagerPrompt({
-        operatorPrompt: input.prompt,
-        mode: handoffMode,
-      });
-      const artifacts = createHatcherySpawnArtifacts({
-        spawnId,
-        homeDir: input.homeDir,
-        spawnOutput: logs,
-        patch: "",
-        managerPrompt,
-        metadata: metadataFor(input, manager, spawnId, branch, waitResult.exitCode, startedAt),
-      });
       recordAgentFailure({ backend: input.backend.name, profile, reason: agentFailureReason });
       dispatch.setAttributes({ "march.agent_failure_reason": agentFailureReason });
-      const agentClass = classForAgentFailure(agentFailureReason);
-      throw new HatcherySpawnError(
-        `Spawn ${spawnId} agent failure (exit ${waitResult.exitCode}); manager prompt was not sent. ` +
-          `[agent_failure_reason=${agentFailureReason}] Logs: ${artifacts.spawnOutputPath}`,
-        { class: agentClass, retry: DEFAULT_RETRY_POLICY[agentClass], reason: agentClass },
-      );
     }
 
-    if (waitResult.exitCode !== 0) {
-      const managerPrompt = buildManagerPrompt({
-        operatorPrompt: input.prompt,
-        mode: handoffMode,
+    const patchEligible = !deadlinePassed && agentFailureReason === "none" && result?.outcome === "patch_produced";
+    if (patchEligible) {
+      // Record token usage of the completed turn (codex emits it on the final
+      // `turn.completed` line) before moving on to patch extraction.
+      const tokenUsage = parseTokenUsage(logs);
+      if (tokenUsage) {
+        recordSpawnTokens({ backend: input.backend.name, profile, taskType, usage: tokenUsage });
+      }
+    }
+    const patchFile = patchEligible
+      ? await dispatch.spanAsync("spawn.patch", async () =>
+        readSpawnWorkerPatch(containerId!, attempt ? stewardTimeRemaining(WORKER_RESULT_TIMEOUT_MS) : undefined))
+        .catch(() => undefined)
+      : undefined;
+
+    let failure: LaunchFailure | undefined;
+    if (deadlinePassed || (attempt && stewardDeadlineExpired())) {
+      failure = launchFailureFromReason("timeout");
+    } else if (agentFailureReason !== "none") {
+      failure = launchFailureFromReason(classForAgentFailure(agentFailureReason));
+    } else if (workerResult.status === "runtime_error" || (result?.outcome === "patch_produced" && !patchFile)) {
+      failure = launchFailureFromReason("docker_error");
+    } else if (workerResult.status !== "retrieved") {
+      failure = launchFailureFromReason(RESULT_FAILURE_REASONS[workerResult.status]);
+    } else if (result?.outcome === "no_changes") {
+      failure = agentDeclinedFailure({
+        logs,
+        worktreePath: manager.worktreePath,
+        baseCommit: snapshotBase,
+        artifactPaths: input.artifactPaths,
       });
+    } else if (result?.outcome !== "patch_produced") {
+      failure = launchFailureFromReason("worker_exit");
+    }
+    if (failure) {
       const artifacts = createHatcherySpawnArtifacts({
         spawnId,
         homeDir: input.homeDir,
         spawnOutput: logs,
         patch: "",
-        managerPrompt,
-        metadata: metadataFor(input, manager, spawnId, branch, waitResult.exitCode, startedAt),
+        managerPrompt: buildManagerPrompt({ operatorPrompt: input.prompt, mode: handoffMode }),
+        metadata: metadataFor(input, manager, spawnId, branch, exitCode, startedAt, result?.patch),
       });
-      // `agent_declined` (held until the plan changes) for the scaffold's
-      // "real no-op", else `worker_exit` (retried).
-      const failure = workerExitFailure({
-        exitCode: waitResult.exitCode,
-        logs,
-        worktreePath: manager.worktreePath,
-        artifactPaths: input.artifactPaths,
-      });
+      const diagnostic = agentFailureReason === "none" ? failure.reason : `[agent_failure_reason=${agentFailureReason}]`;
       throw new HatcherySpawnError(
-        `Spawn ${spawnId} exited ${waitResult.exitCode}; manager prompt was not sent. Logs: ${artifacts.spawnOutputPath}`,
+        `Spawn ${spawnId} exited ${exitCode} (${diagnostic}); manager prompt was not sent. Logs: ${artifacts.spawnOutputPath}`,
         failure,
       );
-    }
-
-    // Record token usage of the completed turn (codex emits it on the final
-    // `turn.completed` line) before moving on to patch extraction.
-    const tokenUsage = parseTokenUsage(logs);
-    if (tokenUsage) {
-      recordSpawnTokens({ backend: input.backend.name, profile, taskType, usage: tokenUsage });
     }
 
     // Patch extraction persists the backend-neutral result. Handoff eligibility
@@ -2363,7 +2519,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
     stage = "patch_extract";
     stewardTimeRemaining(1);
     try {
-      const patch = extractPatchFromSpawnOutput(logs);
+      const patch = validateWorkerPatch(patchFile!, result!.patch!, manager.worktreePath);
       updateSpawnRecordExtractionResult(
         spawnId,
         extractionSuccessResult({
@@ -2378,6 +2534,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       // worker's output. Reported as itself (`persistence`), never as a
       // rejected patch.
       if (err instanceof SpawnRecordError) throw err;
+      const reason = err instanceof PatchRejection ? err.reason : "patch_extraction_failed";
       const managerPrompt = buildManagerPrompt({
         operatorPrompt: input.prompt,
         mode: handoffMode,
@@ -2388,14 +2545,14 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
         spawnOutput: logs,
         patch: "",
         managerPrompt,
-        metadata: metadataFor(input, manager, spawnId, branch, waitResult.exitCode, startedAt),
+        metadata: metadataFor(input, manager, spawnId, branch, waitResult.exitCode, startedAt, result?.patch),
       });
       updateSpawnRecordExtractionResult(
         spawnId,
         extractionFailureResult({
           spawnId,
           backend: input.backend.name,
-          failureReason: "patch_extraction_failed",
+          failureReason: reason,
           diagnostic: (err as Error).message,
         }),
         input.homeDir,
@@ -2411,6 +2568,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       });
       throw new HatcherySpawnError(
         `${(err as Error).message} Logs: ${artifacts.spawnOutputPath}`,
+        launchFailureFromReason(reason),
       );
     }
 
@@ -2424,7 +2582,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       if (attempt) {
         const artifacts = createHatcherySpawnArtifacts({
           spawnId, homeDir: input.homeDir, spawnOutput: logs, patch: "", managerPrompt: "",
-          metadata: metadataFor(input, manager, spawnId, branch, waitResult.exitCode, startedAt),
+          metadata: metadataFor(input, manager, spawnId, branch, waitResult.exitCode, startedAt, result?.patch),
         });
         Object.assign(attempt.artifacts, { artifactsDir: artifacts.dir });
       }
@@ -2456,6 +2614,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
         branch,
         waitResult.exitCode,
         startedAt,
+        result?.patch,
         eligibility.handoff,
       ),
     });
@@ -2558,7 +2717,10 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       (err instanceof LaunchError && /timed out/.test(err.message)) ||
       (err instanceof StewardApplyError && err.application.diagnostic === "timeout");
     let thrownClass = err instanceof IntegrationOutcomeError ? launchFailureOf(err)
-      : timeout ? launchFailureOf(err) ?? launchFailureFromReason("timeout")
+      // A recorded timeout always carries the timeout class: a failure built
+      // before the deadline passed (a decline still collecting evidence) must
+      // not keep its own class under a timeout reason.
+      : timeout ? launchFailureFromReason("timeout")
       : classifyLaunchThrow(err, stage);
     let terminalError: IntegrationOutcomeError | undefined;
     // Set when recording the outcome replaced the failure: the job then
@@ -2747,6 +2909,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       dispatch.setAttributes({
         "march.failure_class": launchFailure.class,
         "march.retry_policy": launchFailure.retry,
+        "march.failure_reason": launchFailure.reason,
       });
     }
     if (!terminalError && selfHeal?.verdict.kind === "unsafe") {
@@ -2808,6 +2971,7 @@ function metadataFor(
   branch: string,
   exitCode: number,
   startedAt: string,
+  workerPatch?: WorkerResult["patch"],
   handoff?: StewardHandoffInput,
 ): Record<string, unknown> {
   return {
@@ -2820,6 +2984,7 @@ function metadataFor(
     exitCode,
     startedAt,
     completedAt: new Date().toISOString(),
+    ...(workerPatch && { workerPatch }),
     ...(handoff
       ? {
           handoff: {

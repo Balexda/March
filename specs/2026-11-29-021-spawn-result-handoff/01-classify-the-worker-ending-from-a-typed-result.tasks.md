@@ -16,7 +16,7 @@
 
 ### Tasks
 
-- [ ] **Write the versioned worker result from the scaffold**
+- [x] **Write the versioned worker result from the scaffold**
 
   Update the scaffold in `src/spawn/backends.ts` to clear the handoff location after the agent ends and write the final result last. Cover AS 1.1–AS 1.6.
 
@@ -27,7 +27,7 @@
   - Graceful stop during the agent run produces no patch. A hard kill before scaffold completion leaves no scaffold result.
   - Preserve container exit codes, the entrypoint form for in-container telemetry, and legacy dispatch's transcript echo and exit status.
 
-- [ ] **Retrieve and validate the result after container stop**
+- [x] **Retrieve and validate the result after container stop**
 
   Add retrieval at the wait and cleanup boundary in `src/hatchery/spawn-handoff.ts`, using the runtime seam in `src/spawn/container-launch.ts` as needed. Cover AS 1.6, AS 1.7, and AS 1.10.
 
@@ -37,7 +37,7 @@
   - Accept only regular files without following links. Enforce the 64 KiB byte limit before reading past it, the depth-4 limit, and the 15-second retrieval deadline.
   - Apply the schema and consistency rules and distinguish all six unusable-result statuses from runtime errors. Exercise these boundaries through the runtime seam.
 
-- [ ] **Classify worker endings and report their failure evidence**
+- [x] **Classify worker endings and report their failure evidence**
 
   Replace exit-code and transcript verdict classification in `src/hatchery/spawn-handoff.ts` with one outcome mapping. Update the shared vocabulary in `src/hatchery/launch-failure.ts` and verify the Legate and Herald consumers. Cover AS 1.1–AS 1.10.
 

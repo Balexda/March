@@ -1,3 +1,4 @@
+import { MAX_PATCH_TEXT_BYTES } from "../../shared/patch-limit.js";
 import type { ExtractionBackend, ExtractionResult, SpawnPatch } from "./types.js";
 
 const EXTRACTION_BACKENDS: readonly ExtractionBackend[] = [
@@ -5,12 +6,7 @@ const EXTRACTION_BACKENDS: readonly ExtractionBackend[] = [
   "codex",
 ];
 
-/**
- * Upper bound (1 MiB) on a persisted validated patch. Bounds the `patchText`
- * payload accepted over the Brood HTTP surface so a client cannot push
- * unbounded spawn output into the registry (DoS / oversized-row guard).
- */
-export const MAX_PATCH_TEXT_BYTES = 1_048_576;
+export { MAX_PATCH_TEXT_BYTES } from "../../shared/patch-limit.js";
 
 function isBackend(value: unknown): value is ExtractionBackend {
   return (

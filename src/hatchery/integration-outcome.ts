@@ -35,6 +35,7 @@ const SPAWN_FAILED_DIAGNOSTICS: Readonly<Record<LaunchFailureClass, string>> = {
   castra_error: "Castra could not launch the Steward session.",
   docker_error: "Docker could not build or run the worker container.",
   timeout: diagnostics.timeout,
+  result_missing: "The worker result was missing or unusable.",
   worker_exit: "The worker exited with an error before producing a patch.",
   tessera_unreachable: "Hatchery could not reach Tessera or GitHub to pin the worker's base.",
   rate_limit: "The agent was rate-limited.",
