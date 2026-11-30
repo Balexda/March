@@ -613,9 +613,12 @@ export function readSpawnContainerLogs(
       // A caller that keeps stderr apart never gets it back in this message,
       // which reaches spans and job records: the stderr (the container's own,
       // then docker's error) is named by its file when it was saved, and is
-      // otherwise dropped.
+      // otherwise dropped. Node's own error message appends piped stderr, so
+      // only the exit status, signal or error code is reported.
+      const e = err as { status?: number | null; signal?: string | null; code?: string };
+      const how = e.status != null ? `exit ${e.status}` : e.signal ? `signal ${e.signal}` : (e.code ?? "unknown error");
       const where = stderrFd !== undefined ? `; its stderr is saved in ${opts.stderrPath}` : "";
-      throw new LaunchError(`docker logs failed for "${containerId}": ${(err as Error).message}${where}`);
+      throw new LaunchError(`docker logs failed for "${containerId}" (${how})${where}`);
     }
     const tail = stderrTail((err as { stderr?: unknown }).stderr);
     throw new LaunchError(

@@ -79,16 +79,14 @@ describe("readSpawnContainerLogs with stderrPath", () => {
 
   it("names the saved file, and never quotes it, when the read fails", () => {
     const file = path.join(dir, "spawn-stderr.log");
-    dockerLogs("", "agent: secret-ish diagnostic\nError: No such container: container-id\n", new Error("Command failed: docker logs container-id"));
+    dockerLogs("", "agent: secret-ish diagnostic\nError: No such container: container-id\n", Object.assign(new Error("Command failed: docker logs container-id"), { status: 1 }));
     let message = "";
     try {
       readSpawnContainerLogs("container-id", { stderrPath: file });
     } catch (err) {
       message = (err as Error).message;
     }
-    expect(message).toBe(
-      `docker logs failed for "container-id": Command failed: docker logs container-id; its stderr is saved in ${file}`,
-    );
+    expect(message).toBe(`docker logs failed for "container-id" (exit 1); its stderr is saved in ${file}`);
     expect(fs.readFileSync(file, "utf-8")).toContain("No such container");
   });
 
@@ -96,11 +94,20 @@ describe("readSpawnContainerLogs with stderrPath", () => {
     const blocker = path.join(dir, "not-a-dir");
     fs.writeFileSync(blocker, "");
     childProcessMock.execFileSync.mockImplementationOnce(() => {
-      throw Object.assign(new Error("Command failed: docker logs container-id"), { stderr: Buffer.from("agent: diagnostic\n") });
+      // As Node builds it: the piped stderr is appended to the message.
+      throw Object.assign(new Error("Command failed: docker logs container-id\nagent: diagnostic\n"), {
+        status: 1,
+        stderr: Buffer.from("agent: diagnostic\n"),
+      });
     });
-    expect(() => readSpawnContainerLogs("container-id", { stderrPath: path.join(blocker, "spawn-stderr.log") })).toThrow(
-      /^docker logs failed for "container-id": Command failed: docker logs container-id$/,
-    );
+    let message = "";
+    try {
+      readSpawnContainerLogs("container-id", { stderrPath: path.join(blocker, "spawn-stderr.log") });
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toBe('docker logs failed for "container-id" (exit 1)');
+    expect(message).not.toContain("agent: diagnostic");
   });
 
   it("saves the file owner-only", () => {
