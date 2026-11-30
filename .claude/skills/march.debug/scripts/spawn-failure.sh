@@ -7,6 +7,8 @@
 #      (reason=hatchery_dispatch_failed) whose `detail` names the spawnId + log.
 #   2. ~/.march/logs/hatchery-spawns/<spawnId>/spawn-output.log — the codex CLI's
 #      line-delimited JSON events, where the actual error message appears.
+#   3. spawn-stderr.log beside it — the container's stderr (scaffold, git, the
+#      agent CLI), when Hatchery saved it. Printed as a tail; never parsed.
 #
 # This script walks #1 -> #2 and surfaces the codex error so you can pattern-
 # match the failure class.
@@ -19,7 +21,8 @@
 #   --all          Walk every hatchery_dispatch_failed entry (newest first),
 #                  not just the most recent. Use when N slices failed in the same
 #                  minute and you want to confirm a shared root cause.
-#   --lines <n>    Tail this many lines of each spawn-output.log (default 20).
+#   --lines <n>    Tail this many lines of each spawn-output.log and
+#                  spawn-stderr.log (default 20).
 #   --help         This help.
 #
 # Env overrides (default to ~/.march/...):
@@ -43,7 +46,7 @@ while [ $# -gt 0 ]; do
     --profile) PROFILE="${2:?}"; shift 2;;
     --all) ALL=1; shift;;
     --lines) LINES="${2:?}"; shift 2;;
-    --help|-h) sed -n '2,36p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
+    --help|-h) sed -n '2,39p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown flag: $1" >&2; exit "$EX_USAGE";;
   esac
 done
@@ -98,6 +101,12 @@ report_one() {
   else
     echo "  spawn-output.log not found. If the container exited instantly with no"
     echo "  log, suspect a broken image or codex CLI startup error."
+  fi
+  local stderr_file=""
+  [ -n "$log_file" ] && stderr_file="$(dirname "$log_file")/spawn-stderr.log"
+  if [ -n "$stderr_file" ] && [ -f "$stderr_file" ]; then
+    echo "--- last ${LINES} line(s) of spawn-stderr.log ---"
+    tail -n "$LINES" "$stderr_file" | sed 's/^/  /'
   fi
   echo
 }

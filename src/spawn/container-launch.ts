@@ -570,27 +570,109 @@ function forceRemoveContainer(containerId: string): void {
 const DOCKER_LOGS_TIMEOUT_MS = 15_000;
 
 /**
+ * Cap on the saved copy of a container's stderr. Only the last
+ * `SPAWN_STDERR_MAX_BYTES` are kept, after a one-line marker that says how
+ * much was dropped: the end of the stream is where a crash explains itself.
+ */
+export const SPAWN_STDERR_MAX_BYTES = 1024 * 1024;
+
+export interface ReadSpawnContainerLogsOptions {
+  /**
+   * Save the container's stderr to this file. The same `docker logs` call
+   * writes its stderr straight to the file (Docker keeps the two streams
+   * apart), and the file is then cut to its last
+   * {@link SPAWN_STDERR_MAX_BYTES}. Best-effort: if the file cannot be opened
+   * the read goes ahead without it, and the return value is the same stdout
+   * either way. Nothing parses the saved text.
+   */
+  readonly stderrPath?: string;
+}
+
+/**
  * The container's STDOUT, as text. `docker logs` replays a non-TTY container's
  * stderr on its own stderr, which is not returned (it is kept only for the
- * error message when the command itself fails). Whatever a caller parses or
- * classifies from this string — the patch sentinel, the scaffold's no-commit
- * line, the agent's JSON events — therefore has to be written to stdout.
+ * error message when the command itself fails, or saved to `stderrPath`).
+ * Whatever a caller parses or classifies from this string — the patch
+ * sentinel, the scaffold's no-commit line, the agent's JSON events — therefore
+ * has to be written to stdout.
  */
-export function readSpawnContainerLogs(containerId: string): string {
+export function readSpawnContainerLogs(
+  containerId: string,
+  opts: ReadSpawnContainerLogsOptions = {},
+): string {
+  const stderrFd = opts.stderrPath ? openStderrFile(opts.stderrPath) : undefined;
   try {
     const stdout = execFileSync("docker", ["logs", containerId], {
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", stderrFd ?? "pipe"],
       maxBuffer: DOCKER_OUTPUT_MAX_BUFFER,
       timeout: DOCKER_LOGS_TIMEOUT_MS,
     });
     return Buffer.isBuffer(stdout) ? stdout.toString("utf-8") : stdout;
   } catch (err) {
-    const tail = stderrTail((err as { stderr?: unknown }).stderr);
+    const stderr = stderrFd === undefined ? (err as { stderr?: unknown }).stderr : readFileTail(opts.stderrPath!);
+    const tail = stderrTail(stderr);
     throw new LaunchError(
       tail.length > 0
         ? `docker logs failed for "${containerId}":\n${tail}`
         : `docker logs failed for "${containerId}": ${(err as Error).message}`,
     );
+  } finally {
+    if (stderrFd !== undefined) {
+      closeQuietly(stderrFd);
+      boundStderrFile(opts.stderrPath!, SPAWN_STDERR_MAX_BYTES);
+    }
+  }
+}
+
+function openStderrFile(file: string): number | undefined {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    return fs.openSync(file, "w");
+  } catch {
+    return undefined; // the stderr copy is optional; the stdout read is not
+  }
+}
+
+function closeQuietly(fd: number): void {
+  try {
+    fs.closeSync(fd);
+  } catch {
+    // Already closed; nothing to recover.
+  }
+}
+
+function readFileTail(file: string): string {
+  try {
+    return fs.readFileSync(file, "utf-8").slice(-STDERR_TAIL_CHARS);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Keep the last `maxBytes` of a saved stderr file, after a marker line. A file
+ * that cannot be bounded is removed rather than left unbounded.
+ */
+export function boundStderrFile(file: string, maxBytes: number): void {
+  try {
+    const size = fs.statSync(file).size;
+    if (size <= maxBytes) return;
+    const tail = Buffer.alloc(maxBytes);
+    const fd = fs.openSync(file, "r");
+    try {
+      fs.readSync(fd, tail, 0, maxBytes, size - maxBytes);
+    } finally {
+      fs.closeSync(fd);
+    }
+    // Decoding a tail that starts mid-character yields U+FFFD for that one character.
+    const marker = `[march: ${size - maxBytes} earlier bytes of stderr dropped; the last ${maxBytes} are kept]\n`;
+    fs.writeFileSync(file, Buffer.concat([Buffer.from(marker), tail]));
+  } catch {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // Left as it is; the spawn does not depend on this copy.
+    }
   }
 }
 

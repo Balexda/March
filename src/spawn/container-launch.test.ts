@@ -1,7 +1,10 @@
 /**
  * @l2 @deterministic @ci
  */
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 /**
  * Tests for the container-launch module.
@@ -31,6 +34,7 @@ import {
   launchSpawnContainer,
   readSpawnContainerLogs,
   removeSpawnContainer,
+  SPAWN_STDERR_MAX_BYTES,
   startSpawnContainer,
   validateLaunchBindMounts,
   waitForSpawnContainer,
@@ -597,6 +601,64 @@ describe("container-launch", () => {
         ["logs", "container-id"],
         expect.objectContaining({ stdio: ["ignore", "pipe", "pipe"] }),
       );
+    });
+  });
+
+  describe("readSpawnContainerLogs with stderrPath", () => {
+    let dir: string;
+    beforeEach(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), "container-stderr-"));
+    });
+    afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    /** Stand in for `docker logs`: stdout returned, stderr written to the descriptor it was given. */
+    function dockerLogs(stdout: string, stderr: string, fail?: Error): void {
+      childProcessMock.execFileSync.mockImplementationOnce((_bin: string, _args: string[], opts: { stdio: unknown[] }) => {
+        const fd = opts.stdio[2];
+        if (typeof fd === "number") fs.writeSync(fd, stderr);
+        if (fail) throw fail;
+        return Buffer.from(stdout);
+      });
+    }
+
+    it("returns the same stdout and saves stderr from the same docker logs call", () => {
+      const file = path.join(dir, "nested", "spawn-stderr.log");
+      dockerLogs("Olympia\n", "warning: x\n");
+      expect(readSpawnContainerLogs("container-id", { stderrPath: file })).toBe("Olympia\n");
+      expect(childProcessMock.execFileSync).toHaveBeenCalledTimes(1);
+      expect(childProcessMock.execFileSync).toHaveBeenCalledWith(
+        "docker",
+        ["logs", "container-id"],
+        expect.objectContaining({ stdio: ["ignore", "pipe", expect.any(Number)] }),
+      );
+      expect(fs.readFileSync(file, "utf-8")).toBe("warning: x\n");
+    });
+
+    it("keeps the last SPAWN_STDERR_MAX_BYTES after a marker that says how much was dropped", () => {
+      const file = path.join(dir, "spawn-stderr.log");
+      dockerLogs("", "x".repeat(10) + "y".repeat(SPAWN_STDERR_MAX_BYTES));
+      readSpawnContainerLogs("container-id", { stderrPath: file });
+      expect(fs.readFileSync(file, "utf-8")).toBe(
+        `[march: 10 earlier bytes of stderr dropped; the last ${SPAWN_STDERR_MAX_BYTES} are kept]\n` + "y".repeat(SPAWN_STDERR_MAX_BYTES),
+      );
+    });
+
+    it("still reads stdout when the stderr file cannot be opened", () => {
+      const blocker = path.join(dir, "not-a-dir");
+      fs.writeFileSync(blocker, "");
+      childProcessMock.execFileSync.mockReturnValueOnce(Buffer.from("Olympia\n"));
+      expect(readSpawnContainerLogs("container-id", { stderrPath: path.join(blocker, "spawn-stderr.log") })).toBe("Olympia\n");
+      expect(childProcessMock.execFileSync).toHaveBeenCalledWith(
+        "docker",
+        ["logs", "container-id"],
+        expect.objectContaining({ stdio: ["ignore", "pipe", "pipe"] }),
+      );
+    });
+
+    it("keeps docker's own error in the LaunchError when the read fails", () => {
+      const file = path.join(dir, "spawn-stderr.log");
+      dockerLogs("", "Error: No such container: container-id\n", new Error("exit 1"));
+      expect(() => readSpawnContainerLogs("container-id", { stderrPath: file })).toThrow(/No such container: container-id/);
     });
   });
 

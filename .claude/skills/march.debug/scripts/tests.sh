@@ -115,6 +115,10 @@ expect "spawn-failure surfaces codex auth error" 0 "refresh token was already us
 expect "spawn-failure reports the most-recent spawnId" 0 "20260603-8da6e7" -- \
   env MARCH_LEGATE_HOME="$FIX/legate-home" MARCH_HATCHERY_LOG_DIR="$FIX/hatchery-logs" \
   bash "$DIR/spawn-failure.sh" --profile march
+# a saved stderr artifact is tailed beside the stdout log
+expect "spawn-failure tails spawn-stderr.log" 0 "Untrusted project-local configuration" -- \
+  env MARCH_LEGATE_HOME="$FIX/legate-home" MARCH_HATCHERY_LOG_DIR="$FIX/hatchery-logs" \
+  bash "$DIR/spawn-failure.sh" --profile march
 # --all should walk all three failed slices
 out=$(env MARCH_LEGATE_HOME="$FIX/legate-home" MARCH_HATCHERY_LOG_DIR="$FIX/hatchery-logs" \
   bash "$DIR/spawn-failure.sh" --profile march --all 2>/dev/null)

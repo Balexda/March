@@ -70,6 +70,7 @@ on `localhost` regardless of context.
 | `~/.march/legate/<profile>/legate-heartbeat.ndjson` | per-tick health |
 | `~/.march/legate/<profile>/legate-requests.ndjson` | **judgement requests — where the real Hatchery error detail lives when a spawn dies. `docker logs march-legate` will NOT show it.** |
 | `~/.march/logs/hatchery-spawns/<spawnId>/spawn-output.log` | the spawn-codex container's stdout (line-delimited JSON from the codex CLI). The auth-refresh failure emits `{"type":"error","message":"Your access token could not be refreshed..."}` here and **only** here. |
+| `~/.march/logs/hatchery-spawns/<spawnId>/spawn-stderr.log` | the same container's stderr (scaffold, git, the agent CLI; last 1 MiB), when Hatchery could read it. Nothing parses it, so a marker here does not change the failure class; `spawn-failure.sh` prints its tail. |
 | `~/.march/herald/<profile>.db` | Herald's sqlite event log — **read via the `/events` HTTP API, never direct sqlite.** |
 
 ### Fold + projection surfaces (HTTP)

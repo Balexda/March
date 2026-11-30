@@ -140,9 +140,13 @@ Steward-specific public interface details.
   `march-spawn: worker produced no commit and the worktree is clean` followed
   by exit 3 when the agent changed nothing. The no-commit line is printed only
   when git reports a clean tree: changes that could not be committed end the
-  worker with exit 4 and no such line. Terminal log capture returns the
-  container's stdout only, so an outcome a consumer classifies is never
-  reported on stderr.
+  worker with exit 4 and no such line. Terminal log capture
+  (`readSpawnContainerLogs`) returns the container's stdout only, so an
+  outcome a consumer classifies is never reported on stderr. A caller can ask
+  the same `docker logs` read to save the container's stderr to a file
+  (`stderrPath`), best-effort and cut to its last 1 MiB, only so an operator
+  can read it; the returned stdout is unchanged, and no consumer parses or
+  classifies the saved text.
 - Validated handoff eligibility only states that Spawn produced an eligible
   patch for the downstream manager or Steward boundary. Steward-specific role
   inputs, review behavior, and PR workflow remain outside this contract.
