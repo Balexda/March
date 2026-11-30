@@ -287,6 +287,12 @@ export interface SessionLogResponse {
  */
 export const WORKSPACE_RECLAIMING_CODE = "workspace_reclaiming";
 
+/**
+ * Why an integration attempt failed. `handoff_failed`: the patch was applied
+ * but the Steward could not be asked to review it. `commit_failed`,
+ * `push_failed` and `pr_failed` date from when Hatchery published; nothing
+ * records them now, and they stay so stored outcomes still parse.
+ */
 export const INTEGRATION_FAILURE_REASONS = [
   // The spawn failed before the worker produced a patch (Castra, Docker,
   // Tessera, the agent, a leftover branch, …). The launch-failure class on the
@@ -295,6 +301,7 @@ export const INTEGRATION_FAILURE_REASONS = [
   "extraction_rejected",
   "missing_lifecycle",
   "patch_conflict",
+  "handoff_failed",
   "commit_failed",
   "push_failed",
   "pr_failed",
@@ -337,6 +344,8 @@ interface IntegrationArtifacts {
   readonly stewardSessionId?: string;
   readonly worktreePath?: string;
   readonly artifactsDir?: string;
+  /** The branch the Steward works on and publishes from. */
+  readonly branch?: string;
 }
 
 export type PrIntegrationFailure = IntegrationArtifacts & {
@@ -350,12 +359,19 @@ export type PrIntegrationFailure = IntegrationArtifacts & {
   readonly pullRequest?: IntegrationPullRequestRecord;
 };
 
+/**
+ * A success is the handoff: the validated patch is applied in the Steward's
+ * checkout and the Steward was asked to review it. The Steward commits, pushes
+ * and opens the pull request afterwards, and reports each through Herald
+ * (`slice.steward.review`, `slice.steward.published`). `commit` and
+ * `pullRequest` appear only on results recorded while Hatchery published.
+ */
 export type PrIntegrationResult = PrIntegrationFailure | (IntegrationArtifacts & {
   readonly spawnId: string;
   readonly status: "succeeded";
   readonly application: IntegrationApplication;
-  readonly commit: IntegrationCommitRecord;
-  readonly pullRequest: IntegrationPullRequestRecord;
+  readonly commit?: IntegrationCommitRecord;
+  readonly pullRequest?: IntegrationPullRequestRecord;
 });
 
 export interface RegisterIntegrationAttempt {

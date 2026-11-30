@@ -127,19 +127,27 @@ changed binding returns 409.
 `PUT /integration-attempts/:attemptId/outcome` persists a
 `PrIntegrationResult` and returns it with 200. Repeating a write with the same
 result returns the persisted result. Different terminal results, unbound or
-fenced attempts, and late results other than a timeout return 409. Success
-requires a tracked spawn, the application result, the exact Git branch and
-commit SHA, and the PR record. A failure includes `completedAt`,
-`failureReason`, a redacted diagnostic of at most 500 characters, and any
-available artifact identifiers. Stable reasons are `spawn_failed`,
-`extraction_rejected`, `missing_lifecycle`, `patch_conflict`, `commit_failed`,
-`push_failed`, `pr_failed`, `timeout`, and `persistence`. `spawn_failed` means
-the spawn failed before its worker produced a patch (Castra, Docker, Tessera,
-the agent, a leftover branch); Hatchery's job record names the launch-failure
-class, and the diagnostic is that class's fixed text. A deadline expiry and a
-failed attempt binding keep `timeout` and `persistence`. `extraction_rejected`
-is a worker that exited 0 without yielding an eligible patch. A Brood older than
-`spawn_failed` rejects it, so Brood is upgraded with or before Hatchery.
+fenced attempts, and late results other than a timeout return 409. Success is
+the handoff to the Steward: it requires a tracked spawn, the application
+result, and the `branch` the Steward works on. It carries no commit and no pull
+request, because the Steward creates those afterwards and reports them to
+Herald. A success recorded while Hatchery published names its commit and PR
+record instead of the branch and is still accepted; one with neither is
+refused. Whatever a success carries must name one branch: the write is refused
+when `branch`, the commit's branch and the pull request's `headBranch` do not
+all agree, including a `branch` and a pull request with no commit. A failure includes `completedAt`, `failureReason`, a redacted
+diagnostic of at most 500 characters, and any available artifact identifiers.
+Stable reasons are `spawn_failed`, `extraction_rejected`, `missing_lifecycle`,
+`patch_conflict`, `handoff_failed` (the patch was applied but the Steward could
+not be asked to review it), `timeout`, and `persistence`. `commit_failed`,
+`push_failed` and `pr_failed` remain valid for stored outcomes; nothing records
+them now. `spawn_failed` means the spawn failed before its worker produced a
+patch (Castra, Docker, Tessera, the agent, a leftover branch); Hatchery's job
+record names the launch-failure class, and the diagnostic is that class's fixed
+text. A deadline expiry and a failed attempt binding keep `timeout` and
+`persistence`. `extraction_rejected` is a worker that exited 0 without yielding
+an eligible patch. A Brood older than `spawn_failed` rejects it, so Brood is
+upgraded with or before Hatchery.
 
 `POST /integration-attempts/:attemptId/confirm-failure` returns the attempt
 state after an atomic decision. An existing outcome wins. Otherwise Brood

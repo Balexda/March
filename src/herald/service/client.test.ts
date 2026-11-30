@@ -83,6 +83,56 @@ describe("HeraldClient", () => {
     await expect(client.integrationOutcome("slice/1")).rejects.toThrow("Brood integration outcome unavailable.");
   });
 
+  it("stewardReview() and stewardPublished() POST the typed results and surface Herald's refusal", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(201, { seq: 4, type: "slice.steward.review" }))
+      .mockResolvedValueOnce(jsonResponse(201, { seq: 5, type: "slice.steward.published" }))
+      .mockResolvedValueOnce(jsonResponse(404, { error: 'No slice "s9" in profile "march".' }))
+      .mockResolvedValueOnce(jsonResponse(409, { error: "The review verdict for this slice is steering." }));
+    const client = new HeraldClient({ baseUrl: "http://herald", fetchImpl });
+    const review = { profile: "march", sliceId: "s1", verdict: "passed" as const, summary: "ok" };
+    const published = {
+      profile: "march", sliceId: "s1", prNumber: 12, url: "https://github.com/acme/widgets/pull/12",
+      headSha: "a".repeat(40), headBranch: "smithy/forge/s1", draft: true, needsSteering: true,
+    };
+    expect((await client.stewardReview(review)).seq).toBe(4);
+    expect((await client.stewardPublished(published)).seq).toBe(5);
+    expect(fetchImpl.mock.calls.map((call) => call[0])).toEqual([
+      "http://herald/steward-report/review", "http://herald/steward-report/published",
+    ]);
+    expect(JSON.parse(String((fetchImpl.mock.calls[0][1] as RequestInit).body))).toEqual(review);
+    expect(JSON.parse(String((fetchImpl.mock.calls[1][1] as RequestInit).body))).toEqual(published);
+    await expect(client.stewardReview({ ...review, sliceId: "s9" })).rejects.toThrow('No slice "s9" in profile "march".');
+    await expect(client.stewardPublished({ ...published, draft: false }))
+      .rejects.toThrow("The review verdict for this slice is steering.");
+  });
+
+  it("stewardReview() and stewardPublished() send the attempt and reject a 201 that is not the stored event", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(201, { seq: 4, type: "slice.steward.review", attemptId: "attempt-1" }))
+      .mockResolvedValueOnce(new Response("", { status: 201 }))
+      .mockResolvedValueOnce(jsonResponse(201, { seq: 5, type: "slice.steward.review" }))
+      .mockResolvedValueOnce(jsonResponse(201, { type: "slice.steward.published" }))
+      .mockResolvedValueOnce(jsonResponse(201, { seq: "6", type: "slice.steward.published" }));
+    const client = new HeraldClient({ baseUrl: "http://herald", fetchImpl });
+    const review = { profile: "march", sliceId: "s1", attemptId: "attempt-1", verdict: "passed" as const };
+    const published = {
+      profile: "march", sliceId: "s1", attemptId: "attempt-1", prNumber: 12, url: "https://github.com/acme/widgets/pull/12",
+      headSha: "a".repeat(40), headBranch: "smithy/forge/s1",
+    };
+    expect((await client.stewardReview(review)).seq).toBe(4);
+    expect(JSON.parse(String((fetchImpl.mock.calls[0][1] as RequestInit).body))).toEqual(review);
+    // An empty body from an intermediary.
+    await expect(client.stewardReview(review)).rejects.toThrow(
+      "herald POST /steward-report/review answered 201 without the stored slice.steward.review event.");
+    // Another event's acknowledgement, a missing seq, and a seq that is not a number.
+    const invalid = "herald POST /steward-report/published answered 201 without the stored slice.steward.published event.";
+    await expect(client.stewardPublished(published)).rejects.toThrow(invalid);
+    await expect(client.stewardPublished(published)).rejects.toThrow(invalid);
+    await expect(client.stewardPublished(published)).rejects.toThrow(invalid);
+    expect(JSON.parse(String((fetchImpl.mock.calls[4][1] as RequestInit).body))).toEqual(published);
+  });
+
   it("propagates the traceparent header when provided", async () => {
     const fetchImpl = vi.fn(async (..._args: unknown[]) => jsonResponse(200, { events: [], lastSeq: 0 }));
     const client = new HeraldClient({

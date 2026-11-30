@@ -33,6 +33,8 @@ export const LAUNCH_FAILURE_CLASSES = [
   "patch_apply_failed",
   "patch_conflict",
   "extraction_rejected",
+  // Hatchery no longer commits, pushes or opens the pull request, so nothing
+  // produces these three. They stay so a folded failure still parses.
   "commit_failed",
   "push_failed",
   "pr_failed",
@@ -151,6 +153,8 @@ const TESSERA_AUTH = new Set([
  */
 export function classForReason(reason: string): LaunchFailureClass {
   if (CLASS_SET.has(reason)) return reason as LaunchFailureClass;
+  // The handoff is one Castra send, so a failed handoff is a Castra failure.
+  if (reason === "handoff_failed") return "castra_error";
   if (TESSERA_AUTH.has(reason)) return "auth";
   if (reason.startsWith("tessera:")) return "tessera_unreachable";
   if (reason === "fetch_failed" || reason === "remote_check_failed" || reason === "branch_lookup_failed") {

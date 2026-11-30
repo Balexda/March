@@ -781,6 +781,10 @@ export const ESCALATION_REASONS = [
   // AWAITING the user's response (detected from session output). The thing it's
   // pending — operator input — isn't deliverable by the loop, so it is escalated.
   "steward_awaiting_input",
+  // The Steward's own review of the applied change ended `failed`: it needs a
+  // correction the Steward could not make. Held for a human; the Steward's next
+  // verdict releases it. Never re-dispatched or relaunched automatically.
+  "steward_review_failed",
 ] as const;
 
 /** Catch-all bucket for any escalation reason outside {@link ESCALATION_REASONS}. */

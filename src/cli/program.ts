@@ -44,6 +44,7 @@ import { CastraValidationError } from "../castra/types.js";
 import { runTesseraServer } from "../tessera/serve.js";
 import { runTesseraToken, writeTesseraTokenUsageError } from "../tessera/token-cli.js";
 import { runTesseraGitCredential } from "../tessera/git-credential.js";
+import { runStewardReportPublished, runStewardReportReview } from "../herald/steward-report-cli.js";
 import { TesseraConfigError } from "../tessera/config.js";
 import { runStatioServer } from "../statio/serve.js";
 import { STATIO_TOKEN_ENV } from "../statio/config.js";
@@ -2283,6 +2284,36 @@ castra
       process.stderr.write(message + "\n");
       process.exitCode = ERROR;
     }
+  });
+
+// Run by a Steward's skills in its own checkout, not by an operator: the slice
+// and the Herald address come from the session record Castra wrote at launch.
+const stewardReport = program.command("steward")
+  .description("Commands a March steward session runs")
+  .command("report")
+  .description("Send a typed result for this steward's slice to Herald");
+stewardReport.command("review")
+  .description("Report the verdict of the review of the applied change")
+  .option("--verdict <verdict>", "passed, unavailable, failed or steering")
+  .option("--summary <text>", "What was reviewed and what was found")
+  .option(
+    "--question <text>",
+    "A decision a human must make, for a steering verdict (repeat for each)",
+    (value: string, previous: string[]) => [...previous, value],
+    [] as string[],
+  )
+  .allowExcessArguments(false)
+  .action(async (opts: { verdict?: string; summary?: string; question: string[] }) => {
+    commandHandled = true;
+    process.exitCode = await runStewardReportReview(opts);
+  });
+stewardReport.command("published")
+  .description("Report the open pull request for this checkout's branch")
+  .option("--pr <number|url>", "The pull request, when it is not the current branch's")
+  .allowExcessArguments(false)
+  .action(async (opts: { pr?: string }) => {
+    commandHandled = true;
+    process.exitCode = await runStewardReportPublished(opts);
   });
 
 const tessera = program.command("tessera").description("Manage Tessera credential entitlements");

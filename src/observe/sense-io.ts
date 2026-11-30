@@ -34,6 +34,27 @@ function staleRecheckForProfile(profile: string): StaleRecheckTracker {
 }
 
 /**
+ * By-number reads of a Steward-reported pull request that did not yield the
+ * slice's PR, per profile, keyed `<slice>:<number>:<head branch>`. A read that
+ * returned some other pull request settles the key at once; a read that threw
+ * settles it after {@link PUBLISHED_READ_ATTEMPTS}. A settled key goes back to
+ * discovery by session output and branch, so a wrong or unreadable report costs
+ * a bounded number of GitHub calls, never some on every tick. Module-scoped for
+ * the same reason as the tracker above; a Herald restart only re-spends the bound.
+ */
+const PUBLISHED_READ_ATTEMPTS = 3;
+const PUBLISHED_READ_MEMORY = 500;
+const publishedReadsByProfile = new Map<string, Map<string, number>>();
+function publishedReadsForProfile(profile: string): Map<string, number> {
+  let reads = publishedReadsByProfile.get(profile);
+  if (!reads) {
+    reads = new Map();
+    publishedReadsByProfile.set(profile, reads);
+  }
+  return reads;
+}
+
+/**
  * Shared system-observation I/O — the impure reads that turn the live world
  * (gh PR/CI/review state, smithy readiness, git default-branch sync, Castra
  * sessions + output) into the values the legate and Herald fold into a snapshot.
@@ -320,7 +341,7 @@ const REVIEW_PAGE_FIELDS = `pageInfo { hasNextPage endCursor }
           author { login __typename }
         }`;
 
-/** Timeout for an ambient `gh api graphql` call (the Tessera path sets its own). */
+/** Timeout for an ambient `gh` read: `gh api graphql` and `gh pr view` (the Tessera path sets its own). */
 const GRAPHQL_EXEC_OPTIONS = { timeout: 30_000, killSignal: "SIGKILL" } as const;
 
 /** Safety bound on follow-up review pages (100 reviews each) per PR per tick.
@@ -445,7 +466,10 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
     if (typeof owner === "string" && owner.length > 0) {
       args.push("-R", github ? `github.com/${owner}` : owner);
     }
-    const options: Record<string, unknown> = {};
+    // Bounded like the GraphQL reads. An ambient `gh pr view` that never returns
+    // would hold the whole observe pass, and the callers' retry limits only count
+    // a call that rejects. The Tessera path sets its own timeout.
+    const options: Record<string, unknown> = { ...GRAPHQL_EXEC_OPTIONS };
     const repoPath = state?.repo?.path || meta.repo?.path;
     if (!owner && typeof repoPath === "string" && repoPath.length > 0) {
       options.cwd = repoPath;
@@ -777,9 +801,65 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
     return branches.has(String(pr?.head_branch || pr?.headRefName || ""));
   }
 
+  /**
+   * The pull request the Steward reported opening (`slice.steward.published`,
+   * carried as `slice.steward_published`), read by its number. This replaces the
+   * session-output scrape and the `gh pr list --head` calls per branch variant
+   * with the one detail read discovery ends in anyway.
+   *
+   * Returns the PR to adopt; `null` when this tick's read did not settle the
+   * question (discovery by branch would add GitHub calls to the same tick, so it
+   * waits for the next one); `undefined` when there is no usable report and
+   * discovery proceeds as before. A report is used only if its head branch is
+   * one of the slice's own and, on the Tessera path, its URL is in the observed
+   * repository. Both checks are local. A PR whose head differs from the report
+   * is never adopted.
+   */
+  async function readPublishedPr(slice: any, state: any): Promise<any> {
+    const published = slice?.steward_published;
+    const number = published?.prNumber;
+    const headBranch = published?.headBranch;
+    if (!Number.isSafeInteger(number) || number <= 0 || typeof headBranch !== "string" || headBranch.length === 0) {
+      return undefined;
+    }
+    const reads = publishedReadsForProfile(meta.profile);
+    const key = `${slice.id ?? ""}:${number}:${headBranch}`;
+    if ((reads.get(key) ?? 0) >= PUBLISHED_READ_ATTEMPTS) return undefined;
+    if (!(await expectedPrBranches(slice)).has(headBranch)) return undefined;
+    if (github) {
+      const owner = await repoOwner(state);
+      const url = String(published.url || "").toLowerCase();
+      if (!owner || !url.startsWith(`https://github.com/${owner.toLowerCase()}/pull/`)) return undefined;
+    }
+    const record = (count: number) => {
+      if (!reads.has(key) && reads.size >= PUBLISHED_READ_MEMORY) {
+        const oldest = reads.keys().next();
+        if (!oldest.done) reads.delete(oldest.value);
+      }
+      reads.set(key, count);
+    };
+    let pr: any;
+    try {
+      pr = await queryPrForBabysit({ id: slice.id, pr: { number } }, state, true);
+    } catch (err) {
+      if (err instanceof TesseraClientError) throw err;
+      record((reads.get(key) ?? 0) + 1);
+      if (github) throw err;
+      return null;
+    }
+    if (pr && !pr.skipped && pr.head_branch === headBranch) {
+      reads.delete(key);
+      return pr;
+    }
+    record(PUBLISHED_READ_ATTEMPTS);
+    return null;
+  }
+
   async function discoverPrForSlice(slice: any, state: any, sessionId: string): Promise<any> {
     const repoPath = state?.repo?.path || meta.repo?.path;
     if (!repoPath) return null;
+    const published = await readPublishedPr(slice, state);
+    if (published !== undefined) return published;
     try {
       const output = sessionId ? await castra().sessionOutput(meta.profile, sessionId) : "";
       const matches = output.match(/https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/([0-9]+)/g) || [];

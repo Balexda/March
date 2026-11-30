@@ -87,11 +87,22 @@ const GH_PR_URL_RE = /https?:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+/i;
 const AWAITING_RE =
   /\bNEED:|\bchoose\b|which option|should i\b|would you like|let me know|waiting for|awaiting (?:your )?(?:input|response|decision|confirmation)|unable to proceed|can'?t proceed|blocked on|need your|please (?:confirm|advise|decide|clarify)/i;
 
+// The `steward-review` skill ends a review turn with `REVIEW: <verdict>` on the
+// final line, after it has sent the verdict to Herald with
+// `march steward report review`.
+const REVIEW_LINE_RE = /^REVIEW:\s*(passed|unavailable|failed|steering)\b/i;
+// A line that begins with `NEED:` is the skills' explicit escalation.
+const NEED_LINE_RE = /^\s*NEED:/m;
+
+/** The message's last non-empty line. */
+function lastLine(text) {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  return lines[lines.length - 1] ?? "";
+}
+
 /** Does the message's last non-empty line end with a question mark? */
 function endsWithQuestion(text) {
-  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
-  const last = lines[lines.length - 1] ?? "";
-  return last.endsWith("?");
+  return lastLine(text).endsWith("?");
 }
 
 /**
@@ -108,7 +119,13 @@ function endsWithQuestion(text) {
  *
  * - `awaiting_input` — the steward invoked `AskUserQuestion` (the unambiguous
  *   "asking the user" action), or emitted a `NEED:` escalation / decision-request
- *   phrase / trailing question.
+ *   phrase / trailing question. A line that begins with `NEED:` outranks a PR
+ *   URL: a steward that opened a pull request and still needs a human (a
+ *   steering decision, a label it could not apply) is waiting, not finished.
+ * - `working`    — the message ends with the review skill's `REVIEW: <verdict>`
+ *   line. The verdict itself travels through `march steward report`; here it
+ *   only shows the steward ended a review turn on purpose, so prose such as
+ *   "waiting for the publish request" is not read as a steward parked on a human.
  * - `reported`   — the message carries a PR URL (`PR: <url>` or a github pull
  *   link); the steward finished and opened the PR.
  * - `working`    — substantive progress text that is none of the above; reported
@@ -136,6 +153,17 @@ export function classify(message, eventName) {
   // An unambiguous "asking the user" action, independent of prose or hook event.
   if (message.usedAskUserQuestion) {
     return { status: "awaiting_input", summary: clampSummary(text), classified: true };
+  }
+
+  // The explicit escalation line outranks every completion signal below.
+  if (NEED_LINE_RE.test(text)) {
+    return { status: "awaiting_input", summary: clampSummary(text), classified: true };
+  }
+
+  // A review turn that ended on its verdict line is mid-flow, not parked.
+  const review = lastLine(text).match(REVIEW_LINE_RE);
+  if (review) {
+    return { status: "working", summary: `review ${review[1].toLowerCase()}`, classified: true };
   }
 
   // A PR URL means the steward finished and opened the PR.

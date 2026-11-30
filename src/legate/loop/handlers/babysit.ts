@@ -1,4 +1,4 @@
-import type { HandlerContext, HandlerResult, LoopState } from "../state/types.js";
+import type { HandlerContext, HandlerResult, LoopState, SliceExternalState } from "../state/types.js";
 import { emptyHandlerResult } from "../state/types.js";
 import { prNumber, workerBySessionId } from "../pure/session.js";
 import type { ReviewObservation } from "../../../observe/sense-io.js";
@@ -7,6 +7,7 @@ import { approvalSatisfied, changesRequestedSatisfied, eligibleReviewer, resolve
 import { awaitingSuccessfulIntegration, mergeBlocker, mergeReadiness, taskTypeForSlice } from "../pure/slice.js";
 import { NEEDS_STEERING_LABEL, prNeedsSteering } from "../../../shared/steering.js";
 import { parseMs } from "../pure/self-heal.js";
+import type { StewardReviewVerdict } from "../../../herald/events.js";
 import {
   clearBackoff,
   coolingDown,
@@ -97,26 +98,66 @@ const CONFLICT_RECOVERY_DOMAIN: RetryDomain = {
 };
 const CONFLICT_NOTIFY_ATTEMPT = 3;
 
-const STRANDED_MESSAGE = [
-  "[STRANDED-STEWARD-NUDGE] The deterministic loop sees no PR for this slice yet.",
-  "Resume the Hatchery manager workflow where you left off:",
-  "- If you haven't committed yet: run the verification, commit, push, then open the PR.",
-  "- If you've committed but not pushed: 'git push -u origin <branch>'.",
-  "- If you've pushed but not opened the PR: 'gh pr create' with title/body derived from",
-  "  the artifact path and original request.",
+// A Steward publishes in two prompted phases. Hatchery's handoff prompt runs the
+// `march-steward:steward-review` skill, which ends in a typed verdict
+// (`march steward report review`, folded as `stewardReview`). Babysit answers a
+// verdict that approves the change with {@link publishMessage}, which runs the
+// `march-steward:steward-pr` skill; that ends in `march steward report published`
+// (folded as `stewardPublished`). Each prompt states its contract in full, so a
+// Steward whose skill failed to load can still finish.
+
+/** The review verdicts that let the Steward open the pull request. */
+export const PUBLISHABLE_VERDICTS: ReadonlySet<StewardReviewVerdict> = new Set(["passed", "unavailable", "steering"]);
+
+const STEERING_LINE = "Your verdict is steering: open the pull request as a draft, add the " + NEEDS_STEERING_LABEL
+  + " label, and list the open questions under '## Steering required' in the description.";
+
+/** The second-phase prompt: sent once per recorded review verdict. */
+export function publishMessage(verdict: StewardReviewVerdict): string {
+  return [
+    "[STEWARD-PUBLISH] Your review verdict (" + verdict + ") is recorded. Open the pull request for this slice now.",
+    "Use the march-steward:steward-pr skill. If the skill does not load, do this:",
+    "1. Commit the reviewed change on this branch and push the branch.",
+    "2. Open the pull request. Title it '<verb>: <goal>', the verb being the Smithy command without its",
+    "   'smithy.' prefix. Describe in prose what the change does and why.",
+    "3. Run 'march steward report published' in this checkout.",
+    ...(verdict === "steering" ? [STEERING_LINE] : []),
+    "",
+    "End your turn only after the report succeeds, with 'PR: <url>' on the final line, or escalate with",
+    "'NEED: <summary> -- <next action>'.",
+  ].join("\n");
+}
+
+/** Stranded in the first phase: handed off, parked, and no verdict reported. */
+export const STRANDED_REVIEW_MESSAGE = [
+  "[STRANDED-STEWARD-NUDGE] The deterministic loop has no review verdict for this slice yet.",
+  "Finish the march-steward:steward-review skill where you left off: review the applied change, run the",
+  "smallest meaningful verification, correct what you can, then report the verdict:",
+  "  march steward report review --verdict <passed|unavailable|failed|steering>",
+  "The loop asks you to open the pull request once it has the verdict.",
   "",
-  "OVERRIDE: If a repo-local pr-creation skill is gating PR creation on finding a",
-  "linked GitHub issue, SKIP the issue search. Hatchery dispatches do NOT have a",
-  "tracking issue. Compose the PR body without an issue link and run 'gh pr create'",
-  "now. Mention 'No tracking issue (Hatchery autonomous dispatch)' in the body if",
-  "the skill template requires an explanation.",
-  "",
-  "End your turn ONLY after one of:",
-  "  (a) reporting 'PR: <url>' on the final line, or",
-  "  (b) escalating via 'NEED: <summary> -- <next action>'.",
-  "If a previous turn ended after 'git push' without 'gh pr create', that's the stranded-",
-  "steward bug the loop is nudging you out of. Run 'gh pr create' now.",
+  "End your turn only after the report succeeds, with 'REVIEW: <verdict>' on the final line, or escalate",
+  "with 'NEED: <summary> -- <next action>'.",
 ].join("\n");
+
+/** Stranded in the second phase: the publish prompt was sent and no PR followed. */
+export function strandedPublishMessage(verdict: StewardReviewVerdict): string {
+  return [
+    "[STRANDED-STEWARD-NUDGE] Your review verdict is recorded, but the deterministic loop sees no pull",
+    "request for this slice yet. Finish the march-steward:steward-pr skill where you left off:",
+    "- If the reviewed change is not committed: commit it.",
+    "- If the branch is not pushed: 'git push -u origin <branch>'.",
+    "- If no pull request is open: 'gh pr create', titled '<verb>: <goal>' with a prose description.",
+    "- Then run 'march steward report published' in this checkout.",
+    ...(verdict === "steering" ? [STEERING_LINE] : []),
+    "",
+    "Hatchery dispatches have no tracking issue. If a repo-local PR skill gates on finding a linked",
+    "issue, skip the issue search and open the pull request without an issue link.",
+    "",
+    "End your turn only after 'march steward report published' succeeds, with 'PR: <url>' on the final",
+    "line, or escalate with 'NEED: <summary> -- <next action>'.",
+  ].join("\n");
+}
 
 const TERMINAL_RESET_STAGES = ["pr-in-fix", "pr-resolving-conflicts", "pr-rebasing", "pr-in-rerun", "implementing"];
 
@@ -169,7 +210,10 @@ export type BabysitDecision =
   | { kind: "login-resume-send"; sliceId: string; sessionId: string; key: string; message: string }
   | { kind: "worker-error"; sliceId: string; sessionId: string; requestKey: string; detail: string }
   | { kind: "clear-worker-error"; sliceId: string }
-  | { kind: "steward-nudge"; sliceId: string; sessionId: string; nudge: boolean; alert: boolean; nextCount: number; detail: string; alertRequestKey: string; alertDetail: string }
+  | { kind: "steward-nudge"; sliceId: string; sessionId: string; nudge: boolean; alert: boolean; nextCount: number; detail: string; alertRequestKey: string; alertDetail: string; message: string }
+  | { kind: "steward-publish"; sliceId: string; sessionId: string; verdict: StewardReviewVerdict; reviewAt: string; key: string; message: string }
+  | { kind: "steward-review-failed"; sliceId: string; sessionId: string; reviewAt: string; requestKey: string; detail: string }
+  | { kind: "steward-review-cleared"; sliceId: string; sessionId: string; verdict: StewardReviewVerdict }
   | { kind: "query-failed"; sliceId: string; sessionId: string; requestKey: string; detail: string; prNumber?: any }
   | { kind: "pr-snapshot"; sliceId: string; pr: any }
   | { kind: "discover-pr"; sliceId: string; sessionId: string; pr: any }
@@ -183,7 +227,7 @@ export type BabysitDecision =
   | { kind: "steward-stuck"; sliceId: string; sessionId: string; pr: any; requestKey: string; reason: string; detail: string }
   | { kind: "steward-unstuck"; sliceId: string; sessionId: string; pr: any }
   | { kind: "steward-awaiting-input"; sliceId: string; sessionId: string; detail: string }
-  | { kind: "steward-awaiting-clear"; sliceId: string; sessionId: string }
+  | { kind: "steward-awaiting-clear"; sliceId: string; sessionId: string; cause?: "verdict" }
   | { kind: "ci-fix"; sliceId: string; sessionId: string; pr: any; key: string; message: string; detail: string; attempt: number; notify: boolean }
   | { kind: "pr-open-clear"; sliceId: string; sessionId: string; pr: any }
   | { kind: "pr-auto-merge"; sliceId: string; sessionId: string; pr: any; key: string }
@@ -212,6 +256,16 @@ function awaitingInputDetail(summary: any): string {
   const s = String(summary || "").trim();
   const base = "Steward is parked awaiting your response";
   return s ? `${base}: ${s}` : `${base}. Attach to the session to see the prompt.`;
+}
+
+/** The operator-facing detail for a `failed` review verdict: what the Steward
+ *  said, where the uncommitted change is, and how the hold is released. */
+function reviewFailedDetail(summary: unknown, worktreePath: unknown): string {
+  const said = String(summary || "").trim();
+  return "The Steward reviewed the applied change and reported a problem it could not correct"
+    + (said ? ": " + said : ".")
+    + " The change is applied in " + (worktreePath || "the Steward's checkout") + " and is not committed."
+    + " Correct it with the Steward in its session; once it reports a new verdict the loop continues by itself.";
 }
 
 function alreadyDispatched(slice: any, key: string): boolean {
@@ -244,9 +298,34 @@ function minutesSince(ts: string, since: string | undefined): number {
 }
 
 /** Pure stranded-steward cadence: whether to nudge / alert this tick. */
-function strandedNudge(slice: any, sessionId: string, ts: string): { nudge: boolean; alert: boolean; nextCount: number } | null {
+/**
+ * Is a recorded review verdict still waiting for the loop to act on it? True
+ * from the moment the verdict folds until the publish prompt for it goes out,
+ * and for as long as a failed verdict holds the slice. In that window the
+ * Steward's last reply is the one that reported the verdict, so the self-report
+ * hook's reading of how that reply was worded ("waiting for the publish
+ * request") must not escalate the slice as awaiting input and hide the typed
+ * result. Once the publish prompt is out, an `awaiting_input` report is honored
+ * again: that is the Steward failing to publish.
+ */
+function reviewVerdictPending(slice: any, ext: SliceExternalState): boolean {
+  const review = ext.stewardReview;
+  if (!review || slice.pr || ext.stewardPublished) return false;
+  const held = slice.stage === "escalated" && slice.escalated_reason === "steward_review_failed";
+  // A slice latched as awaiting input before the verdict arrived is `escalated`
+  // too. Without a pull request it can only have come from `implementing`.
+  const latched = slice.stage === "escalated" && slice.escalated_reason === "steward_awaiting_input";
+  const stage = latched ? slice.pre_awaiting_stage ?? "implementing" : slice.stage;
+  if (stage !== "implementing" && !held) return false;
+  if (held || review.verdict === "failed") return true;
+  return PUBLISHABLE_VERDICTS.has(review.verdict) && slice.steward_publish_review_at !== review.at;
+}
+
+function strandedNudge(slice: any, sessionId: string, ts: string, phaseStartedAt?: string): { nudge: boolean; alert: boolean; nextCount: number } | null {
   if (slice.stage !== "implementing" || !sessionId) return null;
-  const startedAt = Date.parse(slice.implementing_started_at || slice.last_action || "");
+  // `phaseStartedAt` is when the publish prompt went out: the second phase gets
+  // its own window instead of inheriting the time the review took.
+  const startedAt = Date.parse(phaseStartedAt || slice.implementing_started_at || slice.last_action || "");
   const nowMs = Date.parse(ts);
   if (!Number.isFinite(startedAt) || !Number.isFinite(nowMs)) return null;
   const elapsed = nowMs - startedAt;
@@ -289,9 +368,44 @@ export function assess(state: LoopState): BabysitDecision[] {
     const sessionId = String(slice.worker_session_id || "");
     if (!sessionId) continue;
     const worker = workers.get(sessionId);
-    if (!worker) continue;
-    const workerStatus = worker.status || "other";
     const ext = state.perSlice[sliceId] || {};
+    if (!worker) {
+      // A review verdict is a fact about the work, so the failed-review hold is
+      // raised and released whether or not the Steward that reported it is
+      // still there. Relaunch does not re-attach a Steward to a failed review
+      // or to an escalated slice, so without this a failed slice would sit in
+      // `implementing` with nothing acting on it, and a hold corrected in the
+      // preserved checkout (a newer verdict) would never be released.
+      const review = ext.stewardReview;
+      // The same precedence the live path applies: a verdict the loop has not
+      // acted on outranks an awaiting-input latch. Without a session nothing
+      // else clears it, and relaunch leaves an escalated slice alone, so the
+      // verdict would never be published. Cleared here, the slice is
+      // `implementing` again and the branches below, or relaunch, take it.
+      if (slice.steward_awaiting_input_at && reviewVerdictPending(slice, ext)) {
+        out.push({ kind: "steward-awaiting-clear", sliceId, sessionId, cause: "verdict" });
+        continue;
+      }
+      const reviewHeld = slice.stage === "escalated" && slice.escalated_reason === "steward_review_failed";
+      if (review && !slice.pr && !ext.stewardPublished && (slice.stage === "implementing" || reviewHeld) &&
+          slice.steward_review_escalated_for !== review.at) {
+        if (review.verdict === "failed") {
+          out.push({
+            kind: "steward-review-failed",
+            sliceId,
+            sessionId,
+            reviewAt: review.at,
+            requestKey: "steward-review-failed:" + sliceId + ":" + review.at,
+            detail: reviewFailedDetail(review.summary, slice.worktree_path),
+          });
+        } else if (reviewHeld) {
+          // Back to `implementing`; relaunch re-attaches a Steward to publish.
+          out.push({ kind: "steward-review-cleared", sliceId, sessionId, verdict: review.verdict });
+        }
+      }
+      continue;
+    }
+    const workerStatus = worker.status || "other";
     const recent = ext.recentOutput || { output: "" };
 
     // 1. Login block.
@@ -358,7 +472,9 @@ export function assess(state: LoopState): BabysitDecision[] {
     // /escalations; latched, and cleared once the steward reports a non-awaiting
     // state (its hook fires again) or resumes running.
     const report = ext.stewardReport;
-    const awaitingNow = report?.status === "awaiting_input";
+    // A review verdict the loop has not acted on yet outranks the hook's reading
+    // of the reply that reported it (see reviewVerdictPending).
+    const awaitingNow = report?.status === "awaiting_input" && !reviewVerdictPending(slice, ext);
     if (slice.steward_awaiting_input_at) {
       if (workerStatus === "running" || !awaitingNow) {
         out.push({ kind: "steward-awaiting-clear", sliceId, sessionId });
@@ -366,7 +482,13 @@ export function assess(state: LoopState): BabysitDecision[] {
       } else {
         continue; // still awaiting — hold the escalation, take no other action.
       }
-    } else if (awaitingNow) {
+    } else if (awaitingNow && workerStatus !== "running") {
+      // The hook reports when a turn ends, so while the Steward runs, the report
+      // in the fold is the previous turn's: the reply that came before the
+      // publish prompt, or before an operator's answer. Raising the latch from it
+      // would escalate a working Steward, and the running check above would then
+      // clear and re-raise it tick after tick. The same report still escalates
+      // once the Steward parks with it.
       out.push({ kind: "steward-awaiting-input", sliceId, sessionId, detail: awaitingInputDetail(report?.summary) });
       continue;
     }
@@ -386,7 +508,7 @@ function evaluatePr(
   slice: any,
   sessionId: string,
   workerStatus: string,
-  ext: { pr?: any },
+  ext: SliceExternalState,
   out: BabysitDecision[],
 ): void {
   const ts = state.ts;
@@ -404,9 +526,82 @@ function evaluatePr(
 
   if (!pr) {
     if (!slice.pr) {
-      // Stranded-steward watchdog.
-      const sd = strandedNudge(slice, sessionId, ts);
+      const review = ext.stewardReview;
+      const published = ext.stewardPublished;
+      // A slice held for a failed review is released by the Steward's next
+      // verdict: an operator corrected it in the session and it reviewed again.
+      const reviewHeld = slice.stage === "escalated" && slice.escalated_reason === "steward_review_failed";
+      // evaluatePr runs only for a worker that is not running, so the Steward
+      // has ended the turn that reported this verdict.
+      if (review && !published && (slice.stage === "implementing" || reviewHeld)) {
+        if (review.verdict === "failed") {
+          // Once per review: the hold has no retry, so a human corrects it.
+          if (slice.steward_review_escalated_for !== review.at) {
+            out.push({
+              kind: "steward-review-failed",
+              sliceId,
+              sessionId,
+              reviewAt: review.at,
+              requestKey: "steward-review-failed:" + sliceId + ":" + review.at,
+              detail: reviewFailedDetail(review.summary, slice.worktree_path),
+            });
+          }
+          return;
+        }
+        if (reviewHeld) {
+          if (slice.steward_review_escalated_for !== review.at) {
+            out.push({ kind: "steward-review-cleared", sliceId, sessionId, verdict: review.verdict });
+          }
+          return; // the publish prompt goes out next tick, from `implementing`
+        }
+        // One prompt per review. `steward_publish_review_at` outlives a later
+        // `mark` (a login resume), which the action key alone would not.
+        const key = "steward-publish:" + review.at;
+        if (PUBLISHABLE_VERDICTS.has(review.verdict) &&
+            slice.steward_publish_review_at !== review.at && !alreadyDispatched(slice, key)) {
+          // A stopped or starting session cannot take the prompt. castra-recover
+          // restarts it (relaunch replaces it once that budget is spent) and the
+          // prompt goes out on the tick that finds it parked.
+          if (workerStatus !== "waiting" && workerStatus !== "idle") return;
+          out.push({
+            kind: "steward-publish",
+            sliceId,
+            sessionId,
+            verdict: review.verdict,
+            reviewAt: review.at,
+            key,
+            message: publishMessage(review.verdict),
+          });
+          return;
+        }
+      }
+      // Stranded-steward watchdog, by phase.
+      if (published) {
+        // The Steward did its part; Herald's observer adopts the reported PR by
+        // number. Nothing to send. Alert once if it never shows up.
+        const reportedAt = Date.parse(published.at);
+        const nowMs = Date.parse(ts);
+        if (slice.stage === "implementing" && !slice.steward_stranded_escalated_at &&
+            Number.isFinite(reportedAt) && Number.isFinite(nowMs) && nowMs - reportedAt >= STRANDED.alertEscalateMs) {
+          out.push({
+            kind: "steward-nudge",
+            sliceId,
+            sessionId,
+            nudge: false,
+            alert: true,
+            nextCount: slice.steward_nudge_count || 0,
+            detail: "reported PR #" + published.prNumber + " is not observed",
+            alertRequestKey: actionKey("steward-stranded", { number: published.prNumber }, "published"),
+            alertDetail: "The Steward reported opening PR #" + published.prNumber + " (" + published.url + ") " + minutesSince(ts, published.at) + "min ago, but Herald has not observed an open PR for this slice. Check that the PR exists and that its head branch is " + published.headBranch + ".",
+            message: "",
+          });
+        }
+        return;
+      }
+      const publishPhase = !!review && slice.steward_publish_review_at === review.at;
+      const sd = strandedNudge(slice, sessionId, ts, publishPhase ? slice.steward_publish_sent_at : undefined);
       if (sd && (sd.nudge || sd.alert)) {
+        const since = publishPhase ? slice.steward_publish_sent_at : slice.implementing_started_at;
         out.push({
           kind: "steward-nudge",
           sliceId,
@@ -414,9 +609,14 @@ function evaluatePr(
           nudge: sd.nudge,
           alert: sd.alert,
           nextCount: sd.nextCount,
-          detail: "sent stranded-steward nudge (count " + sd.nextCount + ") — implementing for " + minutesSince(ts, slice.implementing_started_at) + "min with no PR",
-          alertRequestKey: actionKey("steward-stranded", { number: 0 }, "alert"),
-          alertDetail: "Slice has been in 'implementing' for >" + STRANDED.alertEscalateMs / 60000 + "min with no PR. The watchdog is still re-nudging every 5 min; operator can manually inspect the worktree at " + (slice.worktree_path || "(unknown)") + " and run 'gh pr create' if the steward is genuinely stuck.",
+          detail: "sent stranded-steward nudge (count " + sd.nextCount + ") — "
+            + (publishPhase ? "asked to open the PR " : "implementing for ") + minutesSince(ts, since) + "min "
+            + (publishPhase ? "ago with no PR" : "with no review verdict"),
+          alertRequestKey: actionKey("steward-stranded", { number: 0 }, publishPhase ? "alert-publish" : "alert"),
+          alertDetail: publishPhase
+            ? "The Steward was asked to open the pull request >" + STRANDED.alertEscalateMs / 60000 + "min ago and none is observed. The watchdog is still re-nudging every 5 min; operator can manually inspect the worktree at " + (slice.worktree_path || "(unknown)") + " and open the PR (then run 'march steward report published' there) if the steward is genuinely stuck."
+            : "Slice has been in 'implementing' for >" + STRANDED.alertEscalateMs / 60000 + "min with no review verdict from the Steward. The watchdog is still re-nudging every 5 min; operator can manually inspect the worktree at " + (slice.worktree_path || "(unknown)") + " if the steward is genuinely stuck.",
+          message: publishPhase && review ? strandedPublishMessage(review.verdict) : STRANDED_REVIEW_MESSAGE,
         });
       }
       return;
@@ -684,7 +884,11 @@ function evaluatePr(
     // self-report being classified as awaiting input. Removing the label (the
     // steward does it after applying the answer) re-arms the gate below.
     if (prNeedsSteering(pr)) {
-      const key = actionKey("pr-steering-hold", pr, String(pr.head_sha || ""));
+      // `steering_unconfirmed`: the hold comes from the review verdict, because
+      // Herald has no record that the Steward applied it to the pull request
+      // (see steeringUnconfirmed). It gets its own key so the label landing
+      // later records the confirmed hold.
+      const key = actionKey("pr-steering-hold", pr, String(pr.head_sha || "") + (pr.steering_unconfirmed ? "|unconfirmed" : ""));
       if (!alreadyDispatched(slice, key)) {
         out.push({ kind: "pr-steering-hold", sliceId, sessionId, pr, key });
       }
@@ -838,7 +1042,7 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         // sustained `steward-nudge` rate, an escalation as `steward-stranded`.
         if (d.nudge) {
           try {
-            await deps.sendMessage(d.sessionId, STRANDED_MESSAGE, d.sliceId);
+            await deps.sendMessage(d.sessionId, d.message, d.sliceId);
             slice.steward_nudge_sent_at = ts;
             slice.steward_nudge_count = d.nextCount;
             // Record the action only after a successful send so steward_nudge_count
@@ -854,6 +1058,68 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
           await fireRequest({ ts, slice, requestKey: d.alertRequestKey, sliceId: d.sliceId, sessionId: d.sessionId, reason: "steward stranded after dispatch (watchdog still nudging)", detail: d.alertDetail });
           res.actions.push({ action: "steward-stranded", sliceId: d.sliceId, sessionId: d.sessionId, detail: d.alertDetail });
         }
+        res.mutated = true;
+        break;
+      }
+      case "steward-publish": {
+        try {
+          await deps.sendMessage(d.sessionId, d.message, d.sliceId);
+        } catch (err: any) {
+          // Retried next tick. The failure is recorded once per review, so an
+          // outage shows as one errored span and one request, not one per tick.
+          if (slice.steward_publish_send_failed_for !== d.reviewAt) {
+            const detail = "could not send the publish prompt: " + (err?.message || String(err));
+            await fireRequest({ ts, slice, requestKey: "steward-publish-send-failed:" + d.sliceId + ":" + d.reviewAt, sliceId: d.sliceId, sessionId: d.sessionId, reason: "processor failed to send the publish prompt", detail });
+            // Marked only once the request is recorded, so a failed append is
+            // raised again by the next failed send (same key).
+            slice.steward_publish_send_failed_for = d.reviewAt;
+            res.actions.push({ action: "steward-publish-failed", sliceId: d.sliceId, sessionId: d.sessionId, verdict: d.verdict, detail });
+            res.mutated = true;
+          }
+          break;
+        }
+        delete slice.steward_publish_send_failed_for;
+        slice.steward_publish_review_at = d.reviewAt;
+        slice.steward_publish_sent_at = ts;
+        // The second phase starts its own stranded window and nudge count.
+        delete slice.steward_nudge_sent_at;
+        delete slice.steward_nudge_count;
+        delete slice.steward_stranded_escalated_at;
+        mark(slice, "steward-publish", d.key, "processor asked the Steward to open the pull request (review " + d.verdict + ")", ts);
+        res.actions.push({ action: "steward-publish", sliceId: d.sliceId, sessionId: d.sessionId, verdict: d.verdict, detail: "sent the publish prompt (review " + d.verdict + ")" });
+        res.mutated = true;
+        break;
+      }
+      case "steward-review-failed": {
+        // Held for a human: no automatic path re-dispatches or relaunches this
+        // reason. The Steward's next verdict releases it (steward-review-cleared).
+        const alreadyHeld = slice.stage === "escalated" && slice.escalated_reason === "steward_review_failed";
+        slice.stage = "escalated";
+        slice.escalated_reason = "steward_review_failed";
+        slice.last_action = ts;
+        slice.last_action_note = d.detail;
+        if (!alreadyHeld) ctx.emitTransition?.({ type: "slice.escalated", sliceId: d.sliceId, reason: "steward_review_failed" });
+        await fireRequest({ ts, slice, requestKey: d.requestKey, sliceId: d.sliceId, sessionId: d.sessionId, reason: "steward_review_failed", detail: d.detail });
+        // Marked only once the request is recorded. If recording throws, the
+        // hold stands and the next tick raises the request again (same key).
+        slice.steward_review_escalated_for = d.reviewAt;
+        res.actions.push({ action: "steward-review-failed", sliceId: d.sliceId, sessionId: d.sessionId, verdict: "failed", detail: d.detail });
+        res.mutated = true;
+        break;
+      }
+      case "steward-review-cleared": {
+        delete slice.steward_review_escalated_for;
+        slice.escalated_reason = undefined;
+        slice.stage = "implementing";
+        // The review phase is over; the publish prompt restarts the clock again.
+        slice.implementing_started_at = ts;
+        delete slice.steward_nudge_sent_at;
+        delete slice.steward_nudge_count;
+        delete slice.steward_stranded_escalated_at;
+        slice.last_action = ts;
+        slice.last_action_note = "Steward reported a new review verdict (" + d.verdict + ") — cleared the failed-review hold";
+        ctx.emitTransition?.({ type: "slice.stage.changed", sliceId: d.sliceId, stage: "implementing" });
+        res.actions.push({ action: "steward-review-cleared", sliceId: d.sliceId, sessionId: d.sessionId, verdict: d.verdict, detail: "a new review verdict (" + d.verdict + ") released the failed-review hold" });
         res.mutated = true;
         break;
       }
@@ -1060,12 +1326,20 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         // restore the prior stage so normal babysit handling resumes.
         delete slice.steward_awaiting_input_at;
         slice.escalated_reason = undefined;
-        slice.stage = slice.pre_awaiting_stage || "pr-open";
+        // The stage before the latch is working state only: a restart, or a latch
+        // that landed on an already-escalated slice, leaves none. A slice with no
+        // pull request can only resume as `implementing`; `pr-open` there would
+        // put it out of reach of both the review logic and PR discovery.
+        slice.stage = slice.pre_awaiting_stage || (slice.pr?.number ? "pr-open" : "implementing");
         delete slice.pre_awaiting_stage;
+        // Time held for a human does not count against the Steward.
+        if (slice.stage === "implementing") slice.implementing_started_at = ts;
         slice.last_action = ts;
-        slice.last_action_note = "steward resumed — cleared awaiting-input escalation";
+        slice.last_action_note = d.cause === "verdict"
+          ? "a recorded review verdict outranks the awaiting-input report — cleared the escalation"
+          : "steward resumed — cleared awaiting-input escalation";
         ctx.emitTransition?.({ type: "slice.stage.changed", sliceId: d.sliceId, stage: slice.stage });
-        res.actions.push({ action: "steward-awaiting-clear", sliceId: d.sliceId, sessionId: d.sessionId, detail: "steward resumed" });
+        res.actions.push({ action: "steward-awaiting-clear", sliceId: d.sliceId, sessionId: d.sessionId, detail: d.cause === "verdict" ? "a recorded review verdict released the awaiting-input hold" : "steward resumed" });
         res.mutated = true;
         break;
       }
@@ -1147,13 +1421,35 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         res.actions.push({ action: "pr-open", sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, detail: "observed PR all clear" });
         res.mutated = true;
         break;
-      case "pr-steering-hold":
+      case "pr-steering-hold": {
         // Recorded once per head: the span (legate.babysit, march.action =
         // pr-steering-hold) and the needs_steering blocker gauge show the hold.
-        mark(slice, "pr-steering-hold", d.key, `holding PR #${d.pr.number}: ${NEEDS_STEERING_LABEL} is set — a human must answer its steering question before it merges`, ts);
-        res.actions.push({ action: "pr-steering-hold", sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, detail: `auto-merge held for a steering decision on PR #${d.pr.number}` });
+        const unconfirmed = d.pr.steering_unconfirmed === true;
+        if (unconfirmed) {
+          // The Steward's turn is over (babysit only gets here for a parked
+          // worker) and the pull request is still not a labelled draft on record.
+          // Nothing releases this hold by itself, so tell the operator once.
+          // Raised before the hold key is recorded: if recording the request
+          // throws, the key stays unset and the next tick raises it again. The
+          // hold does not depend on the key; the merge gate reads the verdict.
+          await fireRequest({
+            ts, slice, requestKey: "steering-hold-unconfirmed:" + d.sliceId + ":" + d.pr.number, sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr,
+            reason: "steering_hold_unconfirmed",
+            detail: `The Steward's review verdict for this slice is steering, but PR #${d.pr.number} is not on record as held: Herald has no published result showing it as a draft with the ${NEEDS_STEERING_LABEL} label. The loop will not merge it. Ask the Steward to make it a draft, add the label and run 'march steward report published'; or, once the decision is applied, to report a new review verdict with 'march steward report review'.`,
+          });
+        }
+        mark(slice, "pr-steering-hold", d.key, unconfirmed
+          ? `holding PR #${d.pr.number}: the review verdict is steering and the hold is not confirmed on the pull request`
+          : `holding PR #${d.pr.number}: ${NEEDS_STEERING_LABEL} is set — a human must answer its steering question before it merges`, ts);
+        res.actions.push({
+          action: "pr-steering-hold", sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr,
+          detail: unconfirmed
+            ? `auto-merge held on the steering verdict for PR #${d.pr.number} (the hold is not confirmed on the pull request)`
+            : `auto-merge held for a steering decision on PR #${d.pr.number}`,
+        });
         res.mutated = true;
         break;
+      }
       case "pr-auto-merge": {
         if (!deps.mergePr) {
           // No merge seam wired — surface it rather than silently stalling.

@@ -54,7 +54,7 @@ stayed green.
 | `castra` | Castra is reachable for steward session handoff. |
 | `github.ok` / `github.source` | Whether a spawn can get a GitHub app/read credential. Tessera is the only supported source. `ok` is true only when Tessera is configured (`MARCH_TESSERA_URL` and a client key from `MARCH_TESSERA_CLIENT_KEY_FILE` or `MARCH_TESSERA_CLIENT_KEY`), reachable, its `github-app` provider reports `ok`, and Tessera accepts Hatchery's own key with an app grant of `read` (or `write`) access. Hatchery checks the provider with the unauthenticated `GET /status` and its own key and policy with the authenticated `GET /v1/client`, both in parallel with a 1.5 s timeout. The answer is cached for 5 s (re-checked at once if the key changes), so `/readyz` never hangs and mints nothing. `source` is `tessera` when Tessera is configured, `fallback` when only the ambient-token fallback (`MARCH_TESSERA_GH_TOKEN_FALLBACK=1` with `GH_TOKEN`/`GITHUB_TOKEN`) is set, and otherwise `none`. A `fallback` source is never `ok`. |
 | `github.reason` | `null` when `ok` is true. Otherwise one of: `tessera:unconfigured`, `tessera:unreachable` (no answer, or an answer other than 200), `tessera:provider_<state>` (the `github-app` provider is `unconfigured`, `degraded` or `invalid`), `tessera:unauthorized` (Tessera rejects Hatchery's key), `tessera:policy_denied` (Hatchery's grants hold no app read access), `tessera:invalid_response` (the client check got an unrecognizable answer, for example from a Tessera without `GET /v1/client`), or `using ambient GH_TOKEN instead of Tessera (fallback is not a supported credential path)`. |
-| `spawns` | In-memory rolling window over the last 20 finished jobs: `recent` and `failed` counts, `consecutive_failures` since the last success, and `last_error`, which is a low-cardinality reason code (a Hatchery GitHub code such as `tessera:unconfigured`, or one of `worker_exit`, `patch_apply_failed`, `branch_collision`, `castra_error`, `docker_error`, `timeout`, `other`). Also `last_error_at` and `last_success_at` (ISO, or `null`). A restart resets the window. |
+| `spawns` | In-memory rolling window over the last 20 finished jobs: `recent` and `failed` counts, `consecutive_failures` since the last success, and `last_error`, which is a low-cardinality reason code (a Hatchery GitHub code such as `tessera:unconfigured`, one of `worker_exit`, `patch_apply_failed`, `branch_collision`, `castra_error`, `docker_error`, `timeout`, `other`, or the integration `failureReason` of a job that carries an attempt, such as `handoff_failed`). Also `last_error_at` and `last_success_at` (ISO, or `null`). A restart resets the window. |
 | `reasons` | One human sentence per failing check. Empty when `state` is `ok`. |
 
 State rules:
@@ -85,13 +85,13 @@ Spawn request body:
 | `managerGroup` | string | No | Manager group metadata. |
 | `title` | string | No | Human-readable job title. |
 | `branch` | string | No | Branch metadata. |
-| `baseBranch` | string | No | Preferred GitHub PR base. If absent or missing on GitHub, resolve the repository's default branch. |
+| `baseBranch` | string | No | Preferred GitHub PR base. Hatchery opens no pull request; it names this branch in the handoff prompt so the Steward targets it. Any Git branch name is accepted (the rules of `git check-ref-format --branch`, at most 255 bytes), so `release/été` is kept. A value Git would refuse is rejected with `400` and is never dropped silently, because the pull request would then target the repository default. The prompt renders the name as inline code and, after `--base`, as one shell argument: bare when it is plain (letters, digits, `.`, `_`, `/`, `-`), single-quoted otherwise. |
 | `profile` | string | No | Deployment profile metadata. |
 | `taskType` | string | No | Smithy task type metadata. |
 | `taskName` | string | No | Smithy task name metadata. |
-| `sliceId` | string | No | Smithy slice correlation id. |
-| `attemptId` | string | No | Dispatch attempt ID and Hatchery job ID. Supply it with `stewardDeadline`. |
-| `stewardDeadline` | ISO UTC timestamp string | No | Absolute integration deadline. Supply it with `attemptId`. It also aborts the Castra Steward session launch. If Castra creates the session after the deadline, Hatchery stops it and records `timeout`. |
+| `sliceId` | string | No | Smithy slice correlation id. It does not by itself make the dispatch slice-driven: see `attemptId`. |
+| `attemptId` | string | No | Dispatch attempt ID and Hatchery job ID. Supply it with `stewardDeadline`. Only the Legate supplies it, so a request that carries it is a dispatch the Legate tracks: with a `sliceId` it gets the review-only handoff, and the Legate asks for publication later. For a request without it Hatchery invents the id and the handoff is standalone, whatever `sliceId` it names. Hatchery passes the attempt id to Castra in the launch metadata, and Castra writes it into the Steward's session record. |
+| `stewardDeadline` | ISO UTC timestamp string | No | Absolute deadline for Hatchery's part of the dispatch, from manager launch to the handoff. Supply it with `attemptId`. It also aborts the Castra Steward session launch. If Castra creates the session after the deadline, Hatchery stops it and records `timeout`. It does not bound the Steward's review or publication, which happen after the job ends. |
 | `toolchain` | string | No | Toolchain selection. `auto` or absent lets Hatchery detect the stack; explicit values must be in Hatchery's allow-list. |
 | `artifactPaths` | string[] | No | Up to 8 repo-relative plan artifacts (the slice's task file and parent spec). When the agent declines, `error.failure.evidence.artifacts` carries each one's blob id at the snapshot base. |
 
@@ -120,62 +120,90 @@ Job record response:
 | `result.artifacts` | object | Artifact directory and spawn output, patch, manager prompt, and metadata paths. |
 | `result.exitCode` | number | Spawn worker exit code. |
 | `result.summary` | string | Spawn summary. |
-| `result.application` | object | Verified patch application with `spawnId`, `status: "applied"`, `touchedPaths`, and `appliedAt`. |
-| `result.commit` | object | Published `IntegrationCommit` with `spawnId`, exact `branch`, `commitSha`, `patchSha256`, and `committedAt`. |
-| `result.pullRequestPublication` | object | Terminal PR result. `succeeded` carries a GitHub `pullRequest` record. `failed` carries `failureReason`, the pushed `branch` and `commit`, and a bounded `diagnostic`. Base failures may also carry `existingPullRequest`. |
-| `integrationOutcome` | `PrIntegrationResult` | Terminal success or failure, with an available application, exact commit, PR, or artifact identifiers. A `persistence` failure means the job could not confirm the Brood write. |
+| `result.application` | object | Verified patch application with `spawnId`, `status: "applied"`, `touchedPaths`, and `appliedAt`. The patch is staged in the Steward's checkout; nothing is committed. |
+| `integrationOutcome` | `PrIntegrationResult` | Terminal success or failure. A success is the handoff: `application`, the Steward's `branch`, and the `stewardSessionId`, `worktreePath` and `artifactsDir` identifiers. It carries no commit and no pull request. A failure carries `failureReason`, a fixed `diagnostic` and whatever of those was reached. A `persistence` failure means the job could not confirm the Brood write. |
 | `error.agentFailureReason` | string | Validated agent failure category when available. |
-| `error.publication` | object | Bounded `commit_failed`, `push_failed`, or `timeout` with the spawn ID, recorded branch, patch digest, and local commit when available. |
 | `error.message` | string | Present when execution fails. |
-| `error.failure` | `LaunchFailure` | Present on every failed job: `{ class, retry, reason, evidence? }` (`src/hatchery/launch-failure.ts`). `class` is a bounded launch-failure class (`castra_error`, `docker_error`, `timeout`, `worker_exit`, `tessera_unreachable`, `rate_limit`, `patch_apply_failed`, `patch_conflict`, `extraction_rejected`, `commit_failed`, `push_failed`, `pr_failed`, `persistence`, `missing_lifecycle`, `branch_collision`, `agent_declined`, `auth`, `other`). `retry` is the policy the legate follows: `auto` (backoff), `adopt` (an open PR owns the branch), `operator` (unpushed work in the way), or `until_input_changes` (the agent declined). `evidence` is bounded and never holds raw subprocess output: the colliding `branch`, its `worktreePath` and `verdict`, up to 10 unpushed `commits` with `commitCount` and `touchedFileCount`, open `prNumbers`, the agent's last message (`agentMessage`, at most 2,000 characters, token-shaped strings redacted), the snapshot `baseCommit`, and each plan `artifacts` entry's blob id at that commit. A failure that also carries an `integrationOutcome` reports the class of what failed: the throw site's class when it attached one, else one derived from the error type and the spawn stage (a Tessera/GitHub read code, `docker_error` for a build or container error, `persistence` for the spawn record, `castra_error` for the Steward launch). A failure before the worker produced a patch has `integrationOutcome.failureReason` `spawn_failed`, and `error.message` is the class's fixed diagnostic (for example "Docker could not build or run the worker container."). Two earlier failures keep their own reason: a deadline expiry (including a `docker wait` timeout) is `timeout`, and a failure to bind the attempt in Brood is `persistence`. `extraction_rejected` means a worker that exited 0 but whose output yielded no eligible patch (no patch line, an empty patch, or a patch the eligibility check refused); the scaffold always prints the patch line after a commit, so in practice that is an empty or refused patch. `rate_limit` is classified from codex output, but no recorded rate-limited output exists to test it against. |
-| `error.application` | object | Present when the Steward apply path fails. Includes `spawnId`, `status: "failed"`, `touchedPaths`, and a bounded `diagnostic` code. `error.application` and `error.publication` stay present when the failure also carries an `integrationOutcome`, including across the worker thread boundary. |
+| `error.stewardKept` | `true` | Present when the Steward had been prompted before the failure and Hatchery kept its session, checkout and branch (the handoff could not be recorded). `error.message` then ends "The Steward had already been prompted, so its session, checkout and branch were kept." The caller reads Brood's record for the attempt to learn whether the handoff was recorded. |
+| `error.failure` | `LaunchFailure` | Present on every failed job: `{ class, retry, reason, evidence? }` (`src/hatchery/launch-failure.ts`). `class` is a bounded launch-failure class (`castra_error`, `docker_error`, `timeout`, `worker_exit`, `tessera_unreachable`, `rate_limit`, `patch_apply_failed`, `patch_conflict`, `extraction_rejected`, `persistence`, `missing_lifecycle`, `branch_collision`, `agent_declined`, `auth`, `other`; `commit_failed`, `push_failed` and `pr_failed` remain valid for failures recorded while Hatchery published, and nothing produces them now). `reason` is the bounded code behind the class: a failed handoff is class `castra_error` with reason `handoff_failed` when the job carries an integration attempt. `retry` is the policy the legate follows: `auto` (backoff), `adopt` (an open PR owns the branch), `operator` (unpushed work in the way), or `until_input_changes` (the agent declined). `evidence` is bounded and never holds raw subprocess output: the colliding `branch`, its `worktreePath` and `verdict`, up to 10 unpushed `commits` with `commitCount` and `touchedFileCount`, open `prNumbers`, the agent's last message (`agentMessage`, at most 2,000 characters, token-shaped strings redacted), the snapshot `baseCommit`, and each plan `artifacts` entry's blob id at that commit. A failure that also carries an `integrationOutcome` reports the class of what failed: the throw site's class when it attached one, else one derived from the error type and the spawn stage (a Tessera/GitHub read code, `docker_error` for a build or container error, `persistence` for the spawn record, `castra_error` for the Steward launch). A failure before the worker produced a patch has `integrationOutcome.failureReason` `spawn_failed`, and `error.message` is the class's fixed diagnostic (for example "Docker could not build or run the worker container."). Two earlier failures keep their own reason: a deadline expiry (including a `docker wait` timeout) is `timeout`, and a failure to bind the attempt in Brood is `persistence`. `extraction_rejected` means a worker that exited 0 but whose output yielded no eligible patch (no patch line, an empty patch, or a patch the eligibility check refused); the scaffold always prints the patch line after a commit, so in practice that is an empty or refused patch. `rate_limit` is classified from codex output, but no recorded rate-limited output exists to test it against. |
+| `error.application` | object | Present when the Steward apply path fails. Includes `spawnId`, `status: "failed"`, `touchedPaths`, and a bounded `diagnostic` code. `error.application` stays present when the failure also carries an `integrationOutcome`, including across the worker thread boundary. |
 
-Hatchery binds publication to the Brood-recorded linked checkout. It checks the
-branch tip for a commit representing the same spawn and patch, then compares
-the staged tree with the result of replaying the validated patch against the
-parent before creating a commit. GitHub publication uses the existing Steward
-Tessera credential scoped to the origin repository. The Steward receives the
-review and PR prompt only after the recorded remote branch is published or
-verified equivalent. A publication failure preserves a verified local commit
-and its checkout for retry. A later dispatch of the slice that collides with
-that preserved branch at manager launch resumes it, but only when the prior
-spawn record's `admittedWork` (slice id, prompt sha256, backend) matches the
-current dispatch. Hatchery re-verifies the commit against the prior spawn's
-recorded extraction and pushes it again using the recorded Steward session.
-If that session is no longer live (for example a timed-out attempt removed
-it), Hatchery attaches a new Steward to the preserved checkout
-(`createBranch: false`), records it on the spawn record and in Brood, and
-uses it for review. If Brood refuses that registration, Hatchery stops the new
-Steward and keeps the checkout.
-A successful push records the branch as the checkout's upstream and binds PR
-publication to that same GitHub origin. Hatchery reuses an open PR only when
-both repositories, the exact source branch and the resolved base match. A
-different base yields `base_mismatch`, while an unresolved base yields
-`base_unresolved`. A matched PR whose head is not the reviewed commit yields
-`head_mismatch`, never success. A configured base that redirects (renamed
-branch) is treated as absent, so the repository default is used. Closed PRs do not block a fresh PR. A fresh PR requires a
-bounded review receipt from the Castra Steward. Hatchery uses validated spawn
-facts and receipt status for the body, and rechecks the exact open PR identity
-after an ambiguous creation response. A managed job fails if PR publication
-fails, including when the pushed commit remains available for retry.
+Hatchery's part of a dispatch ends at the handoff. It applies the validated
+patch to the Brood-recorded linked checkout and stages it (`git apply --index`,
+with a three-way fallback), checks that exactly the admitted paths are staged
+and that the checkout is still on its recorded branch, and then sends the
+Steward one prompt. The prompt names the `march-steward:steward-review` skill,
+gives the original request and the artifact paths, and states the contract in
+full so a Steward whose skill did not load can still finish: review and verify
+the staged change, correct what it can in the checkout, and end the turn with
+`march steward report review --verdict <passed|unavailable|failed|steering>
+--summary "…"`. A planning request (`smithy.cut`, `smithy.render`, …) adds the
+steering check and the `steering` verdict, reported with one `--question` for
+each open decision. The prompt tells the Steward not to commit, push or open a
+pull request in that turn.
 
-A `steering` receipt (a planning change that gates a slice on an unresolved
-decision) publishes the PR as a draft with a "Steering required" section
-listing the Steward's `STEERING:` lines and then applies the
-`march:needs-steering` label, which holds Legate's auto-merge. The draft keeps
-the PR unmergeable before the label lands and if labelling fails. A reused
-draft without the label (a retry) is labelled before success is reported. A PR
-that could not be labelled is reported as `steering_label_failed`, never as
-success.
+The review-only prompt goes to a dispatch the Legate tracks: one that names a
+slice and whose request carried the Legate's `attemptId`. Every other dispatch
+gets a standalone prompt instead: an ad-hoc `march hatchery spawn`, with or
+without `--slice-id`, and any other request that left `attemptId` out. No
+Legate follows such a dispatch, so nothing would read a verdict or ask for
+publication, and a slice id alone does not change that. The standalone prompt names both skills
+(`march-steward:steward-review`, then `march-steward:steward-pr`) and asks for
+the review and the pull request in one turn. It tells the Steward to skip both
+`march steward report` commands, to end with `PR: <url>` on the final line, and
+to end with a `NEED:` line when the review fails or a step cannot be completed.
+A failed review commits and pushes nothing. A planning request keeps the
+steering hold: the Steward opens the pull request as a draft, adds the
+`march:needs-steering` label and lists the questions under
+`## Steering required`. The mode is the `march.steward.handoff_mode` attribute
+of the `steward.send` span (`review` or `standalone`), and the job summary of a
+standalone dispatch ends "to review and open the pull request" where a
+Legate-tracked one ends "for review".
+
+Hatchery creates no commit, pushes nothing, opens no pull request and reads
+nothing back from the Steward's session. The Steward reports its verdict and,
+later, the pull request it opened to Herald (`slice.steward.review`,
+`slice.steward.published`). The Legate reads the verdict from the fold and
+sends the publication prompt (`march-steward:steward-pr`). The Steward's
+commit, push, title and description, and the `march:needs-steering` draft and
+label for a `steering` verdict, are described in the
+[Steward contract](../steward/contract.md).
+
+For a job with an integration attempt, Hatchery records the success in Brood
+only after Castra accepts the prompt. If the send fails the job fails with
+`handoff_failed`, and Hatchery removes the Steward session and its worktree and
+branch (or parks them, with `MARCH_HATCHERY_PARK_FAILED`), so the next dispatch
+starts clean. A failed send does not prove the Steward is unprompted: Castra
+finishes a send it has started even when the caller stops waiting. Hatchery
+removes that Steward all the same, because the attempt is now recorded as
+failed, and a failed attempt's Steward is always removed (here, or by the
+Legate's cull once the slice is escalated). Nothing that Steward did is
+committed before its verdict, so the removal discards at most the edits of an
+attempt that is dispatched again from the start; with parking they stay in the
+parked checkout. If the prompt was delivered and the success then
+cannot be recorded, the job fails with `persistence` and Hatchery removes
+nothing of the Steward: its session, checkout and branch stay, and are not
+parked. The Steward already has the work, and what Brood holds is unknown,
+because the write may have landed before its acknowledgement was lost. The job
+error carries `stewardKept: true`, the `spawn.rollback` span carries
+`march.rollback.steward_kept = true`, and the worker container and image are
+still removed. The caller settles it against Brood: the Legate reads the
+attempt, proceeds when the handoff was recorded, and otherwise confirms the
+failure and removes that Steward by exact path. A deadline that passes before
+the record is written stays a `timeout`: Hatchery stops the Steward session and
+keeps its checkout. A dispatch that collides with an existing branch at
+manager launch is never resumed: it is classified by the self-heal verdict
+below.
 
 Hatchery binds each attempt to the actual artifact-producing spawn and its
-absolute deadline in Brood before extracting a new patch or resuming
-publication. A retained job is returned when the caller repeats a POST with its
-attempt ID. If the request omits the attempt ID and deadline, Hatchery generates
-both using `MARCH_STEWARD_TIMEOUT_MS` (3,900,000 ms by default). Hatchery checks
-the lifecycle row and validated extraction before applying or publishing.
-Expiry stops active review and prevents the job from accepting a late result.
-Git and PR phases are bounded and traced on the slice.
+absolute deadline in Brood before extracting a patch. A retained job is
+returned when the caller repeats a POST with its attempt ID. If the request
+omits the attempt ID and deadline, Hatchery generates both using
+`MARCH_STEWARD_TIMEOUT_MS` (3,900,000 ms by default). Hatchery checks the
+lifecycle row and validated extraction before applying. Expiry before the
+handoff is recorded stops the Steward session, keeps its checkout, and records
+`timeout`; the job then accepts no late result. Git phases are bounded and
+traced on the slice.
 Brood remains the authority on the terminal integration outcome after Hatchery
 restarts or evicts its job. [March vision](../../vision.md) ·
 [Operating philosophy](../../operating-philosophy.md).

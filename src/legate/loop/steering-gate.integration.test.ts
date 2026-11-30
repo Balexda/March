@@ -6,8 +6,8 @@
  * auto-merge until a human answers, even under `byTaskType.cut.approval: false`.
  *
  * The world holds state across ticks: a fake GitHub (PRs with labels, merges)
- * that Hatchery's real publisher writes to and the legate's merge seam merges
- * in, observed each tick the way Herald does (`labelsNeedSteering` on the
+ * that the Steward publishes to and the legate's merge seam merges in, observed
+ * each tick the way Herald does (`labelsNeedSteering` on the
  * `gh pr view --json labels` value). The coordinator pipeline is the real one.
  * Assertions are on outcomes: whether the PR merged, and what the legate
  * reports as the blocker.
@@ -15,95 +15,64 @@
 import { describe, expect, it, vi } from "vitest";
 import { runTick, type CoordinatorDeps } from "./coordinator.js";
 import type { HandlerContext, LoopState } from "./state/types.js";
-import { buildPullRequestMetadata, openOrReusePullRequest } from "../../hatchery/pr-publisher.js";
-import { steeringQuestionsFrom } from "../../hatchery/spawn-handoff.js";
-import { labelsNeedSteering, NEEDS_STEERING_LABEL } from "../../shared/steering.js";
+import { labelsNeedSteering, NEEDS_STEERING_LABEL, steeringUnconfirmed, withUnconfirmedSteeringHold } from "../../shared/steering.js";
 
 const NOW = "2026-11-19T00:00:00Z";
 const GROUP = "legate-workers";
 const REPO = "example/march";
 const SLICE = "tessera-credential-entitlement-service-us3-cut";
 const BRANCH = "feature/smithy/cut/tessera-credential-entitlement-service-us3";
-const COMMIT = {
-  spawnId: "20261119-620cut", branch: BRANCH, commitSha: "c".repeat(40),
-  patchSha256: "d".repeat(64), committedAt: NOW,
-};
-
-// The #620 task file declared the gate in improvised prose; its steward knew.
-const TASK_FILE_620 = [
-  "## Slice 1: Isolate and Rotate Provider Secrets",
-  "Slice 1 must not be forged until SD-001 and SD-006 are both resolved.",
-].join("\n");
-
-/** What a steward following the new instructions prints for the #620 cut. */
-const STEWARD_OUTPUT_620 = [
-  "Reviewed the cut. The task file gates slice 1:",
-  `> ${TASK_FILE_620.split("\n")[1]}`,
-  "STEERING: SD-001 where do provider secrets live? Options: Tessera only (one audited store) / per-service vaults (blast radius per service). Blocks: slice 1",
-  "STEERING: SD-006 rotation ownership? Options: Tessera rotates / each provider rotates. Blocks: slice 1",
-  "REVIEW r-620 steering",
-  "NEED: SD-001 and SD-006 need a human decision — answer in this session and I will apply it.",
-].join("\n");
-
-/** A cut whose spec carries ordinary debt but no gate. */
-const STEWARD_OUTPUT_DEBT_ONLY = [
-  "Reviewed the cut. SD-002 (log retention) stays open as spec debt; no slice is gated on it.",
-  "REVIEW r-debt passed",
-].join("\n");
+const HEAD = "c".repeat(40);
 
 interface FakePr { number: number; state: "OPEN" | "MERGED"; draft: boolean; labels: { name: string }[]; headSha: string }
 
 interface World {
   raw: any;
   sessions: { id: string; status: string; group: string }[];
-  /** `labelDenied`: GitHub refuses label writes (the steering_label_failed case). */
+  /** `labelDenied`: GitHub refuses label writes, so a steering PR stays an unlabelled draft. */
   github: { prs: FakePr[]; labelDenied?: boolean };
+  /** The Steward's typed results as Herald folds them. `steeringHeld` is what
+   *  Herald records when a published result shows a labelled draft. */
+  fold: { stewardReview?: { verdict: string; at: string }; stewardPublished?: { steeringHeld?: boolean } };
 }
 
-/** A stateful GitHub REST fake covering what the publisher calls. */
-function githubFetch(world: World): typeof fetch {
-  return (async (input: any, init?: RequestInit) => {
-    const url = new URL(String(input));
-    const path = url.pathname.slice(`/repos/${REPO}`.length);
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    const pull = (pr: FakePr) => ({
-      number: pr.number, state: pr.state === "OPEN" ? "open" : "closed", draft: pr.draft, labels: pr.labels,
-      html_url: `https://github.com/${REPO}/pull/${pr.number}`,
-      head: { ref: BRANCH, sha: pr.headSha, repo: { full_name: REPO } },
-      base: { ref: "main", repo: { full_name: REPO } },
-    });
-    if (path === "/pulls" && init?.method === "POST") {
-      const pr: FakePr = { number: 620, state: "OPEN", draft: body.draft === true, labels: [], headSha: COMMIT.commitSha };
-      world.github.prs.push(pr);
-      return Response.json(pull(pr), { status: 201 });
-    }
-    if (path === "/pulls") return Response.json(world.github.prs.filter((p) => p.state === "OPEN").map(pull));
-    if (path === "") return Response.json({ default_branch: "main" });
-    if (path === "/branches/main") return Response.json({ name: "main" });
-    if (path === "/labels") return Response.json({ name: body.name }, { status: 201 });
-    const labels = /^\/issues\/(\d+)\/labels$/.exec(path);
-    if (labels) {
-      if (world.github.labelDenied) return new Response(null, { status: 403 });
-      const pr = world.github.prs.find((p) => p.number === Number(labels[1]))!;
-      pr.labels.push(...body.labels.map((name: string) => ({ name })));
-      return Response.json(pr.labels);
-    }
-    return new Response(null, { status: 404 });
-  }) as typeof fetch;
+/** The Steward records its review verdict (`march steward report review`). */
+function stewardReviews(world: World, verdict: "passed" | "steering"): void {
+  world.fold.stewardReview = { verdict, at: NOW };
 }
 
-/** Hatchery publication of the cut from its steward's review output. */
-async function publish(world: World, stewardOutput: string, expected = "succeeded"): Promise<void> {
-  const verification = /^REVIEW \S+ (passed|steering)$/m.exec(stewardOutput)![1] as "passed" | "steering";
-  const metadata = buildPullRequestMetadata({
-    commit: COMMIT, backend: "codex", touchedPaths: ["specs/tessera/us3.tasks.md"], verification,
-    ...(verification === "steering" && { steeringQuestions: steeringQuestionsFrom(stewardOutput) }),
-  });
-  const result = await openOrReusePullRequest(
-    { repository: REPO, commit: COMMIT, baseBranch: "main", metadata: async () => metadata },
-    { token: async () => "t", fetch: githubFetch(world) },
-  );
-  expect(result.status).toBe(expected);
+/**
+ * `march steward report published` against Herald's rule for a steering
+ * verdict: the result is refused unless the pull request is a draft carrying
+ * the label, and an accepted one records the hold as applied.
+ */
+function stewardReportsPublished(world: World): boolean {
+  const pr = world.github.prs.find((p) => p.number === 620)!;
+  if (world.fold.stewardReview?.verdict !== "steering") {
+    world.fold.stewardPublished = {};
+    return true;
+  }
+  if (world.fold.stewardPublished?.steeringHeld) return true;
+  if (!pr.draft || !labelsNeedSteering(pr.labels)) return false;
+  world.fold.stewardPublished = { steeringHeld: true };
+  return true;
+}
+
+/**
+ * What the Steward's `steward-pr` skill does on GitHub for the #620 cut. A
+ * `steering` verdict opens the PR as a draft and then applies the label; any
+ * other approving verdict opens it ready. Returns whether the label is on.
+ */
+function stewardPublishes(world: World, verdict: "passed" | "steering"): boolean {
+  let pr = world.github.prs.find((p) => p.number === 620);
+  if (!pr) {
+    pr = { number: 620, state: "OPEN", draft: verdict === "steering", labels: [], headSha: HEAD };
+    world.github.prs.push(pr);
+  }
+  if (verdict !== "steering") return false;
+  if (world.github.labelDenied) return false;
+  if (!labelsNeedSteering(pr.labels)) pr.labels.push({ name: NEEDS_STEERING_LABEL });
+  return true;
 }
 
 function makeWorld(): World {
@@ -119,6 +88,7 @@ function makeWorld(): World {
     },
     sessions: [{ id: "w", status: "idle", group: GROUP }],
     github: { prs: [] },
+    fold: {},
   };
 }
 
@@ -143,7 +113,13 @@ function senseFrom(world: World): LoopState {
     workers: { waiting: 0, running: 0, idle: 1, error: 0, stopped: 0, other: 0 },
     smithy: { ok: true, ready: [], queue: { dispatchable: 0, blocked: 0, total: 0 } },
     // The steward finished normally (as #620's did): its self-report is no gate.
-    perSlice: { [SLICE]: { recentOutput: { output: "" }, pr: observePr(world), stewardReport: { status: "working", classified: true } } },
+    // The fold reader's rule: a steering verdict holds the observed pull request
+    // until Herald recorded the hold as applied.
+    perSlice: { [SLICE]: {
+      recentOutput: { output: "" },
+      pr: steeringUnconfirmed(world.fold) ? withUnconfirmedSteeringHold(observePr(world)) : observePr(world),
+      stewardReport: { status: "working", classified: true },
+    } },
     // March's live policy: cuts auto-merge without approval.
     mergePolicy: { byTaskType: { cut: { approval: false } } },
   } as LoopState;
@@ -186,8 +162,10 @@ const merged = (world: World) => world.github.prs.find((p) => p.number === 620)?
 describe("cut steering gate — multi-tick", () => {
   it("the #620 cut is held, not merged, while its steering question is open; removing the label merges it", async () => {
     const world = makeWorld();
-    await publish(world, STEWARD_OUTPUT_620);
+    stewardReviews(world, "steering");
+    expect(stewardPublishes(world, "steering")).toBe(true);
     expect(world.github.prs[0]).toMatchObject({ draft: true, labels: [{ name: NEEDS_STEERING_LABEL }] });
+    expect(stewardReportsPublished(world)).toBe(true);
     const { deps, mergePr } = makeDeps(world);
 
     const actions: string[] = [];
@@ -217,8 +195,11 @@ describe("cut steering gate — multi-tick", () => {
   it("a cut whose steering label could not be applied stays unmerged as a draft", async () => {
     const world = makeWorld();
     world.github.labelDenied = true;
-    await publish(world, STEWARD_OUTPUT_620, "failed");
+    stewardReviews(world, "steering");
+    expect(stewardPublishes(world, "steering")).toBe(false);
     expect(world.github.prs[0]).toMatchObject({ draft: true, labels: [] });
+    // Herald refuses the published result for an unlabelled pull request.
+    expect(stewardReportsPublished(world)).toBe(false);
     const { deps, mergePr } = makeDeps(world);
 
     for (let tick = 0; tick < 5; tick++) {
@@ -228,19 +209,72 @@ describe("cut steering gate — multi-tick", () => {
     expect(mergePr).not.toHaveBeenCalled();
     expect(merged(world)).toBe(false);
 
-    // A later publication retry finishes the label on the reused draft.
+    // The Steward's retry finishes the label on the same draft.
     world.github.labelDenied = false;
-    await publish(world, STEWARD_OUTPUT_620);
+    expect(stewardPublishes(world, "steering")).toBe(true);
     expect(world.github.prs).toHaveLength(1);
     expect(world.github.prs[0].labels).toEqual([{ name: NEEDS_STEERING_LABEL }]);
     await runTick(deps);
     expect(world.raw.slices[SLICE].pr_blocker).toBe("needs_steering");
   });
 
+  it("a steering verdict holds a pull request the Steward opened ready and unlabelled", async () => {
+    // The Steward recorded `steering`, then ran a plain `gh pr create`: no draft, no label.
+    const world = makeWorld();
+    stewardReviews(world, "steering");
+    world.github.prs.push({ number: 620, state: "OPEN", draft: false, labels: [], headSha: HEAD });
+    expect(stewardReportsPublished(world)).toBe(false);
+    const { deps, mergePr } = makeDeps(world);
+    const requests = (deps.babysit as any).requestJudgement;
+
+    const actions: string[] = [];
+    for (let tick = 0; tick < 5; tick++) {
+      const out = await runTick(deps);
+      actions.push(...babysitActions(out));
+      expect(out.tick.prBlockerCounts.needs_steering).toBe(1);
+    }
+    // GitHub would allow the merge (ready, clean, policy needs no approval). The verdict holds it.
+    expect(mergePr).not.toHaveBeenCalled();
+    expect(merged(world)).toBe(false);
+    expect(actions.filter((a) => a === "pr-steering-hold")).toHaveLength(1);
+    // The operator is told once that the hold is not on the pull request.
+    expect(requests).toHaveBeenCalledTimes(1);
+    expect(requests.mock.calls[0][0]).toMatchObject({ reason: "steering_hold_unconfirmed" });
+
+    // The Steward puts the hold on the pull request and reports it: the label decides from here.
+    world.github.prs[0].draft = true;
+    world.github.prs[0].labels.push({ name: NEEDS_STEERING_LABEL });
+    expect(stewardReportsPublished(world)).toBe(true);
+    await runTick(deps);
+    expect(merged(world)).toBe(false);
+    expect(world.raw.slices[SLICE].pr_blocker).toBe("needs_steering");
+
+    // The human answers; the Steward removes the label and marks it ready.
+    world.github.prs[0].labels = [];
+    world.github.prs[0].draft = false;
+    await runTick(deps);
+    expect(merged(world)).toBe(true);
+  });
+
+  it("a new verdict that is not steering releases a hold that was never confirmed", async () => {
+    const world = makeWorld();
+    stewardReviews(world, "steering");
+    world.github.prs.push({ number: 620, state: "OPEN", draft: false, labels: [], headSha: HEAD });
+    const { deps, mergePr } = makeDeps(world);
+    await runTick(deps);
+    expect(mergePr).not.toHaveBeenCalled();
+
+    // The decision is applied and the Steward reviews again.
+    stewardReviews(world, "passed");
+    await runTick(deps);
+    expect(merged(world)).toBe(true);
+  });
+
   it("control: a cut with spec debt but no gate merges on the first tick, as today", async () => {
     const world = makeWorld();
-    await publish(world, STEWARD_OUTPUT_DEBT_ONLY);
-    expect(world.github.prs[0].labels).toEqual([]);
+    stewardReviews(world, "passed");
+    stewardPublishes(world, "passed");
+    expect(world.github.prs[0]).toMatchObject({ draft: false, labels: [] });
     const { deps, mergePr } = makeDeps(world);
 
     const out = await runTick(deps);

@@ -3,7 +3,6 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import {
   formatMissingBackendAuthError,
   missingCredentialMounts,
@@ -28,22 +27,7 @@ import {
   resolveHatcheryOrigin,
   runHatcheryNetworkGit,
 } from "./github-read.js";
-import {
-  createIntegrationCommit,
-  findIntegrationCommit,
-  IntegrationPublicationError,
-  publicationError,
-  pushIntegrationCommit,
-  type IntegrationCommit,
-} from "./integration-publisher.js";
-import {
-  buildPullRequestMetadata,
-  openOrReusePullRequest,
-  pullRequestFailure,
-  type PullRequestMetadata,
-  type PullRequestPublication,
-} from "./pr-publisher.js";
-import { NEEDS_STEERING_LABEL, PLANNING_VERBS, type PlanningVerb } from "../shared/steering.js";
+import { NEEDS_STEERING_LABEL, NEEDS_STEERING_LABEL_SPEC, PLANNING_VERBS, type PlanningVerb } from "../shared/steering.js";
 import { createBuildContext, SnapshotError } from "../spawn/snapshot.js";
 import { resolveToolchain, resolveToolchainImage } from "../spawn/toolchain.js";
 import {
@@ -77,10 +61,8 @@ import {
   updateSpawnRecordImageId,
   updateSpawnRecordExtractionResult,
   updateSpawnRecordPrompt,
-  updateSpawnRecordAdmittedWork,
   updateSpawnRecordStewardSession,
   writeInitialSpawnRecord,
-  type AdmittedWork,
 } from "../brood/spawn-record.js";
 import {
   type DispatchSpanHandle,
@@ -113,8 +95,8 @@ import {
   DEFAULT_MANAGER_GROUP,
   DEFAULT_MANAGER_MODEL,
 } from "./defaults.js";
-import { registerStewardLaunchWithBrood, registerStewardRelaunchWithBrood } from "./service/brood-registration.js";
-import type { PrIntegrationResult } from "../brood/service/types.js";
+import { registerStewardLaunchWithBrood } from "./service/brood-registration.js";
+import type { IntegrationFailureReason, PrIntegrationResult } from "../brood/service/types.js";
 import { IntegrationAttempt, IntegrationOutcomeError } from "./integration-outcome.js";
 import {
   classForAgentFailure,
@@ -126,8 +108,9 @@ import {
   type LaunchFailureClass,
 } from "./launch-failure.js";
 import { collisionFailure, workerExitFailure } from "./launch-failure-evidence.js";
+import { INVALID_BASE_BRANCH, inlineCode, isGitBranchName, shellArgument } from "./git-branch-name.js";
 import { dispatchReasonCode } from "./dispatch-reason.js";
-import { attemptDeadlineSignal, stewardDeadlineExpired, stewardOperationSignal, stewardTimeRemaining, withStewardDeadline } from "./integration-deadline.js";
+import { attemptDeadlineSignal, stewardDeadlineExpired, stewardTimeRemaining, withStewardDeadline } from "./integration-deadline.js";
 import { BroodWorkspaceReclaimingError } from "../brood/service/client.js";
 import { publishStewardAttachedToHerald } from "./service/herald-registration.js";
 
@@ -173,6 +156,14 @@ export interface HatcherySpawnOptions {
   readonly sliceId?: string;
   readonly attemptId?: string;
   readonly stewardDeadline?: string;
+  /**
+   * True when the caller supplied the attempt id, which only the Legate does:
+   * it tracks the dispatch, reads the Steward's verdict and asks for
+   * publication. Hatchery's job store sets it from the request it accepted (it
+   * invents an attempt id for every other request, so `attemptId` alone does
+   * not say this). Unset or false: no Legate follows the handoff.
+   */
+  readonly legateTracked?: boolean;
   /**
    * Per-profile worker toolchain override (issue #287). `auto`/undefined →
    * auto-detect the stack from the snapshot's marker files; an explicit value
@@ -258,9 +249,9 @@ export interface HatcherySpawnResult {
   readonly artifacts: HatcherySpawnArtifacts;
   readonly exitCode: number;
   readonly summary: string;
+  /** The validated patch as applied and staged in the Steward's checkout. */
   readonly application: PatchApplicationResult;
-  readonly commit: IntegrationCommit;
-  readonly pullRequestPublication?: PullRequestPublication;
+  /** The recorded handoff, for a dispatch that carries an integration attempt. */
   readonly integrationOutcome?: Extract<PrIntegrationResult, { status: "succeeded" }>;
 }
 
@@ -348,6 +339,23 @@ export function classifyLaunchThrow(err: unknown, stage: SpawnFailureStage): Lau
   if (!PRE_PATCH_STAGES.has(stage)) return undefined;
   if (stage === "manager_launch") return isBranchAlreadyExistsError(err) ? of("branch_collision") : of("castra_error");
   return of("other");
+}
+
+/**
+ * The integration `failureReason` recorded for an error with no outcome of its
+ * own. A failure before the worker ran to completion is `spawn_failed` (the
+ * class's fixed diagnostic names what failed), including a Steward-target check
+ * that fails while pinning the base, since no patch was applied. A worker that
+ * exited 0 but whose output yielded no eligible patch (no patch line, an empty
+ * patch, or one the eligibility check refused) is `extraction_rejected`.
+ */
+export function integrationFailureReason(
+  err: unknown, stage: SpawnFailureStage, timeout: boolean,
+): IntegrationFailureReason {
+  if (timeout) return "timeout";
+  if (PRE_PATCH_STAGES.has(stage)) return "spawn_failed";
+  if (err instanceof StewardApplyError) return "patch_conflict";
+  return stage === "steward_send" ? "handoff_failed" : "extraction_rejected";
 }
 
 /** The failure class a parked spawn is grouped under for the per-slice cap. */
@@ -599,162 +607,6 @@ async function selfHealManagerLaunchCollision(input: {
     });
     return { orphanBranch, verdict, removed, ...(worktreePath && { worktreePath }) };
   });
-}
-
-/**
- * Resume a publication that failed after its focused commit was created. That
- * failure keeps the manager session, worktree, and branch, so a retry of the
- * same slice collides at `manager.launch`, and self-heal refuses to remove
- * the unmerged commit. Resumption needs the recorded checkout for the prior
- * spawn, still on its recorded branch, with an equivalent commit for that
- * spawn's persisted extraction at the tip, and the prior spawn must have been
- * admitted for the same slice, request, and backend as this dispatch, so a
- * different request that names the same branch never inherits another spawn's
- * publication. It then pushes that commit and hands
- * the prior Steward the review prompt without launching a replacement. Returns
- * undefined when the colliding branch is not a preserved publication.
- */
-async function resumePreservedPublication(input: {
-  readonly repoPath: string;
-  readonly branch: string;
-  readonly homeDir?: string;
-  readonly prompt: string;
-  readonly baseBranch?: string;
-  readonly backend: string;
-  readonly profile: string;
-  readonly traceKey: string;
-  readonly sliceId: string;
-  readonly dispatch: DispatchTrace;
-  readonly castra: CastraClient;
-  readonly attempt?: IntegrationAttempt;
-  readonly title: string;
-  readonly group: string;
-}): Promise<HatcherySpawnResult | undefined> {
-  type Preserved = {
-    readonly spawnId: string;
-    readonly branch: string;
-    readonly sessionId: string;
-    readonly worktreePath: string;
-    readonly target: AuthorizedStewardTarget;
-    readonly handoff: StewardHandoffInput;
-    readonly commit: IntegrationCommit;
-  };
-  if (!input.sliceId) return undefined;
-  const expected = admittedWork(input.sliceId, input.prompt, input.backend);
-  const sameWork = (recorded: AdmittedWork | undefined) =>
-    !!recorded && recorded.sliceId === expected.sliceId &&
-    recorded.promptSha256 === expected.promptSha256 && recorded.backend === expected.backend;
-  const locate = async (candidate: string): Promise<Preserved | undefined> => {
-    const worktreePath = findWorktreePathForBranch(input.repoPath, candidate);
-    if (!worktreePath) return undefined;
-    const body = stewardGit(input.repoPath, "show", "-s", "--format=%B", "refs/heads/" + candidate);
-    const spawnId = /^March-Spawn-Id: (\d{8}-[0-9a-f]{6})$/m.exec(body)?.[1];
-    if (!spawnId) return undefined;
-    const record = loadSpawnRecord(spawnId, input.homeDir);
-    if (!record || record.integrationBranch !== candidate || !record.stewardSessionId) return undefined;
-    if (!sameWork(record.admittedWork)) return undefined;
-    if (input.attempt) {
-      input.attempt.artifacts = { stewardSessionId: record.stewardSessionId, worktreePath, artifactsDir: hatcherySpawnLogDir(spawnId, input.homeDir) };
-      await input.attempt.bind(spawnId);
-      await input.attempt.requireLifecycle(input.backend);
-    }
-    const eligibility = evaluateStewardHandoffEligibility({ spawnId, homeDir: input.homeDir, dispatch: input.dispatch });
-    if (!eligibility.eligible) return input.attempt?.fail("extraction_rejected");
-    try {
-      const target = resolveStewardTarget({
-        spawnId, repoPath: input.repoPath, managerWorktreePath: worktreePath, homeDir: input.homeDir,
-      });
-      const commit = findIntegrationCommit(target, eligibility.handoff);
-      if (commit) {
-        return { spawnId, branch: candidate, sessionId: record.stewardSessionId, worktreePath, target, handoff: eligibility.handoff, commit };
-      }
-    } catch (error) {
-      if (!input.attempt) throw error;
-      return input.attempt.fail(stewardDeadlineExpired() || gitTimedOut(error) ? "timeout" : "commit_failed");
-    }
-    return input.attempt?.fail("commit_failed");
-  };
-  const candidates = [...new Set([orphanManagerBranch(input.branch), input.branch])];
-  let preserved: Preserved | undefined;
-  for (const candidate of candidates) {
-    try {
-      preserved = await locate(candidate);
-    } catch (error) {
-      if (input.attempt?.isBound() || error instanceof IntegrationOutcomeError || stewardDeadlineExpired()) throw error;
-      preserved = undefined;
-    }
-    if (preserved) break;
-  }
-  if (!preserved) return undefined;
-  const { spawnId, worktreePath, target, handoff } = preserved;
-  input.dispatch.setAttributes({ "march.resumed_spawn_id": spawnId });
-  const sessionId = await input.dispatch.spanAsync("steward.resume.session", () =>
-    ensureResumeSteward(input, preserved));
-
-  const application = {
-    spawnId, status: "applied" as const, touchedPaths: [...new Set(handoff.touchedPaths)].sort(),
-    appliedAt: preserved.commit.committedAt,
-  };
-  if (input.attempt) Object.assign(input.attempt.artifacts, { application, commit: preserved.commit });
-  let repository: string | undefined;
-  const commit = await input.dispatch.spanAsync("steward.push", async (span) => {
-    span.setAttributes({
-      "march.spawn_id": spawnId,
-      "march.branch": preserved.commit.branch,
-      "march.commit_sha": preserved.commit.commitSha,
-      "march.resumed": true,
-    });
-    return pushIntegrationCommit(target, handoff, preserved.commit, {
-      homeDir: input.homeDir, sliceId: input.sliceId, onPushed: (repo) => { repository = repo; },
-    });
-  });
-
-  const dir = hatcherySpawnLogDir(spawnId, input.homeDir);
-  const artifacts: HatcherySpawnArtifacts = {
-    dir,
-    spawnOutputPath: path.join(dir, "spawn-output.log"),
-    patchPath: path.join(dir, "patch.diff"),
-    managerPromptPath: path.join(dir, "manager-prompt.md"),
-    metadataPath: path.join(dir, "metadata.json"),
-  };
-  if (input.attempt) Object.assign(input.attempt.artifacts, { commit });
-  const pullRequestPublication = await reviewAndPublish({
-    ...input, commit, repository, handoff, sessionId, artifacts,
-  });
-  const integrationOutcome = await finalizePublication(input.attempt, application, commit, pullRequestPublication);
-  let metadata: { managerSession?: Partial<AgentDeckManagerSession>; exitCode?: unknown } = {};
-  try {
-    metadata = JSON.parse(fs.readFileSync(artifacts.metadataPath, "utf8"));
-  } catch {
-    // The recorded session and checkout below are authoritative.
-  }
-  const managerSession: AgentDeckManagerSession = {
-    sessionId,
-    title: metadata.managerSession?.title ?? "",
-    group: metadata.managerSession?.group ?? "",
-    branch: metadata.managerSession?.branch ?? input.branch,
-    worktreePath,
-  };
-  return {
-    spawnId,
-    backend: input.backend,
-    branch: input.branch,
-    managerSession,
-    artifacts,
-    application,
-    commit,
-    pullRequestPublication,
-    integrationOutcome,
-    exitCode: typeof metadata.exitCode === "number" ? metadata.exitCode : 0,
-    summary: [
-      `Hatchery resumed publication for spawn ${spawnId} and handed off to manager session ${sessionId}.`,
-      publicationSummary(pullRequestPublication),
-      `Branch: ${input.branch}`,
-      `Worktree: ${worktreePath}`,
-      `Patch: ${artifacts.patchPath}`,
-      `Logs: ${artifacts.spawnOutputPath}`,
-    ].join("\n"),
-  };
 }
 
 export function buildSpawnCommitPrompt(operatorPrompt: string): string {
@@ -1020,11 +872,6 @@ function extractionSuccessResult(input: {
   };
 }
 
-/** The identity a dispatch must share with a spawn to resume its publication. */
-function admittedWork(sliceId: string, prompt: string, backend: string): AdmittedWork {
-  return { sliceId, promptSha256: cryptoHash(prompt), backend };
-}
-
 function cryptoHash(text: string): string {
   return crypto.createHash("sha256").update(text, "utf-8").digest("hex");
 }
@@ -1201,45 +1048,111 @@ export function planningVerbOf(operatorPrompt: string, sliceId?: string): Planni
   return PLANNING_VERBS.find((v) => v === verb);
 }
 
+/** The skill the handoff prompt asks the Steward to run. */
+export const STEWARD_REVIEW_SKILL = "march-steward:steward-review";
+
+/** The skill a standalone handoff also asks for, to publish in the same turn. */
+export const STEWARD_PR_SKILL = "march-steward:steward-pr";
+
+/**
+ * How the Steward is asked to finish. `review`: a dispatch the Legate tracks,
+ * where the Steward reports a typed verdict and the Legate asks for publication
+ * later. `standalone`: any other dispatch. No Legate follows it, so nothing
+ * would send that later prompt; the Steward reviews and opens the pull request
+ * in one turn. The value is a span attribute, so it stays a fixed pair.
+ */
+export type StewardHandoffMode = "review" | "standalone";
+
+/**
+ * `review` only when the dispatch names a slice AND the Legate tracks it
+ * (`legateTracked`, see {@link HatcherySpawnOptions}). A slice id alone does not
+ * establish that: an operator's `march hatchery spawn --slice-id` names a slice
+ * no Legate will follow, and a review-only prompt would strand its change.
+ */
+export function stewardHandoffMode(
+  sliceId: string | undefined,
+  legateTracked: boolean | undefined,
+): StewardHandoffMode {
+  return sliceId?.trim() && legateTracked === true ? "review" : "standalone";
+}
+
 /** Steering guidance for a planning steward (launch-failure recovery plan, step 1). */
-function steeringGuidance(verb: PlanningVerb): string[] {
-  return [
-    `Steering check (this is a planning step: smithy.${verb}):`,
-    "Before you report, check whether the change gates any slice on an unresolved decision:",
-    "wording such as \"slice N must not be forged until SD-001 is resolved\", \"blocked until X is",
-    "decided\", or a slice that cannot be built until a human chooses between options.",
-    "- Ordinary specification debt is NOT a reason to escalate. Agents build through open debt;",
-    "  only an explicit gate on a decision the work cannot proceed without counts.",
-    "- If there is no such gate, report as usual.",
-    "- If there is a gate, do not report it as done. For each steering question print one line",
-    "  that begins with STEERING: and gives the question, its options with their trade-offs,",
-    "  and the slices it blocks. Then use REVIEW <receipt ID> steering as the receipt, and end",
-    `  with a NEED: line asking the human to decide. Hatchery opens the PR as a draft with the`,
-    `  ${NEEDS_STEERING_LABEL} label, and March will not auto-merge it while either holds.`,
+function steeringGuidance(verb: PlanningVerb, mode: StewardHandoffMode): string[] {
+  const afterAnswer = [
     "- When the human answers: apply the decision to the spec or task file (mark the debt row",
     "  resolved and remove the gate), commit and push to the PR branch, remove the label with",
     `  \`gh pr edit <number> --remove-label ${NEEDS_STEERING_LABEL}\`, mark it ready with`,
     "  `gh pr ready <number>`, and report the PR as done.",
-    "",
+  ];
+  const check = [
+    `Steering check (this is a planning step: smithy.${verb}):`,
+    `Before you ${mode === "standalone" ? "publish" : "report"}, check whether the change gates any slice on an unresolved decision:`,
+    "wording such as \"slice N must not be forged until SD-001 is resolved\", \"blocked until X is",
+    "decided\", or a slice that cannot be built until a human chooses between options.",
+    "- Ordinary specification debt is NOT a reason to escalate. Agents build through open debt;",
+    "  only an explicit gate on a decision the work cannot proceed without counts.",
+  ];
+  if (mode === "standalone") {
+    return [
+      ...check,
+      "- If there is no such gate, publish as usual.",
+      "- If there is a gate, the verdict is steering. Still publish, with three differences: open the",
+      "  pull request as a draft (`gh pr create --draft`); list each question under",
+      "  `## Steering required` (the decision, its options with their trade-offs, and the slices it",
+      `  blocks); and add the ${NEEDS_STEERING_LABEL} label (\`gh label create ${NEEDS_STEERING_LABEL}`,
+      `  --color ${NEEDS_STEERING_LABEL_SPEC.color} --force\`, then \`gh pr edit <number> --add-label ${NEEDS_STEERING_LABEL}\`).`,
+      "  End with a `NEED:` line that asks the human to decide.",
+      ...afterAnswer,
+    ];
+  }
+  return [
+    ...check,
+    "- If there is no such gate, report as usual.",
+    "- If there is a gate, report `--verdict steering` and pass `--question` once for each steering",
+    "  question: the decision, its options with their trade-offs, and the slices it blocks.",
+    "  When you are asked to publish, the pull request opens as a draft with the",
+    `  ${NEEDS_STEERING_LABEL} label, and March will not auto-merge it while either holds.`,
+    ...afterAnswer,
   ];
 }
 
+/**
+ * The handoff prompt. For a dispatch the Legate tracks it asks the Steward to
+ * review the applied patch with the `march-steward:steward-review` skill and to
+ * report a typed verdict; publication is a later prompt, sent by the Legate
+ * once it has read the verdict. For a standalone dispatch (`mode:
+ * "standalone"`: no slice, or a slice the Legate did not dispatch) nothing
+ * sends that later prompt, so this one asks for the review and the pull request
+ * in a single turn and tells the Steward to skip the report commands, which
+ * record a result for a tracked dispatch. Either way it states the contract in
+ * full, so a Steward whose skill did not load can still finish.
+ *
+ * Throws {@link HatcherySpawnError} for a `baseBranch` that is not a Git branch
+ * name: dropping it would open the pull request against the repository default.
+ */
 export function buildManagerPrompt(input: {
   readonly operatorPrompt: string;
   readonly sliceId?: string;
   readonly patchPath?: string;
   readonly spawnOutputPath?: string;
   readonly metadataPath?: string;
-  readonly commit?: IntegrationCommit;
-  readonly reviewId?: string;
+  /** The branch the dispatch asked the pull request to target, when it named one. */
+  readonly baseBranch?: string;
+  /** Default `review`. The caller decides it with {@link stewardHandoffMode}. */
+  readonly mode?: StewardHandoffMode;
 }): string {
+  // Any Git branch name is kept (`release/été` is one). It is rendered quoted:
+  // as inline code in prose, and as one shell argument after `--base`.
+  const baseBranch = input.baseBranch?.trim() || undefined;
+  if (baseBranch !== undefined && !isGitBranchName(baseBranch)) throw new HatcherySpawnError(INVALID_BASE_BRANCH);
+  const baseFlag = baseBranch ? inlineCode(`--base ${shellArgument(baseBranch)}`) : "";
   const artifactGuidance =
     input.patchPath || input.metadataPath || input.spawnOutputPath
       ? [
           "Validated handoff artifacts:",
           input.patchPath
-            ? `- Patch input: ${input.patchPath} (validated ExtractionResult.patch.patchText; already published).`
-            : "- Patch input: published from validated ExtractionResult.patch.patchText.",
+            ? `- Patch input: ${input.patchPath} (validated ExtractionResult.patch.patchText; already applied).`
+            : "- Patch input: already applied from validated ExtractionResult.patch.patchText.",
           input.metadataPath
             ? `- Handoff metadata: ${input.metadataPath} (spawn id, backend, touched paths, digest, extraction timestamp).`
             : "- Handoff metadata: recorded with spawn artifacts.",
@@ -1250,68 +1163,80 @@ export function buildManagerPrompt(input: {
         ]
       : [];
   const planningVerb = planningVerbOf(input.operatorPrompt, input.sliceId);
+  const verdicts = planningVerb ? "passed|unavailable|failed|steering" : "passed|unavailable|failed";
+  const reviewSteps = [
+    "1. Review the staged change (`git status --short`, `git diff --cached`) against the request for",
+    "   correctness and security, and run the smallest meaningful verification for the touched code.",
+    "2. Correct what you can in this checkout, and stage it: every acceptance criterion in scope is",
+    "   met, and every tasks.md row the change completes reads `[x]`.",
+  ];
+  const verdictMeanings = [
+    "   passed: reviewed and verified. unavailable: reviewed, but the verification could not run.",
+    input.mode === "standalone"
+      ? "   failed: it needs a correction you could not make."
+      : "   failed: it needs a correction you could not make; name it in the summary.",
+    ...(planningVerb
+      ? ["   steering: it gates a slice on an unresolved decision (see the steering check)."]
+      : []),
+  ];
+  if (input.mode === "standalone") {
+    return [
+      "You are the March Steward for a completed spawn.",
+      "",
+      "The spawn's validated patch is applied and staged in this checkout. Nothing is committed or pushed.",
+      "No Legate follows this spawn, so nothing asks you to publish later. Review the change",
+      "and open the pull request in this one turn.",
+      ...(baseBranch ? [`The pull request targets ${inlineCode(baseBranch)}.`] : []),
+      "",
+      `Original request:\n${input.operatorPrompt.trimEnd()}`,
+      "",
+      ...artifactGuidance,
+      `Review first. Use the ${STEWARD_REVIEW_SKILL} skill. If the skill does not load, do this:`,
+      ...reviewSteps,
+      `3. Decide the verdict (${verdicts}).`,
+      ...verdictMeanings,
+      "Do not run `march steward report review` or `march steward report published`. Both skills tell",
+      "you to run them, but they record a result for a dispatch the Legate tracks, and this is not",
+      "one: they fail here. Do not end the turn on a `REVIEW:` line either.",
+      "",
+      "If the verdict is failed, do not commit or push. End with",
+      "`NEED: review failed — <what must be corrected>`.",
+      "",
+      `Otherwise publish now. Use the ${STEWARD_PR_SKILL} skill. If the skill does not load, do this:`,
+      "4. Commit the reviewed change on this branch and push the exact branch",
+      "   (`git push -u origin \"$(git branch --show-current)\"`).",
+      `5. Open the pull request with \`gh pr create\`${baseFlag ? ` and ${baseFlag}` : ""}. Title it \`<verb>: <goal>\`, the verb being the`,
+      "   Smithy command without its `smithy.` prefix; never the spawn id or the branch name. Give",
+      "   the description `## Summary`, `## Spec debt & uncertainty` and `## Validation` sections,",
+      "   and `## ⚠️ Manager corrections to the spawned draft` when you changed the worker's draft.",
+      "End your reply with `PR: <url>` on the final line. If a step cannot be completed, end with",
+      "`NEED: <summary> — <next action>`.",
+      ...(planningVerb ? ["", ...steeringGuidance(planningVerb, "standalone")] : []),
+    ].join("\n");
+  }
   return [
-    "You are the March Hatchery management session for a completed spawn.",
+    "You are the March Steward for a completed spawn.",
     "",
-    "Review the published commit for publication as a PR.",
-    ...(input.commit ? [`Published commit: ${input.commit.commitSha} on ${input.commit.branch}.`] : []),
+    "The spawn's validated patch is applied and staged in this checkout. Nothing is committed or pushed.",
+    ...(baseBranch
+      ? [`The pull request you are later asked to open targets ${inlineCode(baseBranch)}` +
+          (shellArgument(baseBranch) === baseBranch ? "." : ` (pass ${baseFlag}).`)]
+      : []),
     "",
     `Original request:\n${input.operatorPrompt.trimEnd()}`,
     "",
     ...artifactGuidance,
-    "Complete the review in this turn.",
-    ...(input.commit
-      ? [`1. Review the published commit (\`git show ${input.commit.commitSha}\`), which Hatchery`,
-        "   verified against the published branch. Inspect its diff for correctness and security."]
-      : ["1. Review the local HEAD commit, which Hatchery verified against the published branch.",
-        "   Inspect its diff for correctness and security."]),
-    "2. Run the smallest meaningful verification for the touched code.",
-    "3. Confirm every acceptance criterion is satisfied and every matching tasks.md row",
-    "   changed from `[ ]` to `[x]` in the published commit.",
-    "4. If corrections are needed, report NEED: <problem> — <next action>.",
-    "   Leave the published commit and branch intact. Do not edit, commit, or push.",
-    ...(planningVerb ? ["", ...steeringGuidance(planningVerb)] : []),
-    "5. Use the march-steward:steward-pr skill to report your review for the exact published branch.",
-    "   Hatchery uses this result to open or reuse the PR. Do not call GitHub to publish it yourself.",
-    ...(input.reviewId ? [
-      `Review receipt ID: ${input.reviewId}`,
-      `On a separate line report REVIEW <receipt ID> <${planningVerb ? "passed|unavailable|failed|steering" : "passed|unavailable|failed"}>.`,
-      "Use passed only for successful checks, unavailable if you approved but could not run checks,",
-      ...(planningVerb ? ["steering if the change gates a slice on an unresolved decision (see the steering check),"] : []),
-      "and failed if corrections are needed. Include the receipt even when escalating via NEED:.",
-    ] : []),
+    `Use the ${STEWARD_REVIEW_SKILL} skill now. If the skill does not load, do this:`,
+    ...reviewSteps,
+    "3. End the turn by running",
+    `   \`march steward report review --verdict <${verdicts}> --summary "<one or two sentences>"\`.`,
+    ...verdictMeanings,
+    "   After it succeeds, end your reply with `REVIEW: <verdict>` on the final line.",
+    "   If the command fails, end with `NEED: review report failed — <the error>`.",
+    "Do not commit, push or open a pull request in this turn. The Legate asks for publication after",
+    "it reads your verdict.",
+    ...(planningVerb ? ["", ...steeringGuidance(planningVerb, "review")] : []),
   ].join("\n");
-}
-
-/** The steward's `STEERING:` lines, deduplicated, in order. The prompt never
- *  starts a line with the marker, so an echoed prompt contributes nothing. */
-export function steeringQuestionsFrom(output: string): string[] {
-  const questions: string[] = [];
-  for (const line of output.split("\n")) {
-    const question = /^STEERING:\s*(.+)$/.exec(line.trim())?.[1]?.trim();
-    if (question && !questions.includes(question)) questions.push(question);
-  }
-  return questions;
-}
-
-function publicationSummary(result: PullRequestPublication): string {
-  return result.status === "succeeded"
-    ? `PR: ${result.pullRequest.url}`
-    : `PR publication failed (${result.failureReason}). ${result.diagnostic}`;
-}
-
-async function finalizePublication(
-  attempt: IntegrationAttempt | undefined,
-  application: PatchApplicationResult,
-  commit: IntegrationCommit,
-  publication: PullRequestPublication,
-): Promise<HatcherySpawnResult["integrationOutcome"]> {
-  if (!attempt) return;
-  if (publication.status === "failed") {
-    Object.assign(attempt.artifacts, { pullRequest: publication.existingPullRequest });
-    return attempt.fail(publication.failureReason === "timeout" || stewardDeadlineExpired() ? "timeout" : "pr_failed");
-  }
-  return attempt.succeed(application, commit, publication.pullRequest);
 }
 
 async function stopTimedOutSteward(
@@ -1320,88 +1245,6 @@ async function stopTimedOutSteward(
   await dispatch.spanAsync("steward.timeout.stop", () => castra.removeSession({
     sessionId, profile, pruneWorktree: false, traceKey, signal: AbortSignal.timeout(20_000),
   })).catch(() => {});
-}
-
-async function reviewAndPublish(input: {
-  commit: IntegrationCommit;
-  repository?: string;
-  handoff: StewardHandoffInput;
-  baseBranch?: string;
-  homeDir?: string;
-  sliceId?: string;
-  prompt: string;
-  profile: string;
-  sessionId: string;
-  traceKey: string;
-  artifacts: HatcherySpawnArtifacts;
-  dispatch: DispatchTrace;
-  castra: CastraClient;
-}): Promise<PullRequestPublication> {
-  const { commit, repository, artifacts, handoff, dispatch } = input;
-  const reviewId = crypto.randomUUID();
-  const managerPrompt = buildManagerPrompt({
-    commit, operatorPrompt: input.prompt, reviewId, sliceId: input.sliceId,
-    patchPath: artifacts.patchPath,
-    spawnOutputPath: artifacts.spawnOutputPath,
-    metadataPath: artifacts.metadataPath,
-  });
-  return dispatch.spanAsync("steward.pr.publish", async (span) => {
-    span.setAttributes({ "march.spawn_id": commit.spawnId, "march.branch": commit.branch,
-      "march.commit_sha": commit.commitSha });
-    const sendReview = () => dispatch.spanAsync("steward.send", () => {
-      fs.mkdirSync(artifacts.dir, { recursive: true });
-      fs.writeFileSync(artifacts.managerPromptPath, managerPrompt, "utf8");
-      return sendPromptToAgentDeckManager({
-        sessionId: input.sessionId, prompt: managerPrompt, profile: input.profile, traceKey: input.traceKey,
-        signal: attemptDeadlineSignal(),
-      }, input.castra);
-    });
-    const review = async (): Promise<PullRequestMetadata | "review_failed" | "timeout"> => {
-      try {
-        await sendReview();
-      } catch {
-        return "review_failed";
-      }
-      const signal = stewardOperationSignal(300_000);
-      const receipt = new RegExp(`^REVIEW ${reviewId} (passed|unavailable|failed|steering)$`);
-      try {
-        while (!signal.aborted) {
-          const output = await input.castra.sessionOutput(input.profile, input.sessionId, 100, signal);
-          // The prompt contains the ID and the syntax on separate lines.
-          for (const line of output.split("\n")) {
-            const verification = receipt.exec(line.trim())?.[1];
-            if (verification === "failed") return "review_failed";
-            if (verification === "passed" || verification === "unavailable" || verification === "steering") {
-              return buildPullRequestMetadata({
-                commit, backend: handoff.backend, touchedPaths: handoff.touchedPaths, verification,
-                ...(verification === "steering" && { steeringQuestions: steeringQuestionsFrom(output) }),
-              });
-            }
-          }
-          await delay(2_000, undefined, { signal });
-        }
-      } catch {
-        return signal.aborted ? "timeout" : "review_failed";
-      }
-      return "timeout";
-    };
-    const result = repository
-      ? await openOrReusePullRequest({
-        repository, commit, baseBranch: input.baseBranch, homeDir: input.homeDir, sliceId: input.sliceId,
-        dispatch, metadata: review,
-      })
-      : await sendReview().then(
-        () => pullRequestFailure(commit, "unsupported_origin"),
-        () => pullRequestFailure(commit, "review_failed"),
-      );
-    if (result.status === "failed") {
-      span.setAttributes({ "march.failure_reason": result.failureReason });
-      span.setError(result.diagnostic);
-    } else {
-      span.setAttributes({ "march.pr_number": result.pullRequest.number });
-    }
-    return result;
-  });
 }
 
 export function createHatcherySpawnArtifacts(input: {
@@ -1531,62 +1374,10 @@ export async function launchAgentDeckManager(
   };
 }
 
-/**
- * Return a live Steward session for a preserved checkout. A timed-out attempt
- * removes its Steward but keeps the checkout, so attach a new session to it
- * and record that session in place of the removed one.
- */
-async function ensureResumeSteward(
-  input: {
-    readonly repoPath: string; readonly homeDir?: string; readonly profile: string; readonly traceKey: string;
-    readonly sliceId: string; readonly castra: CastraClient; readonly attempt?: IntegrationAttempt;
-    readonly title: string; readonly group: string; readonly backend: string;
-  },
-  preserved: { readonly spawnId: string; readonly branch: string; readonly sessionId: string; readonly worktreePath: string },
-): Promise<string> {
-  const sessions = await input.castra.listSessions(input.profile, undefined, stewardOperationSignal(LAUNCH_RECONCILE_TIMEOUT_MS));
-  if (sessions.some((session) => session.sessionId === preserved.sessionId)) return preserved.sessionId;
-  const manager = await launchAgentDeckManager({
-    repoPath: input.repoPath,
-    spawnId: preserved.spawnId,
-    branch: preserved.branch,
-    title: input.title,
-    group: input.group,
-    profile: input.profile,
-    traceKey: input.traceKey,
-    sliceId: input.sliceId || undefined,
-    attemptId: input.attempt?.attemptId,
-    createBranch: false,
-    signal: attemptDeadlineSignal(),
-  }, input.castra);
-  updateSpawnRecordStewardSession(preserved.spawnId, manager.sessionId, input.homeDir);
-  if (input.attempt) Object.assign(input.attempt.artifacts, { stewardSessionId: manager.sessionId });
-  // A refused registration leaves the new Steward untracked; stop it but keep
-  // the preserved checkout so a later attempt can still resume it.
-  await registerStewardRelaunchWithBrood({
-    spawnId: preserved.spawnId,
-    stewardSessionId: manager.sessionId,
-    repoPath: input.repoPath,
-    branch: preserved.branch,
-    worktreePath: manager.worktreePath,
-    backend: input.backend,
-    profile: input.profile,
-    group: input.group,
-  }, { client: input.attempt?.client }).catch(async (error: unknown) => {
-    await input.castra.removeSession({
-      profile: input.profile, sessionId: manager.sessionId, pruneWorktree: false, traceKey: input.traceKey,
-      signal: stewardOperationSignal(LAUNCH_RECONCILE_TIMEOUT_MS),
-    }).catch(() => undefined);
-    throw error;
-  });
-  return manager.sessionId;
-}
-
-/** Keep the apply or publication details of `cause` on an outcome error. */
+/** Keep the apply details of `cause` on an outcome error. */
 function withErrorDetails(error: unknown, cause: unknown): unknown {
   if (!(error instanceof IntegrationOutcomeError)) return error;
   if (cause instanceof StewardApplyError) return error.withDetails({ application: cause.application });
-  if (cause instanceof IntegrationPublicationError) return error.withDetails({ publication: cause.publication });
   return error;
 }
 
@@ -2229,6 +2020,10 @@ export function validateHatcherySpawnBackend(backend: SpawnBackend): void {
 }
 
 export function runHatcherySpawn(input: HatcherySpawnOptions): Promise<HatcherySpawnResult> {
+  // Refused before anything is launched: the handoff prompt could not name it,
+  // and leaving it out would open the pull request against the default branch.
+  const baseBranch = input.baseBranch?.trim();
+  if (baseBranch && !isGitBranchName(baseBranch)) return Promise.reject(new HatcherySpawnError(INVALID_BASE_BRANCH));
   return withStewardDeadline(input.stewardDeadline, () => executeHatcherySpawn(input));
 }
 
@@ -2245,6 +2040,9 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
   const taskName = input.taskName?.trim() || "unknown";
   const profile = input.profile?.trim() || "unknown";
   const sliceId = input.sliceId?.trim() || "";
+  // Only a dispatch the Legate tracks is followed by a publication prompt.
+  // Every other one asks the Steward to review and publish in one turn.
+  const handoffMode = stewardHandoffMode(sliceId, input.legateTracked);
   // Castra needs a concrete profile on every request; the deterministic loop
   // always sets one, ad-hoc spawns fall back to agent-deck's default profile.
   const agentDeckProfile =
@@ -2276,11 +2074,13 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
   let integrationBranch = orphanManagerBranch(branch);
   // Rollback writes Git state in the manager worktree, so it only runs once the
   // recorded target is authorized at rollback time (#735 review).
-  let integrationCommit: IntegrationCommit | undefined;
   let stewardTarget: StewardTarget | undefined;
   let containerId: string | undefined;
   let logs = "";
   let handedOff = false;
+  // Set as soon as the Steward has the review prompt. From then on a failure to
+  // record the handoff must not take the Steward's checkout away (see the catch).
+  let promptSent = false;
   // Set once the image build starts; before that there is no image to remove.
   let imageBuildStarted = false;
   // Lifecycle stage tracker: advanced as the handoff progresses so the finally
@@ -2339,7 +2139,6 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       backend: input.backend.name,
     }, input.homeDir);
     updateSpawnRecordPrompt(spawnId, spawnPrompt, input.homeDir);
-    updateSpawnRecordAdmittedWork(spawnId, admittedWork(sliceId, input.prompt, input.backend.name), input.homeDir);
     // Record the steward<->spawn link so Brood (and a standalone
     // `march brood teardown`) can address the steward during teardown.
     updateSpawnRecordStewardSession(spawnId, manager.sessionId, input.homeDir);
@@ -2502,6 +2301,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
     if (agentFailureReason !== "none") {
       const managerPrompt = buildManagerPrompt({
         operatorPrompt: input.prompt,
+        mode: handoffMode,
       });
       const artifacts = createHatcherySpawnArtifacts({
         spawnId,
@@ -2524,6 +2324,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
     if (waitResult.exitCode !== 0) {
       const managerPrompt = buildManagerPrompt({
         operatorPrompt: input.prompt,
+        mode: handoffMode,
       });
       const artifacts = createHatcherySpawnArtifacts({
         spawnId,
@@ -2572,6 +2373,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
     } catch (err) {
       const managerPrompt = buildManagerPrompt({
         operatorPrompt: input.prompt,
+        mode: handoffMode,
       });
       const artifacts = createHatcherySpawnArtifacts({
         spawnId,
@@ -2622,12 +2424,24 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       throw new HatcherySpawnError(eligibility.diagnostic);
     }
 
+    // The artifact paths are fixed by the spawn id, so the prompt can name them
+    // before they are written.
+    const artifactDir = hatcherySpawnLogDir(spawnId, input.homeDir);
+    const managerPrompt = buildManagerPrompt({
+      operatorPrompt: input.prompt,
+      sliceId,
+      mode: handoffMode,
+      baseBranch: input.baseBranch,
+      patchPath: path.join(artifactDir, "patch.diff"),
+      spawnOutputPath: path.join(artifactDir, "spawn-output.log"),
+      metadataPath: path.join(artifactDir, "metadata.json"),
+    });
     const artifacts = createHatcherySpawnArtifacts({
       spawnId,
       homeDir: input.homeDir,
       spawnOutput: logs,
       patch: eligibility.handoff.patchText,
-      managerPrompt: "",
+      managerPrompt,
       metadata: metadataFor(
         input,
         manager,
@@ -2639,37 +2453,10 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       ),
     });
     if (attempt) Object.assign(attempt.artifacts, { artifactsDir: artifacts.dir });
-    stage = "integration_commit";
+    stage = "patch_apply";
     const managerWorktreePath = manager.worktreePath;
     const { touchedPaths, patchText } = eligibility.handoff;
-    const publishTarget = { target: managerWorktreePath, branchRef: "refs/heads/" + integrationBranch };
-    const resolvePublishTarget = () => resolveStewardTarget(recordedTarget);
-    const handoff = eligibility.handoff;
-    function commitPhase<T>(name: string, action: (target: AuthorizedStewardTarget) => T): T {
-      return dispatch.span(name, (span) => {
-        span.setAttributes({ "march.spawn_id": spawnId, "march.branch": integrationBranch });
-        try {
-          return action(resolvePublishTarget());
-        } catch (error) {
-          throw publicationError(publishTarget, handoff, error);
-        }
-      });
-    }
-    // A prior commit can have survived an interrupted push. Inspect the
-    // authorized ref before attempting to reapply the extraction.
-    let recovered: IntegrationCommit | undefined;
-    try {
-      resolvePublishTarget();
-      recovered = commitPhase("steward.commit_lookup", (target) => findIntegrationCommit(target, handoff));
-    } catch (error) {
-      // Let US2 report its established authorization failure when the target
-      // cannot be resolved. Failures after authorization belong to commit.
-      if (error instanceof IntegrationPublicationError) throw error;
-    }
-    stage = "patch_apply";
-    const application: PatchApplicationResult = recovered
-      ? { spawnId, status: "applied", touchedPaths: [...new Set(touchedPaths)].sort(), appliedAt: recovered.committedAt }
-      : dispatch.span("steward.apply", (span) => {
+    const application: PatchApplicationResult = dispatch.span("steward.apply", (span) => {
       span.setAttributes({
         "march.slice_id": sliceId,
         "march.spawn_id": spawnId,
@@ -2707,32 +2494,35 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       }
     });
     if (attempt) Object.assign(attempt.artifacts, { application });
-    stage = "integration_commit";
-    integrationCommit = recovered ?? commitPhase("steward.commit", (target) => createIntegrationCommit(target, handoff));
-    const localCommit = integrationCommit;
-    if (attempt) Object.assign(attempt.artifacts, { commit: localCommit });
-    stage = "integration_push";
-    let repository: string | undefined;
-    const commit = await dispatch.spanAsync("steward.push", async (span) => {
-      span.setAttributes({ "march.spawn_id": spawnId, "march.branch": integrationBranch,
-        "march.commit_sha": localCommit.commitSha });
-      let target: AuthorizedStewardTarget;
-      try {
-        target = resolvePublishTarget();
-      } catch (error) {
-        throw publicationError(publishTarget, handoff, error, localCommit);
-      }
-      return pushIntegrationCommit(target, handoff, localCommit, {
-        homeDir: input.homeDir, sliceId, onPushed: (repo) => { repository = repo; },
-      });
-    });
-    if (attempt) Object.assign(attempt.artifacts, { commit });
+
+    // The handoff: ask the Steward to review the staged change. Hatchery's part
+    // ends here. The Steward corrects, commits, pushes and opens the pull
+    // request, and reports each step through Herald; the Legate asks for
+    // publication once it has read the review verdict. A standalone dispatch
+    // (no slice) has no Legate, so its one prompt asks for both.
     stage = "steward_send";
-    const pullRequestPublication = await reviewAndPublish({
-      ...input, commit, repository, handoff, sessionId: stewardSessionId, artifacts,
-      profile: agentDeckProfile, traceKey, sliceId, dispatch, castra,
+    stewardTimeRemaining(1);
+    await dispatch.spanAsync("steward.send", (span) => {
+      span.setAttributes({
+        "march.slice_id": sliceId,
+        "march.spawn_id": spawnId,
+        "march.branch": integrationBranch,
+        "march.steward.skill": STEWARD_REVIEW_SKILL,
+        "march.steward.handoff_mode": handoffMode,
+      });
+      return sendPromptToAgentDeckManager(
+        { sessionId: stewardSessionId, prompt: managerPrompt, profile: agentDeckProfile, traceKey, signal: attemptDeadlineSignal() },
+        castra,
+      );
     });
-    const integrationOutcome = await finalizePublication(attempt, application, commit, pullRequestPublication);
+    // Set only when Castra accepted the send. A send that throws may still have
+    // reached the Steward (Castra finishes a send it started), and the rollback
+    // removes that Steward anyway: the attempt is recorded as failed, a failed
+    // attempt's Steward is always removed (here or by the Legate's cull), and
+    // nothing it did is committed before a verdict.
+    promptSent = true;
+    // Recorded only after the send: a success means the Steward has the work.
+    const integrationOutcome = await attempt?.succeed(application, integrationBranch);
     handedOff = true;
 
     return {
@@ -2742,13 +2532,12 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       managerSession: manager,
       artifacts,
       application,
-      commit,
-      pullRequestPublication,
       integrationOutcome,
       exitCode: waitResult.exitCode,
       summary: [
-        `Hatchery spawn ${spawnId} handed off to manager session ${manager.sessionId}.`,
-        publicationSummary(pullRequestPublication),
+        handoffMode === "standalone"
+          ? `Hatchery spawn ${spawnId} handed off to manager session ${manager.sessionId} to review and open the pull request.`
+          : `Hatchery spawn ${spawnId} handed off to manager session ${manager.sessionId} for review.`,
         `Branch: ${branch}`,
         `Worktree: ${manager.worktreePath}`,
         `Patch: ${artifacts.patchPath}`,
@@ -2756,47 +2545,6 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       ].join("\n"),
     };
   } catch (err) {
-    // A launch collision can be a preserved publication from an earlier spawn
-    // of this slice whose push failed. Resume it on the recorded checkout
-    // instead of escalating the collision (#739 review).
-    if (!manager && stage === "manager_launch" && isBranchAlreadyExistsError(err)) {
-      stage = "integration_push";
-      const resumed = await resumePreservedPublication({
-        repoPath: input.repoPath,
-        branch,
-        homeDir: input.homeDir,
-        prompt: input.prompt,
-        baseBranch: input.baseBranch,
-        backend: input.backend.name,
-        profile: agentDeckProfile,
-        traceKey,
-        sliceId,
-        dispatch,
-        castra,
-        attempt,
-        title,
-        group,
-      }).catch(async (resumeError: unknown) => {
-        dispatch.recordException(resumeError);
-        if ((stewardDeadlineExpired() || attempt?.timedOut) && attempt?.artifacts.stewardSessionId) {
-          await stopTimedOutSteward(castra, dispatch, attempt.artifacts.stewardSessionId, agentDeckProfile, traceKey);
-        }
-        if (resumeError instanceof IntegrationOutcomeError) throw resumeError;
-        if (attempt) {
-          return attempt.fail(stewardDeadlineExpired() ? "timeout" :
-            resumeError instanceof IntegrationPublicationError ? resumeError.publication.failureReason : "pr_failed")
-            .catch((error: unknown) => { throw withErrorDetails(error, resumeError); });
-        }
-        if (resumeError instanceof IntegrationPublicationError) throw resumeError;
-        stage = "steward_send";
-        throw new HatcherySpawnError((resumeError as Error).message);
-      });
-      if (resumed) {
-        handedOff = true;
-        return resumed;
-      }
-      stage = "manager_launch";
-    }
     // Classified once, before the outcome is recorded, so the integration
     // reason, its diagnostic and the job's class all name the same failure.
     const timeout = agentFailureReason === "timeout" || stewardDeadlineExpired() || gitTimedOut(err) ||
@@ -2812,13 +2560,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       if (fs.existsSync(artifactsDir)) Object.assign(attempt.artifacts, { artifactsDir });
       if (err instanceof IntegrationOutcomeError) terminalError = err;
       else {
-        // A failure before the worker produced a patch is `spawn_failed`, with
-        // the class's fixed diagnostic; only a patch that was produced and then
-        // refused is `extraction_rejected`.
-        const reason = timeout ? "timeout" : err instanceof StewardApplyError ? "patch_conflict" :
-          err instanceof IntegrationPublicationError ? err.publication.failureReason :
-          stage === "steward_send" ? "pr_failed" :
-          PRE_PATCH_STAGES.has(stage) ? "spawn_failed" : "extraction_rejected";
+        const reason = integrationFailureReason(err, stage, timeout);
         try {
           if (!attempt.isBound()) await attempt.bind(spawnId);
           await attempt.fail(reason, thrownClass?.class);
@@ -2843,10 +2585,20 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
     // Every Git-writing rollback below needs an authorized target, whatever
     // failed, and it is re-checked now: the checkout may have changed since it
     // was authorized, and a rejected target stays outside the rollback path.
-    const rollbackAuthorized = !integrationCommit && (err instanceof StewardApplyError ? err.targetAuthorized : true) &&
+    const rollbackAuthorized = (err instanceof StewardApplyError ? err.targetAuthorized : true) &&
       canAuthorizeRollback(stewardTarget, integrationBranch);
     const timedOut = attempt && (stewardDeadlineExpired() || attempt.timedOut || terminalError?.outcome.failureReason === "timeout");
-    const mgr = rollbackAuthorized && !timedOut ? manager : undefined;
+    // The Steward was prompted, then the handoff could not be recorded, so what
+    // Brood holds for this attempt is unknown: the write may have landed. Its
+    // session, checkout and branch are kept (not removed, not parked), because
+    // a recorded success promises them. The Legate reads Brood's record: it
+    // proceeds when the handoff was recorded, and otherwise confirms the
+    // failure and removes this Steward by exact path. The worker container and
+    // image are still removed.
+    const stewardKept = promptSent && !handedOff && !timedOut &&
+      terminalError?.outcome.failureReason === "persistence";
+    if (stewardKept) terminalError?.withDetails({ stewardKept: true });
+    const mgr = rollbackAuthorized && !timedOut && !stewardKept ? manager : undefined;
     if (timedOut && manager) {
       await stopTimedOutSteward(castra, dispatch, manager.sessionId, agentDeckProfile, traceKey);
     }
@@ -2944,7 +2696,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
           }
         }
       },
-      { "march.failure_stage": stage },
+      { "march.failure_stage": stage, "march.rollback.steward_kept": stewardKept },
     );
 
     // #243: self-heal the orphan-branch collision that the rollback above could
@@ -3000,7 +2752,6 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       err instanceof LaunchError ||
       err instanceof SpawnRecordError ||
       err instanceof HatcherySpawnError ||
-      err instanceof IntegrationPublicationError ||
       err instanceof HatcheryGitHubError
     ) {
       throw err;
@@ -3009,7 +2760,8 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
   } finally {
     // Outcome is the real HANDOFF result, not the container exit code: a 0 exit
     // followed by a failed patch-apply / steward-send is a FAILED spawn (issue
-    // #211). `handedOff` is set only after the final send succeeds, so it is the
+    // #211). `handedOff` is set only after the send succeeds and, for a tracked
+    // attempt, the handoff is recorded, so it is the
     // single source of truth here.
     const failed = !handedOff;
     if (exitCode !== undefined) {

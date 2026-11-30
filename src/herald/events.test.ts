@@ -94,6 +94,238 @@ describe("reduce / fold", () => {
     expect(next.slices.s1.stewardReport).toEqual({ status: "working", summary: undefined, classified: true });
   });
 
+  it("folds a Steward's typed review verdict and published pull request onto a known slice", () => {
+    seq = 0;
+    const published = {
+      type: "slice.steward.published", sliceId: "s1", prNumber: 12, url: "https://github.com/acme/widgets/pull/12",
+      headSha: "a".repeat(40), headBranch: "smithy/forge/s1", baseBranch: "main", draft: true,
+    };
+    const state = foldEvents([
+      ev({ type: "slice.dispatched", sliceId: "s1", branch: "smithy/forge/s1", jobId: "job-1" }),
+      ev({ type: "slice.steward.review", sliceId: "s1", verdict: "steering", summary: "Gated on SD-001.", questions: ["A or B?"] }),
+      ev(published),
+    ]);
+    expect(state.slices.s1.stewardReview).toEqual({
+      verdict: "steering", summary: "Gated on SD-001.", questions: ["A or B?"], at: "2026-05-20T00:00:02Z",
+    });
+    expect(state.slices.s1.stewardPublished).toEqual({
+      prNumber: 12, url: published.url, headSha: published.headSha, headBranch: "smithy/forge/s1",
+      baseBranch: "main", draft: true, at: "2026-05-20T00:00:03Z",
+    });
+    expect(entityRefOf({ type: "slice.steward.review", sliceId: "s1", verdict: "passed" })).toEqual({ kind: "slice", id: "s1" });
+    expect(entityRefOf(published as any)).toEqual({ kind: "slice", id: "s1" });
+
+    // A later verdict replaces the earlier one whole: no question survives it.
+    const again = foldEvents([ev({ type: "slice.steward.review", sliceId: "s1", verdict: "passed" })], structuredClone(state));
+    expect(again.slices.s1.stewardReview).toEqual({ verdict: "passed", at: "2026-05-20T00:00:04Z" });
+
+    // The work outlives the session: a relaunch keeps both results.
+    const relaunched = foldEvents([ev({ type: "steward.relaunched", sliceId: "s1", sessionId: "fresh" })], structuredClone(state));
+    expect(relaunched.slices.s1.stewardReview?.verdict).toBe("steering");
+    expect(relaunched.slices.s1.stewardPublished?.prNumber).toBe(12);
+
+    // A dispatch starts new work, so neither result describes it.
+    for (const type of ["slice.dispatched", "slice.recovery.dispatched"]) {
+      const fresh = foldEvents([ev({ type, sliceId: "s1", branch: "smithy/forge/s1" })], structuredClone(state));
+      expect(fresh.slices.s1.stewardReview).toBeUndefined();
+      expect(fresh.slices.s1.stewardPublished).toBeUndefined();
+    }
+  });
+
+  it("records a steering hold only when the published event carries it", () => {
+    seq = 0;
+    const published = {
+      type: "slice.steward.published", sliceId: "s1", prNumber: 12, url: "https://github.com/acme/widgets/pull/12",
+      headSha: "a".repeat(40), headBranch: "smithy/forge/s1", draft: true,
+    };
+    const dispatched = ev({ type: "slice.dispatched", sliceId: "s1", jobId: "job-1" });
+    const held = foldEvents([dispatched, ev({ ...published, steeringHeld: true })]);
+    expect(held.slices.s1.stewardPublished?.steeringHeld).toBe(true);
+    // A later report replaces the record whole: the hold is in the event or it is gone.
+    expect(foldEvents([ev(published)], structuredClone(held)).slices.s1.stewardPublished).not.toHaveProperty("steeringHeld");
+    expect(foldEvents([ev({ ...published, steeringHeld: false })], structuredClone(held)).slices.s1.stewardPublished)
+      .not.toHaveProperty("steeringHeld");
+  });
+
+  it("a new review verdict drops a steering hold confirmed for an earlier one", () => {
+    seq = 0;
+    const steering = { type: "slice.steward.review", sliceId: "s1", verdict: "steering", questions: ["A or B?"] };
+    const published = {
+      type: "slice.steward.published", sliceId: "s1", prNumber: 12, url: "https://github.com/acme/widgets/pull/12",
+      headSha: "a".repeat(40), headBranch: "smithy/forge/s1", draft: true, steeringHeld: true,
+    };
+    const held = foldEvents([ev({ type: "slice.dispatched", sliceId: "s1", jobId: "job-1" }), ev(steering), ev(published)]);
+    expect(held.slices.s1.stewardPublished?.steeringHeld).toBe(true);
+
+    // The human answered and the label came off. A second steering verdict is
+    // a new decision: the earlier confirmation must not cover it.
+    const again = foldEvents([ev({ ...steering, questions: ["C or D?"] })], structuredClone(held));
+    expect(again.slices.s1.stewardReview).toMatchObject({ verdict: "steering", questions: ["C or D?"] });
+    expect(again.slices.s1.stewardPublished).toMatchObject({ prNumber: 12, draft: true });
+    expect(again.slices.s1.stewardPublished).not.toHaveProperty("steeringHeld");
+    // Any verdict does it, and a slice with no published result is untouched.
+    const passed = foldEvents([ev({ type: "slice.steward.review", sliceId: "s1", verdict: "passed" })], structuredClone(held));
+    expect(passed.slices.s1.stewardPublished).not.toHaveProperty("steeringHeld");
+    expect(foldEvents([ev({ type: "slice.dispatched", sliceId: "s2", jobId: "job-2" }), ev({ ...steering, sliceId: "s2" })])
+      .slices.s2.stewardPublished).toBeUndefined();
+  });
+
+  it("accepts no typed Steward result between a recovery dispatch and the dispatch that follows it", () => {
+    seq = 0;
+    const deadline = "2026-05-20T01:00:00.000Z";
+    const review = { type: "slice.steward.review", sliceId: "s1", verdict: "passed" };
+    const published = {
+      type: "slice.steward.published", sliceId: "s1", prNumber: 12, url: "https://github.com/acme/widgets/pull/12",
+      headSha: "a".repeat(40), headBranch: "smithy/forge/s1",
+    };
+    const first = foldEvents([
+      ev({ type: "slice.dispatched", sliceId: "s1", jobId: "a1", attemptId: "a1", stewardDeadline: deadline }),
+      ev({ ...review, attemptId: "a1" }),
+    ]);
+
+    // Recovery clears the results but the old attempt id is still the slice's:
+    // a late report that names it, or names none, must not put them back.
+    const gap = foldEvents([
+      ev({ type: "slice.recovery.dispatched", sliceId: "s1" }),
+      ev({ ...review, attemptId: "a1" }),
+      ev({ ...published, attemptId: "a1" }),
+      ev({ ...review }),
+    ], structuredClone(first));
+    expect(gap.slices.s1).toMatchObject({ attemptId: "a1", awaitingDispatch: true });
+    expect(gap.slices.s1.stewardReview).toBeUndefined();
+    expect(gap.slices.s1.stewardPublished).toBeUndefined();
+
+    // The new dispatch is recorded: its Steward reports, the old one is still refused.
+    const next = foldEvents([
+      ev({ type: "slice.dispatched", sliceId: "s1", jobId: "a2", attemptId: "a2", stewardDeadline: deadline }),
+      ev({ ...review, verdict: "failed", summary: "late", attemptId: "a1" }),
+      ev({ ...review, attemptId: "a2" }),
+    ], structuredClone(gap));
+    expect(next.slices.s1).not.toHaveProperty("awaitingDispatch");
+    expect(next.slices.s1.stewardReview?.verdict).toBe("passed");
+
+    // A Steward attached without a new dispatch (an adoption) also ends the gap.
+    const adopted = foldEvents([
+      ev({ type: "slice.steward.attached", sliceId: "s1", sessionId: "sess-2" }),
+      ev({ ...review, attemptId: "a1" }),
+    ], structuredClone(gap));
+    expect(adopted.slices.s1).not.toHaveProperty("awaitingDispatch");
+    expect(adopted.slices.s1.stewardReview?.verdict).toBe("passed");
+  });
+
+  it("ignores a typed Steward result from a superseded dispatch attempt", () => {
+    seq = 0;
+    const deadline = "2026-05-20T01:00:00.000Z";
+    const review = { type: "slice.steward.review", sliceId: "s1", verdict: "passed" };
+    const published = {
+      type: "slice.steward.published", sliceId: "s1", prNumber: 12, url: "https://github.com/acme/widgets/pull/12",
+      headSha: "a".repeat(40), headBranch: "smithy/forge/s1",
+    };
+    const first = foldEvents([
+      ev({ type: "slice.dispatched", sliceId: "s1", jobId: "a1", attemptId: "a1", stewardDeadline: deadline }),
+      ev({ ...review, attemptId: "a1" }),
+    ]);
+    expect(first.slices.s1.stewardReview?.verdict).toBe("passed");
+
+    // The slice is dispatched again. The first Steward is still alive and reports late.
+    const second = foldEvents([
+      ev({ type: "slice.dispatched", sliceId: "s1", jobId: "a2", attemptId: "a2", stewardDeadline: deadline }),
+      ev({ ...review, attemptId: "a1" }),
+      ev({ ...published, attemptId: "a1" }),
+    ], structuredClone(first));
+    expect(second.slices.s1.attemptId).toBe("a2");
+    expect(second.slices.s1.stewardReview).toBeUndefined();
+    expect(second.slices.s1.stewardPublished).toBeUndefined();
+
+    // The current attempt's results fold, and so does one that names no attempt.
+    const current = foldEvents([ev({ ...review, verdict: "failed", summary: "x", attemptId: "a2" }), ev({ ...published, attemptId: "a2" })],
+      structuredClone(second));
+    expect(current.slices.s1.stewardReview?.verdict).toBe("failed");
+    expect(current.slices.s1.stewardPublished?.prNumber).toBe(12);
+    expect(foldEvents([ev(review)], structuredClone(second)).slices.s1.stewardReview?.verdict).toBe("passed");
+
+    // A slice dispatched without an attempt has nothing to compare against.
+    const untracked = foldEvents([ev({ type: "slice.dispatched", sliceId: "s2", jobId: "job-2" }), ev({ ...review, sliceId: "s2", attemptId: "a9" })]);
+    expect(untracked.slices.s2.stewardReview?.verdict).toBe("passed");
+  });
+
+  it("keeps the Steward's results when the same attempt is dispatched again", () => {
+    seq = 0;
+    const deadline = "2026-05-20T01:00:00.000Z";
+    const dispatch = { type: "slice.dispatched", sliceId: "s1", jobId: "a1", attemptId: "a1", stewardDeadline: deadline };
+    const state = foldEvents([
+      ev(dispatch),
+      ev({ type: "slice.stage.changed", sliceId: "s1", stage: "implementing", attemptId: "a1" }),
+      ev({ type: "slice.steward.review", sliceId: "s1", verdict: "passed", attemptId: "a1" }),
+      ev({
+        type: "slice.steward.published", sliceId: "s1", attemptId: "a1", prNumber: 12,
+        url: "https://github.com/acme/widgets/pull/12", headSha: "a".repeat(40), headBranch: "smithy/forge/s1",
+      }),
+    ]);
+    const repeated = foldEvents([ev(dispatch)], structuredClone(state));
+    expect(repeated.slices.s1.stewardReview?.verdict).toBe("passed");
+    expect(repeated.slices.s1.stewardPublished?.prNumber).toBe(12);
+    expect(repeated.slices.s1.implementingAt).toBe("2026-05-20T00:00:02Z");
+
+    // A new attempt, a dispatch with no attempt, and a recovery dispatch all start new work.
+    for (const next of [
+      { ...dispatch, jobId: "a2", attemptId: "a2" },
+      { type: "slice.dispatched", sliceId: "s1", jobId: "job-9" },
+      { type: "slice.recovery.dispatched", sliceId: "s1" },
+    ]) {
+      const fresh = foldEvents([ev(next)], structuredClone(state));
+      expect(fresh.slices.s1.stewardReview).toBeUndefined();
+      expect(fresh.slices.s1.stewardPublished).toBeUndefined();
+      expect(fresh.slices.s1.implementingAt).toBeUndefined();
+    }
+  });
+
+  it("records when a slice last entered implementing, until a fresh dispatch", () => {
+    seq = 0;
+    const state = foldEvents([
+      ev({ type: "slice.dispatched", sliceId: "s1", jobId: "job-1", attemptId: "a1", stewardDeadline: "2026-05-20T01:00:00.000Z" }),
+      ev({ type: "slice.stage.changed", sliceId: "s1", stage: "implementing", attemptId: "a1" }),
+    ]);
+    expect(state.slices.s1.implementingAt).toBe("2026-05-20T00:00:02Z");
+
+    // Another stage leaves the time alone; re-entering implementing restarts it.
+    const escalated = foldEvents([ev({ type: "slice.stage.changed", sliceId: "s1", stage: "escalated" })], structuredClone(state));
+    expect(escalated.slices.s1.implementingAt).toBe("2026-05-20T00:00:02Z");
+    const again = foldEvents([ev({ type: "slice.stage.changed", sliceId: "s1", stage: "implementing" })], escalated);
+    expect(again.slices.s1.implementingAt).toBe("2026-05-20T00:00:04Z");
+
+    // A handoff for a superseded attempt is not applied, so it sets nothing.
+    const stale = foldEvents(
+      [ev({ type: "slice.stage.changed", sliceId: "s1", stage: "implementing", attemptId: "old" })], structuredClone(again));
+    expect(stale.slices.s1.implementingAt).toBe("2026-05-20T00:00:04Z");
+
+    for (const type of ["slice.dispatched", "slice.recovery.dispatched"]) {
+      const fresh = foldEvents([ev({ type, sliceId: "s1", branch: "smithy/forge/s1" })], structuredClone(again));
+      expect(fresh.slices.s1.implementingAt).toBeUndefined();
+    }
+  });
+
+  it("a typed Steward result never creates a slice or revives a recovered one", () => {
+    seq = 0;
+    const review = { type: "slice.steward.review", sliceId: "ghost", verdict: "passed" };
+    const published = {
+      type: "slice.steward.published", sliceId: "ghost", prNumber: 3, url: "https://github.com/acme/widgets/pull/3",
+      headSha: "b".repeat(40), headBranch: "smithy/forge/ghost",
+    };
+    const unknown = foldEvents([ev(review), ev(published), ev({ ...review, sliceId: "__proto__" })]);
+    expect(Object.keys(unknown.slices)).toEqual([]);
+    expect(({} as any).stewardReview).toBeUndefined();
+
+    const recovered = foldEvents([
+      ev({ type: "slice.dispatched", sliceId: "ghost", jobId: "job-1" }),
+      ev({ type: "slice.recovery.requested", sliceId: "ghost", rung: 3 }),
+      ev(review),
+      ev(published),
+    ]);
+    expect(recovered.slices.ghost?.stewardReview).toBeUndefined();
+    expect(recovered.slices.ghost?.stewardPublished).toBeUndefined();
+  });
+
   it("slice.dispatched / slice.recovery.dispatched store the slice action key (#653)", () => {
     seq = 0;
     const key = { command: "smithy.forge", arguments: ["docs/a/us1.tasks.md", "1"], artifactPath: "docs/a/us1.tasks.md" };

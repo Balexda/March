@@ -9,9 +9,12 @@ import {
   recordHeraldRequest,
   recordHeraldSync,
   recordStewardReport,
+  primeStewardResults,
+  STEWARD_RESULT_SERIES,
   startHeraldHeartbeat,
   stewardReportClassification,
 } from "./herald-metrics.js";
+import { STEWARD_REVIEW_VERDICTS } from "../herald/events.js";
 
 describe("herald-metrics", () => {
   it("re-exports outcomeFromStatus (2xx/3xx success, else error)", () => {
@@ -43,6 +46,14 @@ describe("herald-metrics", () => {
     expect(stewardReportClassification(false, "working")).toBe("unclassified");
     // classified but status-less (defensive) collapses to a bounded label.
     expect(stewardReportClassification(true)).toBe("classified");
+  });
+
+  it("lists a zero-baseline series for every Steward result outcome", () => {
+    const review = STEWARD_RESULT_SERIES.filter((s) => s.kind === "review").map((s) => s.outcome);
+    expect(review).toEqual([...STEWARD_REVIEW_VERDICTS, "refused"]);
+    expect(STEWARD_RESULT_SERIES.filter((s) => s.kind === "published").map((s) => s.outcome)).toEqual(["published", "refused"]);
+    // Disabled telemetry: priming is a no-op.
+    expect(() => primeStewardResults(["march", "", "march"])).not.toThrow();
   });
 
   it("startHeraldHeartbeat returns a no-op stopper when disabled", () => {

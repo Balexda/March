@@ -727,7 +727,7 @@ export async function completePendingHatcheryDispatches(state: any, ts: string, 
         }
         await deps.integration.appendTransition({
           type: "slice.stage.changed", sliceId, stage: "implementing", attemptId,
-          spawnId: outcome.spawnId, branch: outcome.commit.branch,
+          spawnId: outcome.spawnId, branch: outcome.branch ?? outcome.commit?.branch,
           worktreePath: outcome.worktreePath ?? job?.result?.managerSession?.worktreePath,
           sessionId: outcome.stewardSessionId ?? job?.result?.managerSession?.sessionId,
         });
@@ -780,7 +780,7 @@ export async function completePendingHatcheryDispatches(state: any, ts: string, 
     const artifacts = result.artifacts || {};
     slice.worker_session_id = sessionId;
     slice.worker_title = manager.title || slice.worker_title;
-    slice.branch = outcome?.commit?.branch || result.branch || manager.branch || slice.branch;
+    slice.branch = outcome?.branch || outcome?.commit?.branch || result.branch || manager.branch || slice.branch;
     slice.worktree_path = outcome?.worktreePath ?? manager.worktreePath ?? null;
     slice.stage = "implementing";
     // Stable handoff timestamp so stranded-steward detection measures elapsed time
