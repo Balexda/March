@@ -3,9 +3,15 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { apply, assess, type DispatchDeps } from "./dispatch.js";
+import { failureOfJob } from "./dispatch-ops.js";
 import type { HandlerContext, LoopState } from "../state/types.js";
 import { dispatchSliceId } from "../pure/dispatch-id.js";
 import { createSpawnBudget, DISPATCH_RECOVERY_LIMIT, liveSpawnCount, recoveryAttemptKey, type SpawnBudget } from "../pure/slice.js";
+
+it("preserves the typed worker-result failure and its automatic retry policy", () => {
+  const failure = { class: "result_missing", retry: "auto", reason: "result_inconsistent" };
+  expect(failureOfJob({ error: { failure } })).toEqual(failure);
+});
 
 function loopState(over: Partial<LoopState> = {}): LoopState {
   const raw = { slices: {}, archived_slices: {}, repo: { path: "/repo" }, ...((over as any).raw || {}) };

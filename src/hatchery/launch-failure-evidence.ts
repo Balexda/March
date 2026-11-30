@@ -134,13 +134,14 @@ export function headCommit(cwd: string, run: CommandRunner = defaultRunner): str
 }
 
 /**
- * The structured failure for a worker that exited 3 with a clean tree: the
+ * The structured failure for a worker that reports no changes: the
  * agent read its task and deliberately made no change. Evidence is the agent's
  * own last message, the snapshot's base commit, and the blob id of each plan
  * artifact at that commit (the content it declined).
  */
 export function agentDeclinedFailure(input: {
   readonly logs: string;
+  readonly baseCommit?: string;
   readonly worktreePath?: string;
   readonly artifactPaths?: readonly string[];
   readonly run?: CommandRunner;
@@ -150,7 +151,7 @@ export function agentDeclinedFailure(input: {
   if (message) evidence.agentMessage = boundAgentMessage(message);
   if (input.worktreePath) {
     try {
-      const base = headCommit(input.worktreePath, input.run);
+      const base = input.baseCommit ?? headCommit(input.worktreePath, input.run);
       if (base) {
         evidence.baseCommit = base;
         if (input.artifactPaths?.length) {
@@ -171,11 +172,8 @@ export function agentDeclinedFailure(input: {
 }
 
 /**
- * The structured failure for a worker container that exited non-zero with no
- * recognized agent failure in its log. Exit 3 with the scaffold's no-commit
- * line is the "real no-op": the agent read its task and chose not to change
- * anything. Re-running it unchanged only repeats the decision, so it is held
- * until the plan changes. Any other exit is retried.
+ * Historical exit-and-log classification for legacy dispatch fixtures.
+ * Live Hatchery dispatch classifies the stopped container's worker result.
  */
 export function workerExitFailure(input: {
   readonly exitCode: number;

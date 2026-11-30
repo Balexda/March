@@ -1,6 +1,7 @@
 /**
  * @l1 @deterministic @ci
  */
+import { MAX_PATCH_TEXT_BYTES } from "./extraction.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -221,6 +222,29 @@ describe.skipIf(!sqliteAvailable)("brood routes", () => {
     expect((await app.inject({ method: "GET", url: "/sessions/s1" })).statusCode).toBe(200);
     expect((await app.inject({ method: "GET", url: "/sessions/nope" })).statusCode).toBe(404);
   });
+
+  it("accepts a maximally escaped patch at the byte limit on both write routes", async () => {
+    const { app } = await buildApp();
+    const id = "large-patch";
+    const patchText = "\0".repeat(MAX_PATCH_TEXT_BYTES);
+    const extractionResult = {
+      spawnId: id, backend: "codex", status: "succeeded", extractedAt: new Date().toISOString(),
+      patch: { spawnId: id, backend: "codex", patchText, touchedPaths: [], sha256: "digest" },
+    };
+    const register = () => app.inject({
+      method: "POST", url: "/sessions", payload: { id, kind: "spawn", extractionResult },
+    });
+    const update = () => app.inject({
+      method: "PATCH", url: `/sessions/${id}`, payload: { extractionResult },
+    });
+    expect((await register()).statusCode).toBe(201);
+    expect((await update()).statusCode).toBe(200);
+    const read = await app.inject({ method: "GET", url: `/sessions/${id}` });
+    expect(read.json().extractionResult.patch.patchText === patchText).toBe(true);
+    extractionResult.patch.patchText += "x";
+    expect((await register()).statusCode).toBe(400);
+    expect((await update()).statusCode).toBe(400);
+  }, 30_000);
 
   it("GET /sessions/:id/extraction-readiness exposes PR-ready successful extraction metadata", async () => {
     const { app } = await buildApp();

@@ -41,13 +41,15 @@ export interface FakeDocker {
 export interface FakeDockerInput {
   /** The agent CLI the backend's entrypoint invokes, and the shell body it runs. */
   readonly agent: { readonly name: "codex" | "claude"; readonly script: string };
+  /** Optional shell body after the entrypoint stops, for tampering fixtures. */
+  readonly afterStop?: string;
 }
 
-/** The scaffold needs `setsid`, `git`, and `base64`; skip where one is missing. */
+/** The scaffold needs `setsid`, `git`, and `sha256sum`; skip where one is missing. */
 export const canRunSpawnScaffold =
-  spawnSync("sh", ["-c", "command -v setsid && command -v git && command -v base64"]).status === 0;
+  spawnSync("sh", ["-c", "command -v setsid && command -v git && command -v sha256sum"]).status === 0;
 
-function fakeDockerScript(root: string): string {
+function fakeDockerScript(root: string, afterStop = ""): string {
   return `#!/bin/sh
 set -eu
 root='${root}'
@@ -61,7 +63,15 @@ case "$cmd" in
     echo fake-container
     ;;
   cp)
-    # docker cp <host path> <container>:<container path>
+    if [ "$2" = - ]; then
+      test -f "$root/waited"
+      source="$root\${1#*:}"
+      if [ ! -e "$source" ] && [ ! -L "$source" ]; then
+        echo "Error response from daemon: Could not find the file \${1#*:} in container \${1%%:*}" >&2
+        exit 1
+      fi
+      exec tar --format=ustar -C "$(dirname "$source")" -cf - -- "$(basename "$source")"
+    fi
     cp "$1" "$root\${2#*:}"
     ;;
   start)
@@ -69,8 +79,10 @@ case "$cmd" in
     rc=0
     sh "$root/entrypoint.sh" > "$root/stdout" 2> "$root/stderr" || rc=$?
     echo "$rc" > "$root/exit-code"
+    ${afterStop}
     ;;
   wait)
+    touch "$root/waited"
     cat "$root/exit-code"
     ;;
   logs)
@@ -102,7 +114,7 @@ export function installFakeDocker(input: FakeDockerInput): FakeDocker {
   }
   // The snapshot ships a flat file tree with no `.git`; the scaffold creates one.
   fs.writeFileSync(path.join(workspace, "README.md"), "snapshot\n");
-  fs.writeFileSync(path.join(bin, "docker"), fakeDockerScript(root), { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "docker"), fakeDockerScript(root, input.afterStop), { mode: 0o755 });
   fs.writeFileSync(path.join(bin, input.agent.name), `#!/bin/sh\n${input.agent.script}\n`, { mode: 0o755 });
   return {
     root,
