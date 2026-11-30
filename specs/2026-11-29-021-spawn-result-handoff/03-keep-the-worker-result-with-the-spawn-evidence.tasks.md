@@ -16,7 +16,7 @@
 
 ### Tasks
 
-- [ ] **Save the retrieval record beside the spawn transcript**
+- [x] **Save the retrieval record beside the spawn transcript**
 
   Use the stopped-container retrieval in Hatchery to persist the ResultRetrieval record described in the data model. Cover AS 3.1 and AS 3.2.
 
@@ -27,7 +27,7 @@
   - Cover every worker outcome, unusable results, and a retrieval runtime failure. Exercise the case where an agent CLI failure takes precedence and confirm that a wait timeout produces no worker result evidence.
   - Record the evidence location, shape, and save failure behavior in the Hatchery contract. Use Hatchery's persistence failure handling and tracing for evidence write failures.
 
-- [ ] **Preserve container and archive evidence at cleanup**
+- [x] **Preserve container and archive evidence at cleanup**
 
   Keep retrieval a copy from the stopped container and keep the new evidence file in Hatchery's artifact directory. Cover AS 3.3 and AS 3.4.
 

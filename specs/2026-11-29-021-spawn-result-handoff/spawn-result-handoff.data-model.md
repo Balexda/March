@@ -83,7 +83,7 @@ Owned by Hatchery. Created once per spawn that reached container stop without a 
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
 | `spawnId` | string | yes | Stamped by Hatchery from the container it read. Never taken from the result. |
-| `status` | `retrieved` \| `absent` \| `malformed` \| `unsupported_version` \| `oversized` \| `not_regular_file` \| `inconsistent` | yes | Closed set. |
+| `status` | `retrieved` \| `absent` \| `malformed` \| `unsupported_version` \| `oversized` \| `not_regular_file` \| `inconsistent` \| `runtime_error` | yes | Closed set. |
 | `containerExitCode` | integer | yes | Evidence only. |
 | `result` | WorkerResult | only when `status` is `retrieved` | The validated result. |
 | `diagnostic` | string, bounded | only when `status` is not `retrieved` | What was found. Never unbounded raw content. |

@@ -109,7 +109,7 @@ import {
   type LaunchFailureClass,
 } from "./launch-failure.js";
 import { agentDeclinedFailure, collisionFailure, headCommit } from "./launch-failure-evidence.js";
-import { RESULT_FAILURE_REASONS, WORKER_RESULT_TIMEOUT_MS, type PatchFailureReason, type WorkerResult } from "../spawn/worker-result.js";
+import { RESULT_FAILURE_REASONS, WORKER_RESULT_TIMEOUT_MS, type PatchFailureReason, type ResultRetrieval, type WorkerResult } from "../spawn/worker-result.js";
 import { INVALID_BASE_BRANCH, inlineCode, isGitBranchName, shellArgument } from "./git-branch-name.js";
 import { dispatchReasonCode } from "./dispatch-reason.js";
 import { attemptDeadlineSignal, stewardDeadlineExpired, stewardTimeRemaining, withStewardDeadline } from "./integration-deadline.js";
@@ -1363,6 +1363,48 @@ async function stopTimedOutSteward(
   })).catch(() => {});
 }
 
+const RESULT_RETRIEVAL_DIAGNOSTICS = {
+  absent: "No worker result at the result location.",
+  malformed: "The worker result has invalid JSON or fields.",
+  unsupported_version: "The worker result schema version is unsupported.",
+  oversized: "The worker result exceeds the size limit.",
+  not_regular_file: "The worker result location is not a regular file in the result directory.",
+  inconsistent: "The worker result contradicts itself or its patch evidence.",
+  runtime_error: "The container runtime could not copy the worker result.",
+} satisfies Record<keyof typeof RESULT_FAILURE_REASONS | "runtime_error", string>;
+
+function saveWorkerResultEvidence(
+  spawnId: string,
+  homeDir: string | undefined,
+  containerExitCode: number,
+  retrieval: ResultRetrieval | { readonly status: "runtime_error" },
+): void {
+  const dir = hatcherySpawnLogDir(spawnId, homeDir);
+  const file = path.join(dir, "worker-result.json");
+  const temp = `${file}.tmp-${crypto.randomBytes(6).toString("hex")}`;
+  const evidence = {
+    spawnId,
+    status: retrieval.status,
+    containerExitCode,
+    retrievedAt: new Date().toISOString(),
+    ...(retrieval.status === "retrieved"
+      ? { result: retrieval.result }
+      : { diagnostic: RESULT_RETRIEVAL_DIAGNOSTICS[retrieval.status] }),
+  };
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(temp, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(temp, file);
+  } catch (err) {
+    try {
+      fs.rmSync(temp, { force: true });
+    } catch {
+      // Preserve the original write failure.
+    }
+    throw new SpawnRecordError(`Failed to save worker result evidence at "${file}": ${(err as Error).message}`);
+  }
+}
+
 export function createHatcherySpawnArtifacts(input: {
   readonly spawnId: string;
   readonly homeDir?: string;
@@ -2398,21 +2440,21 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       markSpawnRecordRunning(spawnId, containerId, input.homeDir);
     });
 
-    const waitResult = dispatch.span("spawn.end", () => {
-      const r = waitForSpawnContainer(containerId!, attempt ? stewardTimeRemaining(2_147_483_647) : undefined);
-      logs = readSpawnContainerLogs(containerId!);
-      markSpawnRecordStopped(spawnId, r.exitCode, input.homeDir);
-      return r;
-    });
+    const waitResult = dispatch.span("spawn.end", () =>
+      waitForSpawnContainer(containerId!, attempt ? stewardTimeRemaining(2_147_483_647) : undefined));
     exitCode = waitResult.exitCode;
-    // Agent CLI events outrank retrieval errors and the worker's own result.
-    agentFailureReason = classifyAgentFailure(logs);
     // The read is capped by the Steward deadline. A result that arrives after
     // it is a timeout, like the wait it follows, so the recorded reason and the
     // job's class name the same failure.
     const workerResult = await dispatch.spanAsync("spawn.result", async () =>
       readSpawnWorkerResult(containerId!, attempt ? stewardTimeRemaining(WORKER_RESULT_TIMEOUT_MS) : undefined))
       .catch(() => ({ status: "runtime_error" } as const));
+    dispatch.span("spawn.result.persist", () =>
+      saveWorkerResultEvidence(spawnId, input.homeDir, waitResult.exitCode, workerResult));
+    logs = readSpawnContainerLogs(containerId!);
+    markSpawnRecordStopped(spawnId, waitResult.exitCode, input.homeDir);
+    // Agent CLI events outrank retrieval errors and the worker's own result.
+    agentFailureReason = classifyAgentFailure(logs);
     const deadlinePassed = attempt !== undefined && stewardDeadlineExpired();
     const result = workerResult.status === "retrieved" ? workerResult.result : undefined;
     if (result) dispatch.setAttributes({ "march.spawn_outcome": result.outcome });

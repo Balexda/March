@@ -42,6 +42,8 @@ import { buildServer as buildCastraServer } from "../../castra/server.js";
 import { createAgentDeckAdapter } from "../../castra/adapter.js";
 import { stewardSessionFilePath } from "../../castra/steward-skills.js";
 import { NO_COMMIT_LINE } from "../launch-failure.js";
+import { WORKER_RESULT_DIR } from "../../spawn/worker-result.js";
+import { hatcherySpawnLogDir } from "../spawn-handoff.js";
 import {
   probeHostDocker,
   skipWithoutDocker,
@@ -736,6 +738,16 @@ exit 0
       expect(fs.existsSync(parkedWorktree(kept))).toBe(true);
       // Parking keeps the worker container and image for inspection.
       expect(daemon!.docker(["inspect", "--format", "{{.State.ExitCode}}", `march-spawn-${kept}`])).toBe("3");
+      const evidence = JSON.parse(fs.readFileSync(
+        path.join(hatcherySpawnLogDir(kept, stack.home), "worker-result.json"), "utf8",
+      ));
+      expect(evidence).toMatchObject({
+        spawnId: kept, status: "retrieved", containerExitCode: 3,
+        result: { outcome: "no_changes" },
+      });
+      const copied = path.join(caseDir, `parked-result-${kept}.json`);
+      daemon!.docker(["cp", `march-spawn-${kept}:${WORKER_RESULT_DIR}/result.json`, copied]);
+      expect(fs.readFileSync(copied)).toEqual(Buffer.from(JSON.stringify(evidence.result) + "\n"));
     }
     expect(branchExists(stack, parkedBranch(middle))).toBe(false);
     expect(fs.existsSync(parkedWorktree(middle))).toBe(false);
@@ -857,6 +869,9 @@ exit 0
       class: "timeout", retry: "auto", reason: "timeout",
       failureReason: "timeout", message: "The Steward integration timed out.",
     });
+    const spawnId = job.integrationOutcome!.spawnId!;
+    expect(spawnId).toBeTruthy();
+    expect(fs.existsSync(path.join(hatcherySpawnLogDir(spawnId, stack.home), "worker-result.json"))).toBe(false);
 
     // A timed-out spawn's Steward is stopped, but its worktree and branch are
     // kept (the attempt may still be running). The next dispatch collides on
@@ -939,6 +954,10 @@ exit 0
       class: "patch_conflict", retry: "auto", reason: "patch_conflict",
       failureReason: "patch_conflict", message: "The validated patch could not be applied to the Steward checkout.",
     });
+    const spawnId = job.integrationOutcome!.spawnId!;
+    expect(JSON.parse(fs.readFileSync(
+      path.join(hatcherySpawnLogDir(spawnId, stack.home), "worker-result.json"), "utf8",
+    ))).toMatchObject({ spawnId, status: "retrieved", result: { outcome: "patch_produced" } });
   }, 180_000);
 
   it("ignores a marker printed by the agent when applying the scaffold file", async () => {
