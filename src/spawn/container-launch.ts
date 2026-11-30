@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +9,13 @@ import {
 } from "./backends.js";
 import { SPAWN_CONFIG } from "../hatchery/spawn-config.js";
 import { spawnImageTag } from "./snapshot-build.js";
+import {
+  parseWorkerResult,
+  WORKER_RESULT_DIR,
+  WORKER_RESULT_MAX_BYTES,
+  WORKER_RESULT_TIMEOUT_MS,
+  type ResultRetrieval,
+} from "./worker-result.js";
 import {
   IN_SPAWN_EMITTER_PATH,
   inSpawnEmitterScript,
@@ -573,8 +580,8 @@ const DOCKER_LOGS_TIMEOUT_MS = 15_000;
  * The container's STDOUT, as text. `docker logs` replays a non-TTY container's
  * stderr on its own stderr, which is not returned (it is kept only for the
  * error message when the command itself fails). Whatever a caller parses or
- * classifies from this string — the patch sentinel, the scaffold's no-commit
- * line, the agent's JSON events — therefore has to be written to stdout.
+ * reads from this string — the patch sentinel and the agent's JSON events —
+ * therefore has to be written to stdout.
  */
 export function readSpawnContainerLogs(containerId: string): string {
   try {
@@ -628,4 +635,149 @@ export function removeSpawnContainer(spawnId: string): void {
     // triggered the rollback. Operators can still diagnose via
     // `docker ps -a` after the fact.
   }
+}
+
+type ArchiveEntry =
+  | { kind: "absent" | "oversized" }
+  | { kind: "entry"; type: number; bytes?: Buffer };
+
+const TAR_HEADER_BYTES = 512;
+
+function tarEntrySize(header: Buffer): number {
+  const field = header.toString("ascii", 124, 136).replace(/\0/g, "").trim();
+  return /^[0-7]+$/.test(field) ? Number.parseInt(field, 8) : NaN;
+}
+
+/** POSIX extended headers put an out-of-range octal size in a size record. */
+function paxEntrySize(records: Buffer): number | undefined {
+  let offset = 0;
+  while (offset < records.length) {
+    const separator = records.indexOf(32, offset);
+    if (separator < 0) break;
+    const length = Number(records.toString("ascii", offset, separator));
+    if (!Number.isSafeInteger(length) || length <= separator - offset || offset + length > records.length) break;
+    const record = records.toString("ascii", separator + 1, offset + length - 1);
+    if (record.startsWith("size=")) return Number(record.slice(5));
+    offset += length;
+  }
+  return undefined;
+}
+
+/**
+ * Read a single docker cp tar header before requesting any file bytes. Never
+ * extract the archive, and stop the copy at the header for metadata probes
+ * and rejected entries.
+ */
+function readSpawnArchiveEntry(
+  containerId: string,
+  source: string,
+  timeoutMs: number,
+  readFile: boolean,
+): Promise<ArchiveEntry> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("docker", ["cp", `${containerId}:${source}`, "-"], { stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    let header: Buffer | undefined;
+    let paxSize: number | undefined;
+    let sawPax = false;
+    let result: ArchiveEntry | undefined;
+    let error: LaunchError | undefined;
+    const stop = () => {
+      child.kill("SIGKILL");
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const timer = setTimeout(() => {
+      error = new LaunchError("Docker worker result copy timed out");
+      stop();
+    }, timeoutMs);
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-4096);
+    });
+    child.on("error", (cause) => {
+      error = new LaunchError(`Docker worker result copy failed: ${cause.message}`);
+    });
+    child.stdout.on("readable", () => {
+      if (result || error) return;
+      header ??= (child.stdout.read(TAR_HEADER_BYTES) as Buffer | null) ?? undefined;
+      if (!header || header.length < TAR_HEADER_BYTES) return;
+      if (header[156] === 120 && !sawPax) {
+        const size = tarEntrySize(header);
+        if (!(size > 0 && size <= WORKER_RESULT_MAX_BYTES)) {
+          error = new LaunchError("Docker worker result copy returned an invalid extended archive header");
+          stop();
+          return;
+        }
+        const padding = Math.ceil(size / TAR_HEADER_BYTES) * TAR_HEADER_BYTES;
+        const records = child.stdout.read(padding) as Buffer | null;
+        if (!records || records.length < padding) return;
+        paxSize = paxEntrySize(records.subarray(0, size));
+        sawPax = true;
+        header = (child.stdout.read(TAR_HEADER_BYTES) as Buffer | null) ?? undefined;
+        if (!header || header.length < TAR_HEADER_BYTES) return;
+      }
+      const type = header[156];
+      if (!readFile || (type !== 0 && type !== 48) || header[0] === 0) {
+        result = { kind: "entry", type };
+        stop();
+        return;
+      }
+      const size = paxSize ?? tarEntrySize(header);
+      if (!Number.isInteger(size) || size < 0) {
+        error = new LaunchError("Docker worker result copy returned an invalid archive size");
+        stop();
+        return;
+      }
+      if (size > WORKER_RESULT_MAX_BYTES) {
+        result = { kind: "oversized" };
+        stop();
+        return;
+      }
+      const bytes = size === 0 ? Buffer.alloc(0) : child.stdout.read(size) as Buffer | null;
+      if (bytes?.length === size) {
+        result = { kind: "entry", type, bytes };
+        stop();
+      }
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      if (error) reject(error);
+      else if (result && (code === 0 || signal === "SIGKILL")) resolve(result);
+      else if (/^Error response from daemon: Could not find the file .* in container /im.test(stderr)) {
+        resolve({ kind: "absent" });
+      } else {
+        reject(new LaunchError(`Docker worker result copy failed${stderr.trim() ? `: ${stderr.trim()}` : ""}`));
+      }
+    });
+  });
+}
+
+/**
+ * Copy and validate the result from a stopped container without following
+ * links. `timeoutMs` can only shorten the 15-second retrieval deadline.
+ */
+export async function readSpawnWorkerResult(
+  containerId: string,
+  timeoutMs = WORKER_RESULT_TIMEOUT_MS,
+): Promise<ResultRetrieval> {
+  const deadline = performance.now() + Math.min(timeoutMs, WORKER_RESULT_TIMEOUT_MS);
+  const copy = (source: string, readFile = false) =>
+    readSpawnArchiveEntry(containerId, source, Math.max(1, deadline - performance.now()), readFile);
+
+  // /march cannot be replaced by the worker. Probe the writable directory
+  // itself before accessing children so docker never resolves a parent link.
+  const dir = await copy(WORKER_RESULT_DIR);
+  if (dir.kind === "absent") return { status: "absent" };
+  if (dir.kind !== "entry" || dir.type !== 53) return { status: "not_regular_file" };
+
+  const file = await copy(`${WORKER_RESULT_DIR}/result.json`, true);
+  if (file.kind !== "entry") return { status: file.kind };
+  if (!file.bytes) return { status: "not_regular_file" };
+
+  const retrieval = parseWorkerResult(file.bytes);
+  if (retrieval.status === "retrieved" && retrieval.result.outcome !== "patch_produced") {
+    const patch = await copy(`${WORKER_RESULT_DIR}/patch.diff`);
+    if (patch.kind !== "absent") return { status: "inconsistent" };
+  }
+  return retrieval;
 }

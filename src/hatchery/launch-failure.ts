@@ -1,3 +1,5 @@
+import { RESULT_FAILURE_REASONS } from "../spawn/worker-result.js";
+
 /**
  * Structured launch-failure classes for a failed Hatchery spawn (launch-failure
  * recovery plan, step 2).
@@ -27,6 +29,7 @@ export const LAUNCH_FAILURE_CLASSES = [
   "docker_error",
   "timeout",
   "worker_exit",
+  "result_missing",
   "tessera_unreachable",
   "rate_limit",
   // Workers vary run to run.
@@ -117,6 +120,7 @@ export const DEFAULT_RETRY_POLICY: Readonly<Record<LaunchFailureClass, LaunchRet
   docker_error: "auto",
   timeout: "auto",
   worker_exit: "auto",
+  result_missing: "auto",
   tessera_unreachable: "auto",
   rate_limit: "auto",
   patch_apply_failed: "auto",
@@ -152,6 +156,7 @@ const TESSERA_AUTH = new Set([
  * throws; an unknown code is `other`.
  */
 export function classForReason(reason: string): LaunchFailureClass {
+  if (Object.values<string>(RESULT_FAILURE_REASONS).includes(reason)) return "result_missing";
   if (CLASS_SET.has(reason)) return reason as LaunchFailureClass;
   // The handoff is one Castra send, so a failed handoff is a Castra failure.
   if (reason === "handoff_failed") return "castra_error";
@@ -238,10 +243,7 @@ export const NO_COMMIT_MARKER = "worker produced no commit and the worktree is c
 export const NO_COMMIT_LINE = "march-spawn: " + NO_COMMIT_MARKER;
 
 /**
- * True when a spawn's exit + captured log mean the agent deliberately made no
- * change. The marker must be a whole line: agent output that only quotes it
- * (inside a JSON event, when a forge reads March's own source) is not the
- * scaffold's verdict, and the scaffold passes an agent's own exit 3 through.
+ * Historical decline detection for fixtures using the legacy transcript.
  */
 export function isAgentDeclined(exitCode: number, logs: string): boolean {
   return exitCode === 3 && logs.split("\n").some((line) => line.trim() === NO_COMMIT_LINE);

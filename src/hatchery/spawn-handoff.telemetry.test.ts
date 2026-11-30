@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { recordedPatchResult } from "../testing/recorded-worker-result.js";
 import type { SpawnBackend } from "../spawn/backends.js";
 
 // Phase 1 of the spawn-failure observability work: the dispatch OUTCOME and the
@@ -93,6 +94,7 @@ vi.mock("../spawn/container-launch.js", () => {
     waitForSpawnContainer: vi.fn(() => ({ exitCode: 0 })),
     // A valid unified diff on the deterministic sentinel line so patch
     // extraction succeeds and we reach git apply.
+    readSpawnWorkerResult: vi.fn(async () => recordedPatchResult()),
     readSpawnContainerLogs: vi.fn(
       () =>
         `__MARCH_PATCH_B64__:${Buffer.from(

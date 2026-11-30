@@ -1,3 +1,5 @@
+import { RESULT_FAILURE_REASONS } from "../spawn/worker-result.js";
+
 /**
  * Low-cardinality reason codes for a failed Hatchery spawn dispatch.
  *
@@ -40,8 +42,11 @@ function knownGitHubCode(code: string): string | undefined {
 }
 
 const FIXED: ReadonlyArray<readonly [RegExp, string]> = [
+  ...Object.values(RESULT_FAILURE_REASONS).map((reason) => [
+    new RegExp(`^Spawn \\S+ exited \\d+ \\(${reason}\\);`), reason,
+  ] as const),
   [/spawn worker exited/i, "worker_exit"],
-  // The worker scaffold's "real no-op" (`src/spawn/backends.ts`): exit 3, no commit.
+  // Compatibility for old parked manifests with the pre-result diagnostic.
   [/worker produced no commit|Spawn \S+ exited 3;/i, "agent_declined"],
   [/already exists in index|corrupt patch|patch does not apply|git apply/i, "patch_apply_failed"],
   [/branch .*already exists|already exists.*branch|already checked out/i, "branch_collision"],

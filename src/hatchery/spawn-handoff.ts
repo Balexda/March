@@ -16,6 +16,7 @@ import {
   createSpawnContainer,
   LaunchError,
   readSpawnContainerLogs,
+  readSpawnWorkerResult,
   removeSpawnContainer,
   startSpawnContainer,
   waitForSpawnContainer,
@@ -107,7 +108,8 @@ import {
   type LaunchFailure,
   type LaunchFailureClass,
 } from "./launch-failure.js";
-import { collisionFailure, workerExitFailure } from "./launch-failure-evidence.js";
+import { agentDeclinedFailure, collisionFailure, headCommit } from "./launch-failure-evidence.js";
+import { RESULT_FAILURE_REASONS, WORKER_RESULT_TIMEOUT_MS, type WorkerResult } from "../spawn/worker-result.js";
 import { INVALID_BASE_BRANCH, inlineCode, isGitBranchName, shellArgument } from "./git-branch-name.js";
 import { dispatchReasonCode } from "./dispatch-reason.js";
 import { attemptDeadlineSignal, stewardDeadlineExpired, stewardTimeRemaining, withStewardDeadline } from "./integration-deadline.js";
@@ -173,7 +175,7 @@ export interface HatcherySpawnOptions {
   readonly toolchain?: string;
   /**
    * Repo-relative plan artifacts this dispatch builds from (the slice's task
-   * file and its parent spec). When the agent declines (exit 3, no commit),
+   * file and its parent spec). When the worker reports no changes,
    * Hatchery records each one's blob id at the snapshot base so the legate can
    * re-dispatch once the plan changes (`agent_declined`).
    */
@@ -2220,6 +2222,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
 
     stage = "image_build";
     imageBuildStarted = true;
+    const snapshotBase = headCommit(managerWorktree);
     dispatch.span("image.build", (buildSpan) => {
       const handle = createBuildContext(managerWorktree);
       try {
@@ -2291,62 +2294,54 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       return r;
     });
     exitCode = waitResult.exitCode;
-    // Agent-level failure detection runs BEFORE the exit-code gate: the codex
-    // CLI exits 0 even on `turn.failed` (an expired OAuth token makes the
-    // *process* succeed while the turn failed with "refresh token already
-    // used"). Keying off the exit code alone would miss that and let the spawn
-    // fall through to a confusing patch-extraction failure. Scanning the logs
-    // regardless of exit code makes the auth / rate-limit / timeout case a
-    // first-class alarm (march_spawn_agent_failures_total{reason}) and stamps
-    // the reason into the dispatch detail so the legate's circuit-breaker can
-    // read it. A clean run classifies as "none" and falls through.
+    // Agent CLI events outrank retrieval errors and the worker's own result.
     agentFailureReason = classifyAgentFailure(logs);
+    // The read is capped by the Steward deadline. A result that arrives after
+    // it is a timeout, like the wait it follows, so the recorded reason and the
+    // job's class name the same failure.
+    const workerResult = await dispatch.spanAsync("spawn.result", async () =>
+      readSpawnWorkerResult(containerId!, attempt ? stewardTimeRemaining(WORKER_RESULT_TIMEOUT_MS) : undefined))
+      .catch(() => ({ status: "runtime_error" } as const));
+    const deadlinePassed = attempt !== undefined && stewardDeadlineExpired();
+    const result = workerResult.status === "retrieved" ? workerResult.result : undefined;
+    if (result) dispatch.setAttributes({ "march.spawn_outcome": result.outcome });
+
     if (agentFailureReason !== "none") {
-      const managerPrompt = buildManagerPrompt({
-        operatorPrompt: input.prompt,
-        mode: handoffMode,
-      });
-      const artifacts = createHatcherySpawnArtifacts({
-        spawnId,
-        homeDir: input.homeDir,
-        spawnOutput: logs,
-        patch: "",
-        managerPrompt,
-        metadata: metadataFor(input, manager, spawnId, branch, waitResult.exitCode, startedAt),
-      });
       recordAgentFailure({ backend: input.backend.name, profile, reason: agentFailureReason });
       dispatch.setAttributes({ "march.agent_failure_reason": agentFailureReason });
-      const agentClass = classForAgentFailure(agentFailureReason);
-      throw new HatcherySpawnError(
-        `Spawn ${spawnId} agent failure (exit ${waitResult.exitCode}); manager prompt was not sent. ` +
-          `[agent_failure_reason=${agentFailureReason}] Logs: ${artifacts.spawnOutputPath}`,
-        { class: agentClass, retry: DEFAULT_RETRY_POLICY[agentClass], reason: agentClass },
-      );
     }
 
-    if (waitResult.exitCode !== 0) {
-      const managerPrompt = buildManagerPrompt({
-        operatorPrompt: input.prompt,
-        mode: handoffMode,
+    let failure: LaunchFailure | undefined;
+    if (deadlinePassed) {
+      failure = launchFailureFromReason("timeout");
+    } else if (agentFailureReason !== "none") {
+      failure = launchFailureFromReason(classForAgentFailure(agentFailureReason));
+    } else if (workerResult.status === "runtime_error") {
+      failure = launchFailureFromReason("docker_error");
+    } else if (workerResult.status !== "retrieved") {
+      failure = launchFailureFromReason(RESULT_FAILURE_REASONS[workerResult.status]);
+    } else if (result?.outcome === "no_changes") {
+      failure = agentDeclinedFailure({
+        logs,
+        worktreePath: manager.worktreePath,
+        baseCommit: snapshotBase,
+        artifactPaths: input.artifactPaths,
       });
+    } else if (result?.outcome !== "patch_produced") {
+      failure = launchFailureFromReason("worker_exit");
+    }
+    if (failure) {
       const artifacts = createHatcherySpawnArtifacts({
         spawnId,
         homeDir: input.homeDir,
         spawnOutput: logs,
         patch: "",
-        managerPrompt,
-        metadata: metadataFor(input, manager, spawnId, branch, waitResult.exitCode, startedAt),
+        managerPrompt: buildManagerPrompt({ operatorPrompt: input.prompt, mode: handoffMode }),
+        metadata: metadataFor(input, manager, spawnId, branch, exitCode, startedAt, result?.patch),
       });
-      // `agent_declined` (held until the plan changes) for the scaffold's
-      // "real no-op", else `worker_exit` (retried).
-      const failure = workerExitFailure({
-        exitCode: waitResult.exitCode,
-        logs,
-        worktreePath: manager.worktreePath,
-        artifactPaths: input.artifactPaths,
-      });
+      const diagnostic = agentFailureReason === "none" ? failure.reason : `[agent_failure_reason=${agentFailureReason}]`;
       throw new HatcherySpawnError(
-        `Spawn ${spawnId} exited ${waitResult.exitCode}; manager prompt was not sent. Logs: ${artifacts.spawnOutputPath}`,
+        `Spawn ${spawnId} exited ${exitCode} (${diagnostic}); manager prompt was not sent. Logs: ${artifacts.spawnOutputPath}`,
         failure,
       );
     }
@@ -2388,7 +2383,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
         spawnOutput: logs,
         patch: "",
         managerPrompt,
-        metadata: metadataFor(input, manager, spawnId, branch, waitResult.exitCode, startedAt),
+        metadata: metadataFor(input, manager, spawnId, branch, waitResult.exitCode, startedAt, result?.patch),
       });
       updateSpawnRecordExtractionResult(
         spawnId,
@@ -2411,6 +2406,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       });
       throw new HatcherySpawnError(
         `${(err as Error).message} Logs: ${artifacts.spawnOutputPath}`,
+        launchFailureFromReason("extraction_rejected"),
       );
     }
 
@@ -2424,7 +2420,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       if (attempt) {
         const artifacts = createHatcherySpawnArtifacts({
           spawnId, homeDir: input.homeDir, spawnOutput: logs, patch: "", managerPrompt: "",
-          metadata: metadataFor(input, manager, spawnId, branch, waitResult.exitCode, startedAt),
+          metadata: metadataFor(input, manager, spawnId, branch, waitResult.exitCode, startedAt, result?.patch),
         });
         Object.assign(attempt.artifacts, { artifactsDir: artifacts.dir });
       }
@@ -2456,6 +2452,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
         branch,
         waitResult.exitCode,
         startedAt,
+        result?.patch,
         eligibility.handoff,
       ),
     });
@@ -2558,7 +2555,10 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       (err instanceof LaunchError && /timed out/.test(err.message)) ||
       (err instanceof StewardApplyError && err.application.diagnostic === "timeout");
     let thrownClass = err instanceof IntegrationOutcomeError ? launchFailureOf(err)
-      : timeout ? launchFailureOf(err) ?? launchFailureFromReason("timeout")
+      // A recorded timeout always carries the timeout class: a failure built
+      // before the deadline passed (a decline still collecting evidence) must
+      // not keep its own class under a timeout reason.
+      : timeout ? launchFailureFromReason("timeout")
       : classifyLaunchThrow(err, stage);
     let terminalError: IntegrationOutcomeError | undefined;
     // Set when recording the outcome replaced the failure: the job then
@@ -2808,6 +2808,7 @@ function metadataFor(
   branch: string,
   exitCode: number,
   startedAt: string,
+  workerPatch?: WorkerResult["patch"],
   handoff?: StewardHandoffInput,
 ): Record<string, unknown> {
   return {
@@ -2820,6 +2821,7 @@ function metadataFor(
     exitCode,
     startedAt,
     completedAt: new Date().toISOString(),
+    ...(workerPatch && { workerPatch }),
     ...(handoff
       ? {
           handoff: {
