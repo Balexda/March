@@ -8,7 +8,9 @@ import path from "node:path";
 import {
   buildManagerPrompt,
   planningVerbOf,
-  steeringQuestionsFrom,
+  STEWARD_PR_SKILL,
+  STEWARD_REVIEW_SKILL,
+  stewardHandoffMode,
   buildSpawnCommitPrompt,
   createHatcherySpawnArtifacts,
   evaluateStewardHandoffEligibility,
@@ -140,16 +142,124 @@ describe("spawn-handoff", () => {
     );
   });
 
-  it("asks the Steward to verify the published commit and escalate corrections", () => {
-    const prompt = buildManagerPrompt({ operatorPrompt: "Do the work.", reviewId: "review-id" });
-    expect(prompt).toContain("Review the published commit");
+  it("asks the Steward to review the staged change with the review skill", () => {
+    const prompt = buildManagerPrompt({ operatorPrompt: "Do the work." });
+    expect(STEWARD_REVIEW_SKILL).toBe("march-steward:steward-review");
+    expect(prompt).toContain("Use the march-steward:steward-review skill now.");
+    expect(prompt).toContain("applied and staged in this checkout. Nothing is committed or pushed.");
+    expect(prompt).toContain("Original request:\nDo the work.");
+    // The contract is stated in full, for a Steward whose skill did not load.
+    expect(prompt).toContain("`git diff --cached`");
     expect(prompt).toContain("every acceptance criterion");
-    expect(prompt).toContain("`[ ]` to `[x]`");
-    expect(prompt).toContain("NEED:");
-    expect(prompt).toContain("Do not edit, commit, or push");
-    expect(prompt).toContain("exact published branch");
-    expect(prompt).toContain("Review receipt ID: review-id");
-    expect(prompt).toContain("REVIEW <receipt ID> <passed|unavailable|failed>");
+    expect(prompt).toContain("reads `[x]`");
+    expect(prompt).toContain("Correct what you can in this checkout, and stage it");
+  });
+
+  it("ends the review with a typed report, and leaves publication to a later prompt", () => {
+    const prompt = buildManagerPrompt({ operatorPrompt: "Do the work." });
+    expect(prompt).toContain(
+      '`march steward report review --verdict <passed|unavailable|failed> --summary "<one or two sentences>"`',
+    );
+    expect(prompt).toContain("If the command fails, end with `NEED: review report failed");
+    expect(prompt).toContain("Do not commit, push or open a pull request in this turn.");
+    expect(prompt).toContain("The Legate asks for publication after");
+    // Hatchery no longer reads a receipt or a title out of the session output.
+    for (const gone of ["REVIEW ", "receipt", "PR-TITLE", "PR-BODY", "steward-pr", "published commit"]) {
+      expect(prompt).not.toContain(gone);
+    }
+  });
+
+  describe("standalone handoff (a spawn the Legate does not follow)", () => {
+    it("is chosen unless the dispatch names a slice and the Legate tracks it", () => {
+      expect(stewardHandoffMode("tessera-us3-s1-forge", true)).toBe("review");
+      // No slice: nothing to report a verdict for.
+      expect(stewardHandoffMode(undefined, true)).toBe("standalone");
+      expect(stewardHandoffMode("  ", true)).toBe("standalone");
+      // A slice id alone does not mean a Legate will ask for publication
+      // (`march hatchery spawn --slice-id`).
+      expect(stewardHandoffMode("tessera-us3-s1-forge", false)).toBe("standalone");
+      expect(stewardHandoffMode("tessera-us3-s1-forge", undefined)).toBe("standalone");
+    });
+
+    it("asks for the review and the pull request in one turn", () => {
+      const prompt = buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone", baseBranch: "release" });
+      expect(STEWARD_PR_SKILL).toBe("march-steward:steward-pr");
+      expect(prompt).toContain("No Legate follows this spawn, so nothing asks you to publish later.");
+      expect(prompt).toContain("Original request:\nDo the work.");
+      expect(prompt).toContain("Review first. Use the march-steward:steward-review skill.");
+      expect(prompt).toContain("Otherwise publish now. Use the march-steward:steward-pr skill.");
+      expect(prompt).toContain("The pull request targets `release`.");
+      expect(prompt).toContain("`gh pr create` and `--base release`");
+      // Both steps are stated in full, for a Steward whose skills did not load.
+      expect(prompt).toContain("`git diff --cached`");
+      expect(prompt).toContain("Correct what you can in this checkout, and stage it");
+      expect(prompt).toContain("Decide the verdict (passed|unavailable|failed).");
+      expect(prompt).toContain('`git push -u origin "$(git branch --show-current)"`');
+      expect(prompt).toContain("Title it `<verb>: <goal>`");
+      expect(prompt).toContain("never the spawn id or the branch name");
+      expect(prompt).toContain("`## Summary`, `## Spec debt & uncertainty` and `## Validation`");
+    });
+
+    it("tells the Steward to skip the report commands, and how to end the turn", () => {
+      const prompt = buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone" });
+      expect(prompt).toContain("Do not run `march steward report review` or `march steward report published`.");
+      expect(prompt).toContain("they record a result for a dispatch the Legate tracks, and this is not");
+      expect(prompt).toContain("Do not end the turn on a `REVIEW:` line either.");
+      expect(prompt).toContain("If the verdict is failed, do not commit or push.");
+      expect(prompt).toContain("`NEED: review failed — <what must be corrected>`");
+      expect(prompt).toContain("End your reply with `PR: <url>` on the final line.");
+      expect(prompt).toContain("`NEED: <summary> — <next action>`");
+      // Nothing of the two-prompt flow is left in it.
+      for (const gone of [
+        "--verdict", "--summary", "--base", "name it in the summary",
+        "The Legate asks for publication", "Do not commit, push or open a pull request in this turn",
+      ]) {
+        expect(prompt).not.toContain(gone);
+      }
+    });
+
+    it("leaves the slice-driven prompt as it was", () => {
+      const sliced = buildManagerPrompt({ operatorPrompt: "Do the work.", sliceId: "tessera-us3-s1-forge" });
+      expect(buildManagerPrompt({ operatorPrompt: "Do the work.", sliceId: "tessera-us3-s1-forge", mode: "review" })).toBe(sliced);
+      expect(sliced).toContain("Use the march-steward:steward-review skill now.");
+      expect(sliced).toContain("Do not commit, push or open a pull request in this turn.");
+      expect(sliced).not.toContain("steward-pr");
+      expect(sliced).not.toContain("No Legate follows this spawn");
+    });
+  });
+
+  describe("the pull request base branch", () => {
+    it("keeps a plain name bare in both prompts", () => {
+      expect(buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone", baseBranch: " release " }))
+        .toContain("`gh pr create` and `--base release`");
+      expect(buildManagerPrompt({ operatorPrompt: "Do the work.", baseBranch: "release/2026.11" }))
+        .toContain("The pull request you are later asked to open targets `release/2026.11`.");
+    });
+
+    it("keeps a valid name outside ASCII, quoted as one shell argument", () => {
+      const standalone = buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone", baseBranch: "release/été" });
+      expect(standalone).toContain("The pull request targets `release/été`.");
+      expect(standalone).toContain("`gh pr create` and `--base 'release/été'`");
+      expect(buildManagerPrompt({ operatorPrompt: "Do the work.", baseBranch: "release/été" }))
+        .toContain("The pull request you are later asked to open targets `release/été` (pass `--base 'release/été'`).");
+    });
+
+    it("quotes shell and Markdown metacharacters that Git allows in a name", () => {
+      const prompt = buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone", baseBranch: "fix/$(id)'`x" });
+      // One single-quoted argument, with the quote escaped; the inline code fence outgrows the backtick.
+      expect(prompt).toContain("``--base 'fix/$(id)'\\''`x'``");
+      expect(prompt).toContain("The pull request targets ``fix/$(id)'`x``.");
+    });
+
+    it("refuses a name Git would refuse instead of dropping it", () => {
+      for (const baseBranch of ["bad name", "a..b", "-x", "main~1", "refs/heads/x.lock", "HEAD"]) {
+        expect(() => buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone", baseBranch }))
+          .toThrow("baseBranch must be a valid Git branch name");
+      }
+      // Blank is "not given", as before.
+      expect(buildManagerPrompt({ operatorPrompt: "Do the work.", mode: "standalone", baseBranch: "  " }))
+        .not.toContain("--base");
+    });
   });
 
   describe("steering check for planning stewards", () => {
@@ -157,15 +267,16 @@ describe("spawn-handoff", () => {
     const forgeRequest = "Complete this Smithy workflow step and produce a git patch.\n\nSmithy command:\nsmithy.forge specs/tessera/us3.tasks.md 1";
 
     it("requires a cut steward to escalate a slice gate on an unresolved decision", () => {
-      const prompt = buildManagerPrompt({ operatorPrompt: cutRequest, reviewId: "review-id" });
+      const prompt = buildManagerPrompt({ operatorPrompt: cutRequest });
       expect(prompt).toContain("Steering check (this is a planning step: smithy.cut)");
       expect(prompt).toContain("gates any slice on an unresolved decision");
       expect(prompt).toContain("must not be forged until SD-001 is resolved");
-      expect(prompt).toContain("do not report it as done");
-      expect(prompt).toContain("begins with STEERING:");
+      // The gate is reported through the typed verdict, one question per decision.
+      expect(prompt).toContain("--verdict <passed|unavailable|failed|steering>");
+      expect(prompt).toContain("report `--verdict steering` and pass `--question` once for each steering");
       expect(prompt).toContain("its options with their trade-offs");
       expect(prompt).toContain("the slices it blocks");
-      expect(prompt).toContain("REVIEW <receipt ID> <passed|unavailable|failed|steering>");
+      expect(prompt).toContain("opens as a draft with the");
       expect(prompt).toContain("march:needs-steering");
       // After the answer: apply it, remove the gate and the label.
       expect(prompt).toContain("remove the gate");
@@ -173,14 +284,37 @@ describe("spawn-handoff", () => {
       expect(prompt).toContain("`gh pr ready <number>`");
       // Plain debt is explicitly not a reason to escalate.
       expect(prompt).toContain("Ordinary specification debt is NOT a reason to escalate");
-      // No line of the prompt itself parses as a steering question.
-      expect(steeringQuestionsFrom(prompt)).toEqual([]);
+      // The slice id names the planning verb when the request does not.
+      expect(buildManagerPrompt({ operatorPrompt: "Do the work.", sliceId: "tessera-us3-cut" }))
+        .toContain("Steering check (this is a planning step: smithy.cut)");
     });
 
-    it("leaves code verbs on the plain receipt", () => {
-      const prompt = buildManagerPrompt({ operatorPrompt: forgeRequest, reviewId: "review-id" });
+    it("keeps the steering hold when a planning spawn has no slice", () => {
+      const prompt = buildManagerPrompt({ operatorPrompt: cutRequest, mode: "standalone" });
+      expect(prompt).toContain("Steering check (this is a planning step: smithy.cut)");
+      expect(prompt).toContain("Before you publish, check whether the change gates any slice");
+      expect(prompt).toContain("Decide the verdict (passed|unavailable|failed|steering).");
+      // The hold is the draft and the label; the questions go in the description.
+      expect(prompt).toContain("`gh pr create --draft`");
+      expect(prompt).toContain("`## Steering required`");
+      expect(prompt).toContain("gh label create march:needs-steering");
+      expect(prompt).toContain("--color fbca04 --force");
+      expect(prompt).toContain("`gh pr edit <number> --add-label march:needs-steering`");
+      expect(prompt).toContain("End with a `NEED:` line that asks the human to decide.");
+      expect(prompt).toContain("--remove-label march:needs-steering");
+      expect(prompt).toContain("Ordinary specification debt is NOT a reason to escalate");
+      // No typed report in this mode.
+      expect(prompt).not.toContain("--verdict");
+      expect(prompt).not.toContain("--question");
+      // A code verb gets no steering text in either mode.
+      expect(buildManagerPrompt({ operatorPrompt: forgeRequest, mode: "standalone" })).not.toContain("steering");
+    });
+
+    it("offers code verbs no steering verdict", () => {
+      const prompt = buildManagerPrompt({ operatorPrompt: forgeRequest });
       expect(prompt).not.toContain("Steering check");
-      expect(prompt).toContain("REVIEW <receipt ID> <passed|unavailable|failed>.");
+      expect(prompt).not.toContain("steering");
+      expect(prompt).toContain("--verdict <passed|unavailable|failed> ");
     });
 
     it("finds the planning verb from the command, else the slice id suffix", () => {
@@ -188,28 +322,6 @@ describe("spawn-handoff", () => {
       expect(planningVerbOf(forgeRequest, "x-cut")).toBeUndefined();
       expect(planningVerbOf("Do the work.", "tessera-us3-cut")).toBe("cut");
       expect(planningVerbOf("Do the work.", "tessera-us3-s1-forge")).toBeUndefined();
-    });
-
-    it("collects the steward's STEERING: lines, deduplicated", () => {
-      const output = ["noise", "  STEERING: SD-001 where do secrets live? Blocks: slice 1", "STEERING: SD-001 where do secrets live? Blocks: slice 1",
-        "STEERING:", "STEERING: SD-006 rotation owner? Blocks: slice 1"].join("\n");
-      expect(steeringQuestionsFrom(output)).toEqual([
-        "SD-001 where do secrets live? Blocks: slice 1", "SD-006 rotation owner? Blocks: slice 1",
-      ]);
-    });
-
-    it("ships the same rules in the steward-pr skill", () => {
-      const skill = fs.readFileSync(new URL("../templates/steward/skills/steward-pr/SKILL.md", import.meta.url), "utf8");
-      expect(skill).toContain("## Steering check (planning steps)");
-      expect(skill).toContain("gates any slice on");
-      expect(skill).toContain("an unresolved decision");
-      expect(skill).toContain("`STEERING:`");
-      expect(skill).toContain("`steering` receipt status");
-      expect(skill).toContain("`march:needs-steering`");
-      expect(skill).toContain("--remove-label march:needs-steering");
-      expect(skill).toContain("`gh pr ready <number>`");
-      expect(skill).toContain("Ordinary specification debt is not a reason to escalate.");
-      expect(skill).toContain("Never use it for ordinary spec debt.");
     });
   });
 
@@ -277,9 +389,9 @@ describe("spawn-handoff", () => {
     expect(fs.readFileSync(artifacts.patchPath, "utf-8")).toBe(patch);
     expect(fs.readFileSync(artifacts.spawnOutputPath, "utf-8")).toBe("spawn log");
     const writtenPrompt = fs.readFileSync(artifacts.managerPromptPath, "utf-8");
-    expect(writtenPrompt).toContain("Review the published commit");
+    expect(writtenPrompt).toContain("Use the march-steward:steward-review skill now.");
     expect(writtenPrompt).toContain(
-      `Patch input: ${artifacts.patchPath} (validated ExtractionResult.patch.patchText; already published).`,
+      `Patch input: ${artifacts.patchPath} (validated ExtractionResult.patch.patchText; already applied).`,
     );
     expect(writtenPrompt).toContain("do not use it as patch input");
     const metadata = JSON.parse(fs.readFileSync(artifacts.metadataPath, "utf-8"));

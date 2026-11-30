@@ -269,6 +269,40 @@ describe("coordinator runTick", () => {
     );
   });
 
+  it("counts the publish prompt and a failed Steward review by kind", async () => {
+    const review = (verdict: "passed" | "failed") => ({ verdict, at: "2026-05-20T00:59:00Z" });
+    const raw = {
+      slices: {
+        ok: { worker_session_id: "w1", stage: "implementing", implementing_started_at: NOW },
+        bad: { worker_session_id: "w2", stage: "implementing", implementing_started_at: NOW },
+      },
+      archived_slices: {},
+      repo: { path: "/repo" },
+    };
+    const state: LoopState = {
+      ts: NOW,
+      statePresent: true,
+      stateError: null,
+      raw,
+      slices: raw.slices,
+      archived: raw.archived_slices,
+      repoPath: "/repo",
+      workerGroup: "legate-workers",
+      sessions: [{ id: "w1", group: "legate-workers", status: "waiting" }, { id: "w2", group: "legate-workers", status: "idle" }],
+      sessionsById: new Map([["w1", { id: "w1" }], ["w2", { id: "w2" }]]),
+      workers: { waiting: 1, running: 0, idle: 1, error: 0, stopped: 0, other: 0 },
+      smithy: { ok: true, ready: [], queue: { dispatchable: 0, blocked: 0, total: 0 } },
+      perSlice: { ok: { stewardReview: review("passed") }, bad: { stewardReview: review("failed") } },
+    };
+
+    const out = await runTick(deps(state));
+
+    expect(out.results.babysit.actions.map((a) => a.action)).toEqual(["steward-publish", "steward-review-failed"]);
+    expect(out.tick.babysitActionsByKind).toMatchObject({ steward_publish: 1, steward_publish_failed: 0, steward_review_failed: 1 });
+    expect(out.tick.slicesByStage).toMatchObject({ implementing: 1, escalated: 1 });
+    expect(out.tick.escalatedByReason).toMatchObject({ steward_review_failed: 1 });
+  });
+
   it("counts steward-nudge actions separately from the babysit umbrella (#212)", async () => {
     const raw = {
       // 30min stranded in 'implementing' with no PR → babysit fires a first nudge.

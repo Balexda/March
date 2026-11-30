@@ -53,12 +53,123 @@ A `slice.dispatched` transition can carry an `attemptId` and an absolute
 for restart recovery. Legate records a successful Brood handoff through a matching
 `slice.stage.changed` transition with the attempt, spawn, branch, session, and
 worktree identifiers. Replay ignores a handoff for a superseded attempt.
+Each applied `slice.stage.changed` to `implementing` sets the slice's
+`implementingAt` to the event's time. Other stage changes leave it. A
+`slice.dispatched` that starts a new attempt (its `attemptId` differs from the
+slice's, or it carries none) and a `slice.recovery.dispatched` clear it. Legate
+restores its stranded-Steward clock from it after a restart.
 Legate appends `slice.integration.failed` with the
 `sliceId`, `attemptId` and typed failure `outcome` after Brood returns a
 durable failure or fences an attempt without an outcome. When the attempt
 matches the current dispatch, the fold stores `integrationFailure`
 and moves the slice to `escalated` with reason `hatchery_dispatch_failed`.
 The failure has a null spawn ID when no spawn was linked or reported.
+A Steward skill reports typed results with `march steward report` (see the
+[Steward contract](../steward/contract.md#march-steward-report)). Herald
+validates each, appends it and folds it onto the slice. Legate acts on the
+fold.
+
+| Route | Body | Event | Fold field |
+|-------|------|-------|------------|
+| `POST /steward-report/review` | `profile`, `sliceId`, optional `attemptId`, `verdict` (`passed`, `unavailable`, `failed` or `steering`), optional `summary` (at most 2000 characters; required for `failed`), optional `questions` (at most 10 strings of at most 600 characters; at least one for `steering`) | `slice.steward.review` | `stewardReview`: `verdict`, `summary`, `questions`, `at` |
+| `POST /steward-report/published` | `profile`, `sliceId`, optional `attemptId`, `prNumber`, `url` (`https://github.com/<owner>/<repo>/pull/<number>`, matching `prNumber`), `headSha` (40 hex characters), `headBranch`, optional `baseBranch`, optional `draft`, optional `needsSteering` (the pull request carries the `march:needs-steering` label) | `slice.steward.published` | `stewardPublished`: `prNumber`, `url`, `headSha` (lowercase), `headBranch`, `baseBranch`, `draft`, `steeringHeld`, `at` |
+
+`at` is the event's time. Both routes return 201 with the stored event. They
+return 400 for an invalid body, 404 when the profile's fold has no such slice,
+and 409 when the slice was recovered; nothing is appended in those cases.
+Neither route requires a token, like `POST /steward-report`.
+
+`attemptId` binds a result to the dispatch that launched the reporting Steward.
+It is 1 to 128 letters, digits, underscores or hyphens, read by `march steward
+report` from the session record Castra wrote at launch, and stored on the
+event. When the result carries one, the slice's fold has one, and they differ,
+both routes return 409 and append nothing: the slice was dispatched again and
+the Steward was superseded. The error says so and tells the Steward to stop. A
+result with no `attemptId` (a session record written before it was carried) is
+accepted, and so is any result for a slice whose fold has no `attemptId`. On
+replay the fold applies the same rule and ignores a superseded result.
+
+A `slice.recovery.dispatched` replaces the dispatch before the new attempt is
+recorded, and the old `attemptId` stays in the fold until the
+`slice.dispatched` that follows. Over that gap the fold marks the slice
+`awaitingDispatch`, and both routes return the same 409 for every result,
+with or without an `attemptId`: whoever reports then was launched by the
+dispatch that recovery replaced. The next `slice.dispatched`, a
+`slice.steward.attached` or a `steward.relaunched` clears the mark. The fold ignores such a result on
+replay too.
+
+`POST /steward-report/published` returns 409, and appends nothing, when the
+pull request's address is not in the profile's repository: the `origin` remote
+of the registered profile's checkout (`src/shared/github-remote.ts`, the rule
+observation uses), compared without regard to case. A pull request is its
+owner, repository and number, and discovery reads the reported number in the
+profile's repository only. The check is skipped when that repository cannot
+be resolved (an unregistered profile, or a checkout with no GitHub `origin`).
+The lookup is the route's only wait. The slice is read again after it, so a
+recovery that lands during the lookup refuses the result like any other.
+
+`POST /steward-report/published` also returns 409, and appends nothing, when
+`headBranch` is not one of the slice's own branches: the fold's `branch` for
+the slice or its `feature/` twin (`x` and `feature/x`), as pull request
+discovery matches them. The check is skipped when the fold has no branch for
+the slice.
+
+A `steering` verdict means the pull request must not merge until a human
+answers, and the hold is a draft that carries the `march:needs-steering`
+label. When the slice's `stewardReview.verdict` is `steering`,
+`POST /steward-report/published` returns 409 unless `draft` and
+`needsSteering` are both `true`. The error tells the Steward to convert the
+pull request to a draft, add the label and report again. Nothing is appended.
+An accepted report stores `steeringHeld: true`. Once the fold holds
+`stewardPublished.steeringHeld` for a pull request, later reports for that
+same pull request (the same `prNumber` and the same address, compared without
+regard to case) are accepted whatever it carries, and
+keep `steeringHeld: true`: the label alone decides the hold from then on, so a
+report after the human answered and the label came off is not refused. A
+report for any other pull request must show the hold itself. For any other
+verdict, or none, the event has no `steeringHeld`. `needsSteering` is never
+stored.
+
+A new `slice.steward.review` clears `stewardPublished.steeringHeld`, whatever
+its verdict: a new verdict is a new decision, and a hold confirmed for an
+earlier one does not cover it. After a second `steering` verdict the published
+report is refused again until the pull request is a labelled draft.
+
+`POST /events` refuses `slice.steward.review` and `slice.steward.published`
+with 403, and the error names the report route and `POST /admin/events`. The
+generic append cannot check a result against the slice, and these results
+decide what Legate does next. `POST /admin/events` accepts both under the same
+payload rules and stores the same trimmed and lowercased form. There the event
+carries `steeringHeld` itself (an optional boolean), and the route's attempt,
+branch and steering checks do not run; the fold still ignores an event whose
+`attemptId` is not the slice's. With the admin token set, an operator can
+append a corrective `slice.steward.review` through `POST /admin/events`, for
+example a `passed` verdict that releases a slice held for a failed review.
+`slice.steward.report` is still written only by `POST /steward-report`.
+
+On replay the fold ignores either event for a slice it does not hold or has
+tombstoned, so a report never creates a slice. A later result replaces the
+earlier one. A `steward.relaunched` keeps both fields, because they describe
+the work and not the session. A `slice.dispatched` that starts a new attempt
+(its `attemptId` differs from the slice's, or it carries none) and a
+`slice.recovery.dispatched` clear both; a `slice.dispatched` that repeats the
+slice's current `attemptId` keeps them.
+
+Each accepted result from a `/steward-report/*` route adds one to
+`march.herald.steward_results`, labelled `kind` (`review` or `published`),
+`outcome` (the verdict, or `published`) and `profile`, and emits a
+`herald.steward.review` or `herald.steward.published` span on the slice's
+trace. The review span is errored for a `failed` verdict. A refused result
+counts with `outcome` `refused` under its `kind` and emits an errored span of
+the same name that carries `march.steward.refusal`: `superseded_attempt` or
+`recovered_slice` (either route), `foreign_repository`, `foreign_branch` or
+`steering_not_held` (published only; the last also carries
+`march.steward.verdict` `steering`). A result refused with 400 or 404, or on
+`POST /events`, is not counted. Every series of a registered profile (each
+verdict, `published`, and `refused` under both kinds) is published at 0 on the
+first observe tick that lists the profile, so `increase()` sees its first
+result.
+
 A `slice.escalated` transition may carry a `failure` (the Hatchery launch-failure
 `{ class, retry, reason, evidence? }`, see the Hatchery contract). `POST /events`
 rejects an unknown class or retry policy and stores only the bounded evidence

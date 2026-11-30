@@ -13,6 +13,7 @@ import { deriveReadiness, GitHubCredentialChecker, type GitHubCredentialCheck } 
 import type { JobStore } from "./jobs.js";
 import { createParkedInventoryCache, PARKED_WORKTREE_STATES, type ParkedInventoryCache } from "../parked.js";
 import type { SpawnRequest } from "./types.js";
+import { INVALID_BASE_BRANCH, isGitBranchName } from "../git-branch-name.js";
 
 /** Injectable readiness probes (tests); defaults are the real local checks. */
 export interface ReadinessProbes {
@@ -54,8 +55,10 @@ export function validateSpawnRequest(
 
   const repoPath = typeof body.repoPath === "string" ? body.repoPath.trim() : "";
   if (!repoPath) return { ok: false, error: "repoPath is required." };
-  if (body.baseBranch !== undefined && (typeof body.baseBranch !== "string" || !body.baseBranch.trim())) {
-    return { ok: false, error: "baseBranch must be a non-empty branch name." };
+  // The Steward is told to open the pull request against this branch, so a name
+  // Git would refuse is rejected here instead of being left out of the prompt.
+  if (body.baseBranch !== undefined && (typeof body.baseBranch !== "string" || !isGitBranchName(body.baseBranch.trim()))) {
+    return { ok: false, error: INVALID_BASE_BRANCH };
   }
 
   if (body.attemptId !== undefined || body.stewardDeadline !== undefined) {
@@ -102,7 +105,7 @@ export function validateSpawnRequest(
       managerGroup: body.managerGroup,
       title: body.title,
       branch: body.branch,
-      baseBranch: body.baseBranch,
+      baseBranch: body.baseBranch?.trim(),
       profile: body.profile,
       taskType: body.taskType,
       taskName: body.taskName,

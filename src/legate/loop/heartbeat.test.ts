@@ -113,6 +113,17 @@ describe("runHeartbeat", () => {
     expect(kinds).toContain("recovery_dispatch");
   });
 
+  it("carries the Steward's review verdict on the babysit actions that have one", () => {
+    const babysit = emptyHandlerResult();
+    babysit.actions.push({ action: "steward-publish", sliceId: "s", sessionId: "x", verdict: "steering", detail: "d" });
+    babysit.actions.push({ action: "review-fix", sliceId: "s", sessionId: "x", pr: { number: 9 }, detail: "d" });
+    const d = deps();
+    runHeartbeat(out({ babysit }), d);
+    const [publish, fix] = d.events.filter((e) => e.kind === "babysit_action");
+    expect(publish).toMatchObject({ action: "steward-publish", slice_id: "s", verdict: "steering", pr_number: null });
+    expect(fix).not.toHaveProperty("verdict");
+  });
+
   it("emits pr_label events for owned-label actions and failures", () => {
     const prLabels = emptyHandlerResult();
     prLabels.actions.push({ action: "pr-label-added", sliceId: "s", pr: 9, detail: "march:opened" });
