@@ -13,7 +13,7 @@
 # network. Peer containers can read MARCH_STATIO_URL when it is passed to them.
 #
 # HOST-SPECIFIC CONFIG (override via env or a .env file next to this compose):
-#   MARCH_HOST_HOME       host HOME, bind-mounted at the identical path so
+#   MARCH_HOST_HOME       host HOME (default: $HOME), bind-mounted at the identical path so
 #                         repository and worktree paths resolve in the container.
 #   MARCH_HOST_UID        host uid that owns those files (run-as).
 #   MARCH_HOST_GID        host primary gid for those files (defaults to the uid).
@@ -55,7 +55,7 @@ services:
     command: ["statio", "serve", "--host", "0.0.0.0", "--port", "${MARCH_STATIO_PORT:-9689}"]
     # Run as the host user so mounted repositories are accessible.
     user: "${MARCH_HOST_UID:-1000}:${MARCH_HOST_GID:-${MARCH_HOST_UID:-1000}}"
-    working_dir: "${MARCH_STATIO_REPO_DIR:-${MARCH_HOST_HOME:-/home/jmbattista}}"
+    working_dir: "${MARCH_STATIO_REPO_DIR:-${MARCH_HOST_HOME:-${HOME}}}"
     ports:
       - "127.0.0.1:${MARCH_STATIO_PORT:-9689}:${MARCH_STATIO_PORT:-9689}" # localhost only — never public
     environment:
@@ -68,8 +68,8 @@ services:
       # Required — compose aborts if unset (the API binds 0.0.0.0 on a shared net).
       - MARCH_STATIO_TOKEN=${MARCH_STATIO_TOKEN:?MARCH_STATIO_TOKEN must be set; the API binds 0.0.0.0 on the march network}
       - MARCH_TESSERA_URL=${MARCH_TESSERA_URL:-http://tessera:${MARCH_TESSERA_PORT:-9477}}
-      - MARCH_TESSERA_CLIENT_KEY_FILE=${MARCH_STATIO_TESSERA_CLIENT_KEY_FILE:-${MARCH_HOST_HOME:-/home/jmbattista}/.march/tessera/keys/statio.key}
-      - HOME=${MARCH_HOST_HOME:-/home/jmbattista}
+      - MARCH_TESSERA_CLIENT_KEY_FILE=${MARCH_STATIO_TESSERA_CLIENT_KEY_FILE:-${MARCH_HOST_HOME:-${HOME}}/.march/tessera/keys/statio.key}
+      - HOME=${MARCH_HOST_HOME:-${HOME}}
       # Redirect gh cache, state and data writes off the read-only HOME.
       # Statio sets a fresh GH_CONFIG_DIR for each gh child.
       - GH_NO_UPDATE_NOTIFIER=1
@@ -78,7 +78,7 @@ services:
       - XDG_DATA_HOME=/tmp/gh/data
     volumes:
       # Preserve repository and linked-worktree paths at their host locations.
-      - ${MARCH_HOST_HOME:-/home/jmbattista}:${MARCH_HOST_HOME:-/home/jmbattista}:ro
+      - ${MARCH_HOST_HOME:-${HOME}}:${MARCH_HOST_HOME:-${HOME}}:ro
       # Durable service log file (also shipped to otel-lgtm via OTLP logs).
       - march-statio-logs:/march/logs
     healthcheck:

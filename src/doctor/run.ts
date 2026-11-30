@@ -7,6 +7,7 @@ import { checkDispatchHealth } from "./checks/dispatch-health.js";
 import { checkWorktreeHygiene } from "./checks/worktree-hygiene.js";
 import { checkSyncHealth } from "./checks/sync-health.js";
 import { checkTmuxOwnership } from "./checks/tmux-ownership.js";
+import { checkHatcheryReadiness } from "./checks/hatchery-readiness.js";
 
 /**
  * The consistency battery, in report order. Each check is independent and
@@ -19,6 +20,7 @@ const CHECKS: ReadonlyArray<{
 }> = [
   { id: "token-wiring", run: checkTokenWiring },
   { id: "tessera-wiring", run: checkTesseraWiring },
+  { id: "hatchery-readiness", run: checkHatcheryReadiness },
   { id: "session-consistency", run: checkSessionConsistency },
   { id: "dispatch-health", run: checkDispatchHealth },
   { id: "worktree-hygiene", run: checkWorktreeHygiene },

@@ -128,7 +128,13 @@ function hatcheryRemedy(body: Record<string, unknown>): string | null {
     return `Every recent spawn failed (${last}); see \`march logs hatchery\`.`;
   }
   if (body.castra === false) return "Hatchery cannot reach Castra: " + startRemedy("castra");
-  if (body.docker === false) return "Hatchery has no docker: check its /var/run/docker.sock mount, then recreate it (march up).";
+  if (body.docker === false) return "Hatchery cannot reach the Docker daemon: check that dockerd is running and Hatchery's /var/run/docker.sock mount, then recreate it (march up).";
+  // The dispatch backend's problems each carry their own fix (build the image, renew the login).
+  const backends = isObject(body.backends) ? body.backends : undefined;
+  const dispatch = backends && typeof body.dispatch_backend === "string" && isObject(backends[body.dispatch_backend])
+    ? backends[body.dispatch_backend] as Record<string, unknown> : undefined;
+  const problems = dispatch ? stringList(dispatch.problems) : [];
+  if (problems.length > 0) return `Hatchery cannot start ${String(body.dispatch_backend)} spawns: ${problems.join("; ")}.`;
   return "See `march logs hatchery`.";
 }
 

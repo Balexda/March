@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { CASTRA_TOKEN_ENV } from "../castra/config.js";
-import { imageExists } from "./exec.js";
+import { DOCKER_INSPECT_TIMEOUT_MS, imageExists } from "./exec.js";
 import {
   MARCH_SERVICES,
   containerName,
@@ -46,6 +46,8 @@ export interface ServiceStatus {
   readonly readiness?: "ok" | "degraded" | "down";
   /** Present only for services with a locally-built image. */
   readonly imagePresent?: boolean;
+  /** The build stamp the service's health endpoint reported, when it has one. */
+  readonly build?: ServiceBuild;
   /** True when this service is up, reachable, and correctly token-wired. */
   readonly healthy: boolean;
   /**
@@ -54,6 +56,22 @@ export interface ServiceStatus {
    * status is built.
    */
   issues: string[];
+}
+
+/** The parts of a service's `/healthz` build stamp `status`/`upgrade` print. */
+export interface ServiceBuild {
+  readonly version: string | null;
+  readonly commit: string | null;
+  readonly built_at: string | null;
+}
+
+/** Read a `build` stamp off a health body; undefined when it has none. */
+export function buildFromBody(body: unknown): ServiceBuild | undefined {
+  const build = body && typeof body === "object" ? (body as { build?: unknown }).build : undefined;
+  if (!build || typeof build !== "object") return undefined;
+  const b = build as Record<string, unknown>;
+  const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+  return { version: str(b.version), commit: str(b.commit), built_at: str(b.built_at) };
 }
 
 export interface StackStatus {
@@ -86,6 +104,8 @@ export interface StatusOptions {
   readonly readToken?: () => string | null;
   /** Per-probe HTTP timeout in ms (default 3000). */
   readonly timeoutMs?: number;
+  /** Bound on each default `docker inspect` / `docker image inspect` (default {@link DOCKER_INSPECT_TIMEOUT_MS}). */
+  readonly dockerTimeoutMs?: number;
   /** Base env (defaults to `process.env`). */
   readonly env?: NodeJS.ProcessEnv;
 }
@@ -128,13 +148,14 @@ export function resolveServicePort(
 }
 
 /** Default container-state probe via `docker inspect`. */
-export function dockerContainerState(name: string): ContainerState {
+export function dockerContainerState(name: string, timeoutMs: number = DOCKER_INSPECT_TIMEOUT_MS): ContainerState {
   let out: string;
   try {
     out = execFileSync(
       "docker",
       ["inspect", "-f", "{{.State.Status}}", name],
-      { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] },
+      // Bounded: a hung daemon reads as "unknown" instead of blocking the command.
+      { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs, killSignal: "SIGKILL" },
     ).trim();
   } catch (err) {
     const stderr = ((err as { stderr?: Buffer | string }).stderr ?? "")
@@ -317,6 +338,8 @@ async function statusForService(
     }
   }
 
+  const build = reachable === "ok" ? buildFromBody(health.body) : undefined;
+
   const healthy =
     readiness !== "down" &&
     container === "running" &&
@@ -333,6 +356,7 @@ async function statusForService(
     token,
     ...(readiness !== undefined ? { readiness } : {}),
     ...(imagePresent !== undefined ? { imagePresent } : {}),
+    ...(build ? { build } : {}),
     healthy,
     issues,
   };
@@ -343,8 +367,9 @@ export async function stackStatus(
   opts: StatusOptions = {},
 ): Promise<StackStatus> {
   const env = opts.env ?? process.env;
-  const containerState = opts.containerState ?? dockerContainerState;
-  const imagePresent = opts.imagePresent ?? imageExists;
+  const dockerTimeoutMs = opts.dockerTimeoutMs ?? DOCKER_INSPECT_TIMEOUT_MS;
+  const containerState = opts.containerState ?? ((name: string) => dockerContainerState(name, dockerTimeoutMs));
+  const imagePresent = opts.imagePresent ?? ((image: string) => imageExists(image, dockerTimeoutMs));
   const timeoutMs = opts.timeoutMs ?? 3000;
   const probeHttp =
     opts.probeHttp ?? ((url, token) => fetchProbe(url, token, timeoutMs));

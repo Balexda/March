@@ -5,7 +5,10 @@
 Statio serves repository metadata, PR lists and details, and unresolved review
 threads through its read-only HTTP gateway. See the
 [Statio HTTP and client contracts](../../../specs/2026-05-26-006-statio-forge-gateway/statio-forge-gateway.contracts.md)
-for routes, response shapes, and bearer authentication.
+for routes, response shapes, and bearer authentication. `GET /healthz` answers
+`200 {"status":"ok","build":{…}}`, where `build` is the shared service build
+stamp (`service: "statio"`, `version`, `describe`, `commit`, `built_at`,
+`started_at`; see the Hatchery contract).
 
 <!-- BEGIN AUTOGEN -->
 <!-- END AUTOGEN -->

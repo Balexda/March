@@ -1,6 +1,8 @@
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { isFinderAvailable, isOnPath } from "../../shared/deps.js";
+import { DockerDaemonProbe, dockerDaemonReason, type DockerProbeResult } from "../../shared/docker-daemon.js";
+import { buildInfo } from "../../shared/build-info.js";
 import {
   outcomeFromStatus,
   recordBroodRequest,
@@ -69,6 +71,8 @@ export interface RoutesOptions {
   readonly logReader?: LogReaderDeps;
   /** Environment the admin gate reads its bearer token from (defaults to process.env). */
   readonly env?: NodeJS.ProcessEnv;
+  /** Override the Docker daemon probe `/readyz` uses (tests). Defaults to the shared cached `docker version` probe. */
+  readonly dockerProbe?: () => Promise<DockerProbeResult>;
 }
 
 /** Env var gating the break-glass `POST /admin/sweep` endpoint (#304). */
@@ -350,19 +354,28 @@ export async function registerRoutes(
     if (entry) request.log[entry.level](entry.fields, entry.msg);
   });
 
-  app.get("/healthz", async () => ({ status: "ok" }));
+  app.get("/healthz", async () => ({ status: "ok", build: buildInfo("brood") }));
   registerIntegrationRoutes(app, store.integration);
 
+  // The same daemon check Hatchery's /readyz runs: Brood removes containers, so
+  // a docker binary on PATH is not enough — the daemon has to answer.
+  const dockerDaemon = new DockerDaemonProbe({ env });
+  const probeDocker = opts.dockerProbe ?? (() => dockerDaemon.check());
   app.get("/readyz", async (_request, reply) => {
-    const finder = isFinderAvailable();
-    const docker = finder && isOnPath("docker");
-    const git = finder && isOnPath("git");
+    const git = isFinderAvailable() && isOnPath("git");
     // Brood needs docker + git locally to reclaim artifacts; steward teardown is
     // delegated to Castra over HTTP (probed best-effort, not gating readiness).
-    const castra = await createCastraClientFromEnv().reachable();
+    const [probe, castra] = await Promise.all([
+      probeDocker().catch((): DockerProbeResult => ({ daemon: { ok: false, server_version: null, error: "error" }, images: null })),
+      createCastraClientFromEnv().reachable().catch(() => false),
+    ]);
+    const docker = probe.daemon.ok;
+    const reasons: string[] = [];
+    if (!docker) reasons.push(`${dockerDaemonReason(probe.daemon.error)}, so spawn containers cannot be removed`);
+    if (!git) reasons.push("git is not installed in this container, so worktrees and branches cannot be removed");
     const ready = docker && git;
     reply.code(ready ? 200 : 503);
-    return { ready, docker, git, castra };
+    return { ready, state: ready ? "ok" : "down", docker, daemon: probe.daemon, git, castra, reasons };
   });
 
   app.post("/sessions", async (request, reply) => {

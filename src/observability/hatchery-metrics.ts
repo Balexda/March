@@ -103,7 +103,8 @@ function hatcheryInstruments(meter: Meter): HatcheryInstruments {
     // `march_hatchery_spawn_consecutive_failures`.
     meter
       .createObservableGauge("march.hatchery.ready", {
-        description: "1 when the readiness check passes (check=docker|castra|github), else 0",
+        description:
+          "1 when the readiness check passes, else 0 (check=docker|castra|github; check=spawn_image|agent_credential carry backend)",
       })
       .addCallback((result) => {
         const sample = sampleReadiness();
@@ -111,6 +112,11 @@ function hatcheryInstruments(meter: Meter): HatcheryInstruments {
         for (const check of ["docker", "castra", "github"] as const) {
           const v = sample.checks[check];
           if (v !== undefined) result.observe(v ? 1 : 0, { check });
+        }
+        // Per backend (a fixed set of two), never per image tag.
+        for (const [backend, b] of Object.entries(sample.backends ?? {})) {
+          if (b.spawnImage !== undefined) result.observe(b.spawnImage ? 1 : 0, { check: "spawn_image", backend });
+          result.observe(b.agentCredential ? 1 : 0, { check: "agent_credential", backend });
         }
       });
     meter
@@ -149,6 +155,8 @@ function hatcheryInstruments(meter: Meter): HatcheryInstruments {
  *  (e.g. castra before the first `/readyz`) and is not emitted. */
 export interface HatcheryReadinessSample {
   readonly checks: { readonly docker?: boolean; readonly castra?: boolean; readonly github?: boolean };
+  /** Per-backend presence checks; `spawnImage` is omitted while the daemon cannot be asked. */
+  readonly backends?: Readonly<Record<string, { readonly spawnImage?: boolean; readonly agentCredential: boolean }>>;
   readonly consecutiveFailures: number;
 }
 

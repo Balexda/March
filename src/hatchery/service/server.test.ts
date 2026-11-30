@@ -37,6 +37,6 @@ describe("server lifecycle", () => {
 
     const res = await fetch(`${address}/healthz`);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ status: "ok" });
+    expect(await res.json()).toMatchObject({ status: "ok", build: { service: "hatchery" } });
   });
 });
