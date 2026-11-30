@@ -241,6 +241,7 @@ describe("stackUpgrade — waits for the stack to be ready", () => {
       ...recreate, service: "hatchery", run: () => { throw new Error("no such image"); }, wait: { status, ...c },
     });
     expect(result.wait!.services).toEqual([]);
+    expect(status).not.toHaveBeenCalled();
     expect(upgradeSucceeded(result)).toBe(false);
   });
 });

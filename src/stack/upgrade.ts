@@ -220,6 +220,8 @@ async function waitForReady(
   opts: UpgradeWaitOptions,
 ): Promise<UpgradeWaitResult> {
   const timeoutMs = Math.max(0, opts.timeoutMs ?? UPGRADE_WAIT_TIMEOUT_MS);
+  // Nothing was recreated (every recreate failed): there is nothing to wait for.
+  if (names.length === 0) return { waitedMs: 0, timeoutMs, services: [] };
   const intervalMs = opts.intervalMs ?? UPGRADE_WAIT_INTERVAL_MS;
   const now = opts.now ?? Date.now;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
