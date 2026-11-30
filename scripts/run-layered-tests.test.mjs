@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -480,13 +480,39 @@ ${body}
     return root;
   }
 
+  // Runs the layer runner (node -> npm -> vitest) in its own process group
+  // with a deadline: on expiry the whole group is killed and the test fails
+  // with a timeout instead of waiting forever.
+  const RUNNER_DEADLINE_MS = 45_000;
   function runL1(root, env) {
     const childEnv = { ...process.env, ...env };
     delete childEnv.GITHUB_STEP_SUMMARY;
-    return spawnSync("node", [runnerPath, "l1"], {
-      cwd: root,
-      encoding: "utf8",
-      env: childEnv,
+    return new Promise((resolve, reject) => {
+      const child = spawn("node", [runnerPath, "l1"], {
+        cwd: root,
+        env: childEnv,
+        detached: process.platform !== "win32",
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (chunk) => (stdout += chunk));
+      child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+      const timer = setTimeout(() => {
+        try {
+          process.kill(process.platform === "win32" ? child.pid : -child.pid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+        reject(new Error(`layer runner exceeded ${RUNNER_DEADLINE_MS} ms\n${stdout}${stderr}`));
+      }, RUNNER_DEADLINE_MS);
+      child.on("error", (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.on("close", (status) => {
+        clearTimeout(timer);
+        resolve({ status, stdout, stderr });
+      });
     });
   }
 
@@ -494,8 +520,8 @@ ${body}
   it("would run", () => {});
 });`;
 
-  it("reports a whole-file skip and passes when skips are allowed", () => {
-    const result = runL1(repoWithVitestFixture(wholeFileSkip), {
+  it("reports a whole-file skip and passes when skips are allowed", async () => {
+    const result = await runL1(repoWithVitestFixture(wholeFileSkip), {
       MARCH_TEST_FORBID_SKIPPED_FILES: "",
     });
 
@@ -504,8 +530,8 @@ ${body}
     expect(result.stdout).toContain("test:l1:   src/l1.test.ts (1 skipped)");
   }, 60_000);
 
-  it("fails a whole-file skip when MARCH_TEST_FORBID_SKIPPED_FILES is set", () => {
-    const result = runL1(repoWithVitestFixture(wholeFileSkip), {
+  it("fails a whole-file skip when MARCH_TEST_FORBID_SKIPPED_FILES is set", async () => {
+    const result = await runL1(repoWithVitestFixture(wholeFileSkip), {
       MARCH_TEST_FORBID_SKIPPED_FILES: "1",
     });
 
@@ -515,8 +541,8 @@ ${body}
     );
   }, 60_000);
 
-  it("allows a partly skipped file when MARCH_TEST_FORBID_SKIPPED_FILES is set", () => {
-    const result = runL1(
+  it("allows a partly skipped file when MARCH_TEST_FORBID_SKIPPED_FILES is set", async () => {
+    const result = await runL1(
       repoWithVitestFixture(`describe("partly", () => {
   it("runs", () => {});
   it.skip("skips", () => {});
