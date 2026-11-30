@@ -7,6 +7,14 @@ import type { IntegrationAttemptState } from "../../brood/service/types.js";
 import { OPERATOR_REQUEST_TYPES, registerRoutes, validateEvent, type ObserveStatus, type RoutesOptions } from "./routes.js";
 import { sqliteAvailable } from "./sqlite.js";
 import { EventStore } from "./store.js";
+import { startHeraldSpan } from "../../observability/herald-trace.js";
+
+// Pass-through spy: the routes keep the real (no-op when telemetry is off)
+// span helper, and a test can read which spans a request asked for.
+vi.mock("../../observability/herald-trace.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../observability/herald-trace.js")>();
+  return { ...actual, startHeraldSpan: vi.fn(actual.startHeraldSpan) };
+});
 
 const stewardDeadline = "2026-11-27T12:00:00.000Z";
 const integrationFailure = {
@@ -21,14 +29,58 @@ async function buildApp(
   getObserveStatus?: () => ObserveStatus,
   env?: NodeJS.ProcessEnv,
   brood?: RoutesOptions["brood"],
+  profileRepository?: RoutesOptions["profileRepository"],
 ): Promise<{ app: FastifyInstance; store: EventStore }> {
   const store = new EventStore({ dbPath: ":memory:" });
   const app = Fastify();
-  await registerRoutes(app, { store, getObserveStatus, env, brood });
+  await registerRoutes(app, { store, getObserveStatus, env, brood, profileRepository });
   return { app, store };
 }
 
 describe("validateEvent", () => {
+  it("holds the typed Steward results to the report routes' rules and stores them normalized", () => {
+    const review = validateEvent({
+      type: "slice.steward.review", sliceId: "s1", verdict: "steering", summary: "  Gated.  ", questions: [" A or B? "],
+    });
+    expect(review.ok && review.input).toMatchObject({
+      type: "slice.steward.review", source: "legate", verdict: "steering", summary: "Gated.", questions: ["A or B?"],
+    });
+    const blank = validateEvent({ type: "slice.steward.review", sliceId: "s1", verdict: "passed", summary: "   " });
+    expect(blank.ok && blank.input).not.toHaveProperty("summary");
+    expect(validateEvent({ type: "slice.steward.review", sliceId: "s1", verdict: "approved" })).toMatchObject({
+      ok: false, error: expect.stringContaining('event "slice.steward.review": A review result requires verdict'),
+    });
+    expect(validateEvent({ type: "slice.steward.review", sliceId: "s1", verdict: "steering" }).ok).toBe(false);
+    expect(validateEvent({ type: "slice.steward.review", sliceId: "s1", verdict: "failed" }).ok).toBe(false);
+    expect(validateEvent({ type: "slice.steward.review", verdict: "passed" }).ok).toBe(false);
+
+    const pull = {
+      type: "slice.steward.published", sliceId: "s1", prNumber: 12, url: "https://github.com/acme/widgets/pull/12",
+      headSha: "C".repeat(40), headBranch: "smithy/forge/s1",
+    };
+    const published = validateEvent({ ...pull, draft: true, steeringHeld: true });
+    expect(published.ok && published.input).toMatchObject({ headSha: "c".repeat(40), draft: true, steeringHeld: true });
+    expect(validateEvent({ ...pull, prNumber: 13 }).ok).toBe(false);
+    expect(validateEvent({ ...pull, headSha: "abc" }).ok).toBe(false);
+    expect(validateEvent({ ...pull, headBranch: "two words" }).ok).toBe(false);
+    expect(validateEvent({ ...pull, steeringHeld: "yes" })).toMatchObject({
+      ok: false, error: 'event "slice.steward.published": steeringHeld must be a boolean.',
+    });
+
+    // The dispatch attempt rides on both, and a malformed one is not stored.
+    const bound = validateEvent({ type: "slice.steward.review", sliceId: "s1", verdict: "passed", attemptId: "attempt-1" });
+    expect(bound.ok && bound.input).toMatchObject({ attemptId: "attempt-1" });
+    const boundPull = validateEvent({ ...pull, attemptId: "attempt-1" });
+    expect(boundPull.ok && boundPull.input).toMatchObject({ attemptId: "attempt-1" });
+    expect(review.ok && review.input).not.toHaveProperty("attemptId");
+    for (const attemptId of ["", "two words", "a".repeat(129), 7, null]) {
+      expect(validateEvent({ type: "slice.steward.review", sliceId: "s1", verdict: "passed", attemptId })).toMatchObject({
+        ok: false, error: 'event "slice.steward.review": attemptId must be 1 to 128 letters, digits, underscores or hyphens.',
+      });
+      expect(validateEvent({ ...pull, attemptId }).ok).toBe(false);
+    }
+  });
+
   it("accepts a slice.escalated launch-failure class and stores only its bounded copy (step 2)", () => {
     const body = {
       type: "slice.escalated", sliceId: "s1", reason: "hatchery_dispatch_failed",
@@ -298,6 +350,365 @@ describe.skipIf(!sqliteAvailable)("herald routes", () => {
     expect(badStatus.statusCode).toBe(400);
   });
 
+  describe("typed steward results", () => {
+    const head = "c".repeat(40);
+    const published = {
+      profile: "march", sliceId: "s1", prNumber: 12, url: "https://github.com/acme/widgets/pull/12",
+      headSha: head.toUpperCase(), headBranch: "smithy/forge/s1", baseBranch: "main", draft: false,
+    };
+
+    async function appWithSlice(profileRepository?: RoutesOptions["profileRepository"]) {
+      const built = await buildApp(undefined, undefined, undefined, profileRepository);
+      close = async () => { await built.app.close(); built.store.close(); };
+      built.store.append({ type: "slice.dispatched", source: "legate", profile: "march", sliceId: "s1", jobId: "job-1" } as any);
+      const post = (url: string, payload: unknown) => built.app.inject({ method: "POST", url, payload: payload as any });
+      return { ...built, post };
+    }
+
+    it("POST /steward-report/review records the verdict on the slice", async () => {
+      const { post, store } = await appWithSlice();
+      const res = await post("/steward-report/review", {
+        profile: "march", sliceId: "s1", verdict: "steering", summary: "  Gated on SD-001.  ", questions: [" A or B? "],
+      });
+      expect(res.statusCode).toBe(201);
+      expect(res.json()).toMatchObject({
+        type: "slice.steward.review", profile: "march", sliceId: "s1", verdict: "steering",
+        summary: "Gated on SD-001.", questions: ["A or B?"],
+      });
+      expect(store.projectionFor("march").slices.s1.stewardReview).toMatchObject({ verdict: "steering", questions: ["A or B?"] });
+    });
+
+    it("POST /steward-report/published records the pull request on the slice", async () => {
+      const { post, store } = await appWithSlice();
+      const res = await post("/steward-report/published", published);
+      expect(res.statusCode).toBe(201);
+      expect(res.json()).toMatchObject({ type: "slice.steward.published", prNumber: 12, headSha: head, draft: false });
+      expect(store.projectionFor("march").slices.s1.stewardPublished).toMatchObject({
+        prNumber: 12, url: published.url, headSha: head, headBranch: "smithy/forge/s1", baseBranch: "main",
+      });
+    });
+
+    it("refuses a result it cannot place, and records nothing", async () => {
+      const { post, store } = await appWithSlice();
+      const before = store.lastSeq();
+      const review = { profile: "march", sliceId: "s1", verdict: "passed" };
+      expect((await post("/steward-report/review", { ...review, sliceId: "" })).statusCode).toBe(400);
+      expect((await post("/steward-report/review", { ...review, sliceId: "nope" })).statusCode).toBe(404);
+      expect((await post("/steward-report/review", { ...review, profile: "other" })).statusCode).toBe(404);
+      expect((await post("/steward-report/review", { ...review, sliceId: "constructor" })).statusCode).toBe(404);
+      expect((await post("/steward-report/published", { ...published, sliceId: "nope" })).statusCode).toBe(404);
+      expect(store.lastSeq()).toBe(before);
+
+      store.append({ type: "slice.recovery.requested", source: "legate", profile: "march", sliceId: "s1", rung: 3 } as any);
+      vi.mocked(startHeraldSpan).mockClear();
+      expect((await post("/steward-report/review", review)).statusCode).toBe(409);
+      expect((await post("/steward-report/published", published)).statusCode).toBe(409);
+      // Each refusal is a leg of the slice's trace, with a bounded reason.
+      const refusals = vi.mocked(startHeraldSpan).mock.calls.map(([span]) => span).filter((span) => span.name.startsWith("herald.steward."));
+      expect(refusals).toEqual([
+        { name: "herald.steward.review", dispatchKey: "s1", attributes: { "march.steward.refusal": "recovered_slice" } },
+        { name: "herald.steward.published", dispatchKey: "s1", attributes: { "march.steward.refusal": "recovered_slice" } },
+      ]);
+    });
+
+    it.each([
+      ["an unknown verdict", { verdict: "approved" }],
+      ["a steering verdict without a question", { verdict: "steering" }],
+      ["a failed verdict without a summary", { verdict: "failed", summary: "   " }],
+      ["a summary over the limit", { verdict: "passed", summary: "x".repeat(2001) }],
+      ["a question that is not text", { verdict: "steering", questions: [7] }],
+      ["an empty question", { verdict: "steering", questions: [" "] }],
+      ["too many questions", { verdict: "steering", questions: Array.from({ length: 11 }, (_, i) => `q${i}`) }],
+      ["a question over the limit", { verdict: "steering", questions: ["q".repeat(601)] }],
+    ])("POST /steward-report/review rejects %s", async (_name, fields) => {
+      const { post, store } = await appWithSlice();
+      const before = store.lastSeq();
+      const res = await post("/steward-report/review", { profile: "march", sliceId: "s1", ...fields });
+      expect(res.statusCode).toBe(400);
+      expect(store.lastSeq()).toBe(before);
+    });
+
+    it.each([
+      ["a missing number", { prNumber: undefined }],
+      ["a number the address does not carry", { prNumber: 13 }],
+      ["an address that is not a pull request", { url: "https://github.com/acme/widgets/issues/12" }],
+      ["an address on another host", { url: "https://example.com/acme/widgets/pull/12" }],
+      ["a short head commit", { headSha: "abc123" }],
+      ["a head branch with a space", { headBranch: "smithy forge" }],
+      ["an empty base branch", { baseBranch: "" }],
+      ["a draft flag that is not a boolean", { draft: "yes" }],
+      ["a steering-label flag that is not a boolean", { needsSteering: "yes" }],
+    ])("POST /steward-report/published rejects %s", async (_name, fields) => {
+      const { post, store } = await appWithSlice();
+      const before = store.lastSeq();
+      const res = await post("/steward-report/published", { ...published, ...fields });
+      expect(res.statusCode).toBe(400);
+      expect(store.lastSeq()).toBe(before);
+    });
+
+    const steering = { profile: "march", sliceId: "s1", verdict: "steering", questions: ["A or B?"] };
+
+    it.each([
+      ["not a draft", { draft: false, needsSteering: true }],
+      ["a draft without the label", { draft: true, needsSteering: false }],
+      ["a draft whose label state was not sent", { draft: true }],
+      ["neither a draft nor labelled", {}],
+    ])("refuses a steering verdict's pull request that is %s", async (_name, fields) => {
+      const { post, store } = await appWithSlice();
+      expect((await post("/steward-report/review", steering)).statusCode).toBe(201);
+      const before = store.lastSeq();
+      const res = await post("/steward-report/published", { ...published, ...fields });
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error).toBe(
+        "The review verdict for this slice is steering, so pull request #12 must be a draft that carries the " +
+        "march:needs-steering label before it is reported. Convert it with `gh pr ready 12 --undo`, add the label with " +
+        "`gh pr edit 12 --add-label march:needs-steering`, then run `march steward report published` again.",
+      );
+      expect(store.lastSeq()).toBe(before);
+      expect(store.projectionFor("march").slices.s1.stewardPublished).toBeUndefined();
+    });
+
+    it("records the hold for a labelled draft, then lets the label alone decide", async () => {
+      const { post, store } = await appWithSlice();
+      await post("/steward-report/review", steering);
+      const held = await post("/steward-report/published", { ...published, draft: true, needsSteering: true, steeringHeld: false });
+      expect(held.statusCode).toBe(201);
+      expect(held.json()).toMatchObject({ type: "slice.steward.published", draft: true, steeringHeld: true });
+      expect(held.json()).not.toHaveProperty("needsSteering");
+      expect(store.projectionFor("march").slices.s1.stewardPublished?.steeringHeld).toBe(true);
+
+      // The human answered: the label is off and the pull request is ready.
+      const released = await post("/steward-report/published", { ...published, draft: false, needsSteering: false });
+      expect(released.statusCode).toBe(201);
+      expect(store.projectionFor("march").slices.s1.stewardPublished).toMatchObject({ draft: false, steeringHeld: true });
+    });
+
+    it("records no hold for any other verdict, whatever the pull request carries", async () => {
+      const { post, store } = await appWithSlice();
+      const labelled = { ...published, draft: true, needsSteering: true, steeringHeld: true };
+      const unreviewed = await post("/steward-report/published", labelled);
+      expect(unreviewed.statusCode).toBe(201);
+      expect(unreviewed.json()).not.toHaveProperty("steeringHeld");
+      await post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed" });
+      expect((await post("/steward-report/published", published)).statusCode).toBe(201);
+      expect(store.projectionFor("march").slices.s1.stewardPublished).not.toHaveProperty("steeringHeld");
+    });
+
+    it("POST /events refuses both results and names the paths that take them", async () => {
+      const { post, store } = await appWithSlice();
+      await post("/steward-report/review", steering);
+      const before = store.lastSeq();
+      const review = await post("/events", { type: "slice.steward.review", profile: "march", sliceId: "s1", verdict: "passed", summary: " ok " });
+      expect(review.statusCode).toBe(403);
+      expect(review.json().error).toBe(
+        'event "slice.steward.review" is not accepted on POST /events. A Steward reports it with POST /steward-report/review; ' +
+        "an operator correction goes through POST /admin/events.",
+      );
+      // The generic path would otherwise confirm a steering hold no pull request carries.
+      const pull = await post("/events", { type: "slice.steward.published", ...published, steeringHeld: true });
+      expect(pull.statusCode).toBe(403);
+      expect(pull.json().error).toContain("POST /steward-report/published");
+      // Refused whatever else the body holds, valid or not.
+      expect((await post("/events", { type: "slice.steward.review", profile: "march", verdict: "approved" })).statusCode).toBe(403);
+      expect(store.lastSeq()).toBe(before);
+      expect(store.projectionFor("march").slices.s1.stewardReview?.verdict).toBe("steering");
+      expect(store.projectionFor("march").slices.s1.stewardPublished).toBeUndefined();
+    });
+
+    describe("bound to the dispatch attempt", () => {
+      async function appWithAttempt(attemptId = "attempt-2") {
+        const built = await appWithSlice();
+        built.store.append({
+          type: "slice.dispatched", source: "legate", profile: "march", sliceId: "s1", jobId: attemptId, attemptId, stewardDeadline,
+        } as any);
+        return built;
+      }
+      const superseded =
+        'This Steward\'s dispatch was superseded: slice "s1" is on a newer dispatch with its own Steward. Nothing was recorded. ' +
+        "Stop work in this checkout and end your reply with a plain statement that the dispatch was superseded, not with a NEED: line.";
+
+      it("records a result for the current attempt and keeps the attempt on the event", async () => {
+        const { post, store } = await appWithAttempt();
+        const review = await post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed", attemptId: "attempt-2" });
+        expect(review.statusCode).toBe(201);
+        expect(review.json()).toMatchObject({ type: "slice.steward.review", attemptId: "attempt-2" });
+        const pull = await post("/steward-report/published", { ...published, attemptId: "attempt-2" });
+        expect(pull.statusCode).toBe(201);
+        expect(pull.json()).toMatchObject({ type: "slice.steward.published", attemptId: "attempt-2" });
+        expect(store.projectionFor("march").slices.s1).toMatchObject({
+          stewardReview: { verdict: "passed" }, stewardPublished: { prNumber: 12 },
+        });
+      });
+
+      it("refuses every result between a recovery dispatch and the dispatch that follows it", async () => {
+        const { post, store } = await appWithAttempt("attempt-1");
+        expect((await post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed", attemptId: "attempt-1" })).statusCode).toBe(201);
+        // Recovery replaces the dispatch. Its new attempt is not recorded yet,
+        // so the old Steward's id still matches the slice's.
+        store.append({ type: "slice.recovery.dispatched", source: "legate", profile: "march", sliceId: "s1" } as any);
+        expect(store.projectionFor("march").slices.s1.stewardReview).toBeUndefined();
+        const before = store.lastSeq();
+        for (const attemptId of ["attempt-1", undefined]) {
+          const review = await post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed", attemptId });
+          expect(review.statusCode).toBe(409);
+          expect(review.json().error).toBe(superseded);
+          expect((await post("/steward-report/published", { ...published, attemptId })).statusCode).toBe(409);
+        }
+        expect(store.lastSeq()).toBe(before);
+        expect(store.projectionFor("march").slices.s1.stewardReview).toBeUndefined();
+
+        // The new dispatch is recorded: its Steward reports, the old one is still refused.
+        store.append({
+          type: "slice.dispatched", source: "legate", profile: "march", sliceId: "s1", jobId: "attempt-2", attemptId: "attempt-2", stewardDeadline,
+        } as any);
+        expect((await post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed", attemptId: "attempt-1" })).statusCode).toBe(409);
+        expect((await post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed", attemptId: "attempt-2" })).statusCode).toBe(201);
+      });
+
+      it("refuses a result from a superseded attempt, and records nothing", async () => {
+        const { post, store } = await appWithAttempt();
+        const before = store.lastSeq();
+        const review = await post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed", attemptId: "attempt-1" });
+        expect(review.statusCode).toBe(409);
+        expect(review.json().error).toBe(superseded);
+        const pull = await post("/steward-report/published", { ...published, attemptId: "attempt-1" });
+        expect(pull.statusCode).toBe(409);
+        expect(pull.json().error).toBe(superseded);
+        expect(store.lastSeq()).toBe(before);
+        expect(store.projectionFor("march").slices.s1.stewardReview).toBeUndefined();
+        expect(store.projectionFor("march").slices.s1.stewardPublished).toBeUndefined();
+      });
+
+      it("accepts a result that names no attempt, and any attempt for a slice dispatched without one", async () => {
+        const tracked = await appWithAttempt();
+        expect((await tracked.post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed" })).statusCode).toBe(201);
+        expect((await tracked.post("/steward-report/published", published)).statusCode).toBe(201);
+        await close?.();
+        const untracked = await appWithSlice();
+        const review = { profile: "march", sliceId: "s1", verdict: "passed", attemptId: "attempt-9" };
+        expect((await untracked.post("/steward-report/review", review)).statusCode).toBe(201);
+        expect((await untracked.post("/steward-report/published", { ...published, attemptId: "attempt-9" })).statusCode).toBe(201);
+      });
+
+      it.each([["an empty one", ""], ["one with a space", "two words"], ["one that is not text", 7]])(
+        "rejects a malformed attempt id: %s", async (_name, attemptId) => {
+          const { post, store } = await appWithAttempt();
+          const before = store.lastSeq();
+          expect((await post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed", attemptId })).statusCode).toBe(400);
+          expect((await post("/steward-report/published", { ...published, attemptId })).statusCode).toBe(400);
+          expect(store.lastSeq()).toBe(before);
+        });
+    });
+
+    it("exempts only the pull request whose hold was recorded, not a second one", async () => {
+      const { post, store } = await appWithSlice();
+      await post("/steward-report/review", steering);
+      expect((await post("/steward-report/published", { ...published, draft: true, needsSteering: true })).statusCode).toBe(201);
+
+      // A different pull request for the same slice, ready and unlabelled.
+      const other = { ...published, prNumber: 13, url: "https://github.com/acme/widgets/pull/13" };
+      const before = store.lastSeq();
+      const refused = await post("/steward-report/published", other);
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json().error).toContain("pull request #13 must be a draft that carries the march:needs-steering label");
+      expect(store.lastSeq()).toBe(before);
+      expect(store.projectionFor("march").slices.s1.stewardPublished).toMatchObject({ prNumber: 12, steeringHeld: true });
+
+      // The original one is still exempt after its label came off.
+      expect((await post("/steward-report/published", { ...published, draft: false, needsSteering: false })).statusCode).toBe(201);
+      // The second one is accepted once it shows the hold itself.
+      const held = await post("/steward-report/published", { ...other, draft: true, needsSteering: true });
+      expect(held.statusCode).toBe(201);
+      expect(store.projectionFor("march").slices.s1.stewardPublished).toMatchObject({ prNumber: 13, steeringHeld: true });
+    });
+
+    it("does not lend a recorded hold to the same number in another repository", async () => {
+      const { post, store } = await appWithSlice();
+      await post("/steward-report/review", steering);
+      expect((await post("/steward-report/published", { ...published, draft: true, needsSteering: true })).statusCode).toBe(201);
+
+      // Same number, same head branch, another repository: not the held pull request.
+      const elsewhere = { ...published, url: "https://github.com/other/widgets/pull/12" };
+      const before = store.lastSeq();
+      const refused = await post("/steward-report/published", elsewhere);
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json().error).toContain("must be a draft that carries the march:needs-steering label");
+      expect(store.lastSeq()).toBe(before);
+      expect(store.projectionFor("march").slices.s1.stewardPublished).toMatchObject({ url: published.url, steeringHeld: true });
+
+      // The held one is still exempt after its label came off; GitHub addresses ignore case.
+      const released = await post("/steward-report/published", {
+        ...published, url: "https://github.com/Acme/Widgets/pull/12", draft: false, needsSteering: false,
+      });
+      expect(released.statusCode).toBe(201);
+    });
+
+    it("refuses a pull request outside the profile's repository", async () => {
+      const repositories: Record<string, string | null> = { march: "Acme/Widgets" };
+      const { post, store } = await appWithSlice(async (profile) => repositories[profile] ?? null);
+      const before = store.lastSeq();
+      const res = await post("/steward-report/published", { ...published, url: "https://github.com/other/widgets/pull/12" });
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error).toBe(
+        'Pull request https://github.com/other/widgets/pull/12 is not in Acme/Widgets, the repository profile "march" works in. ' +
+        "Nothing was recorded. Report the pull request opened in this checkout's origin repository.",
+      );
+      expect(store.lastSeq()).toBe(before);
+      // The profile's own repository is accepted whatever its case.
+      expect((await post("/steward-report/published", published)).statusCode).toBe(201);
+      // A profile whose repository cannot be resolved is not checked.
+      repositories.march = null;
+      expect((await post("/steward-report/published", { ...published, url: "https://github.com/other/widgets/pull/12" })).statusCode).toBe(201);
+    });
+
+    it("checks the slice as it is after the repository lookup, not as it was before", async () => {
+      // A recovery replaces the dispatch while the lookup is pending.
+      let during: (() => void) | undefined;
+      const { post, store } = await appWithSlice(async () => { during?.(); return "acme/widgets"; });
+      during = () => store.append({ type: "slice.recovery.dispatched", source: "legate", profile: "march", sliceId: "s1" } as any);
+      const res = await post("/steward-report/published", published);
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error).toContain("This Steward's dispatch was superseded");
+      expect(store.readAfter(0, 50).some((e) => e.type === "slice.steward.published")).toBe(false);
+      expect(store.projectionFor("march").slices.s1.stewardPublished).toBeUndefined();
+
+      // The slice recovered by an operator during the lookup is refused the same way.
+      during = () => store.append({ type: "slice.recovery.requested", source: "legate", profile: "march", sliceId: "s1", rung: 3 } as any);
+      const recovered = await post("/steward-report/published", published);
+      expect(recovered.statusCode).toBe(409);
+      expect(recovered.json().error).toBe("The slice was recovered. This result no longer applies to it.");
+    });
+
+    it("asks for the hold again after a second steering verdict", async () => {
+      const { post, store } = await appWithSlice();
+      await post("/steward-report/review", steering);
+      await post("/steward-report/published", { ...published, draft: true, needsSteering: true });
+      // The human answered, the label came off, and the Steward found a new question.
+      await post("/steward-report/review", { ...steering, questions: ["C or D?"] });
+      expect(store.projectionFor("march").slices.s1.stewardPublished).not.toHaveProperty("steeringHeld");
+      expect((await post("/steward-report/published", { ...published, draft: false, needsSteering: false })).statusCode).toBe(409);
+      expect((await post("/steward-report/published", { ...published, draft: true, needsSteering: true })).statusCode).toBe(201);
+      expect(store.projectionFor("march").slices.s1.stewardPublished?.steeringHeld).toBe(true);
+    });
+
+    it("refuses a pull request from a branch that is not the slice's own", async () => {
+      const { post, store } = await appWithSlice();
+      store.append({ type: "slice.dispatched", source: "legate", profile: "march", sliceId: "s1", jobId: "job-2", branch: "smithy/forge/s1" } as any);
+      const before = store.lastSeq();
+      const res = await post("/steward-report/published", { ...published, headBranch: "smithy/forge/other" });
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error).toBe(
+        'Pull request #12 is from branch "smithy/forge/other", but slice "s1" was dispatched on "smithy/forge/s1". ' +
+        "Nothing was recorded. Report the pull request opened from this checkout's branch.",
+      );
+      expect(store.lastSeq()).toBe(before);
+
+      // The branch itself and its feature/ twin are the slice's own.
+      expect((await post("/steward-report/published", published)).statusCode).toBe(201);
+      expect((await post("/steward-report/published", { ...published, headBranch: "feature/smithy/forge/s1" })).statusCode).toBe(201);
+    });
+  });
+
   it("GET /state returns the projection and honors ?at=", async () => {
     const { app, store } = await buildApp();
     close = async () => { await app.close(); store.close(); };
@@ -474,6 +885,24 @@ describe.skipIf(!sqliteAvailable)("POST /admin/events (#265)", () => {
     } finally {
       await app.close();
     }
+  });
+
+  it("lets an operator append a corrective review verdict, and rejects a malformed one", async () => {
+    const { app, store } = await buildApp(undefined, { MARCH_HERALD_ADMIN_TOKEN: "s3cret" });
+    close = async () => { await app.close(); store.close(); };
+    store.append({ type: "slice.dispatched", source: "legate", profile: "march", sliceId: "s1", jobId: "job-1" } as any);
+    store.append({ type: "slice.steward.review", source: "legate", profile: "march", sliceId: "s1", verdict: "failed", summary: "Tests fail." } as any);
+    const send = (event: Record<string, unknown>) => app.inject({
+      method: "POST", url: "/admin/events", headers: { authorization: "Bearer s3cret" }, payload: adminBody(event),
+    });
+    const before = store.lastSeq();
+    expect((await send({ type: "slice.steward.review", sliceId: "s1", verdict: "failed" })).statusCode).toBe(422);
+    expect(store.lastSeq()).toBe(before);
+    const res = await send({ type: "slice.steward.review", sliceId: "s1", verdict: "passed", summary: "Corrected by the operator." });
+    expect(res.statusCode).toBe(200);
+    expect(store.projectionFor("march").slices.s1.stewardReview).toMatchObject({
+      verdict: "passed", summary: "Corrected by the operator.",
+    });
   });
 
   it("404s (invisible) when MARCH_HERALD_ADMIN_TOKEN is unset — not 401", async () => {

@@ -46,6 +46,7 @@ let requestDuration: Histogram | undefined;
 let observeDuration: Histogram | undefined;
 let eventsCounter: Counter | undefined;
 let stewardReportsCounter: Counter | undefined;
+let stewardResultsCounter: Counter | undefined;
 let adminEventsCounter: Counter | undefined;
 let observeErrors: Counter | undefined;
 let syncCounter: Counter | undefined;
@@ -57,6 +58,7 @@ interface HeraldInstruments {
   observeDuration: Histogram;
   events: Counter;
   stewardReports: Counter;
+  stewardResults: Counter;
   adminEvents: Counter;
   observeErrors: Counter;
   sync: Counter;
@@ -87,6 +89,11 @@ function heraldInstruments(meter: Meter): HeraldInstruments {
     stewardReportsCounter = meter.createCounter("march.herald.steward_reports", {
       description:
         "Count of steward self-reports recorded, by classification and profile (#371)",
+      unit: "1",
+    });
+    stewardResultsCounter = meter.createCounter("march.herald.steward_results", {
+      description:
+        "Count of typed results a steward skill reported, by kind (review, published), outcome and profile",
       unit: "1",
     });
     adminEventsCounter = meter.createCounter("march.herald.admin.events", {
@@ -123,6 +130,7 @@ function heraldInstruments(meter: Meter): HeraldInstruments {
     observeDuration: observeDuration!,
     events: eventsCounter!,
     stewardReports: stewardReportsCounter!,
+    stewardResults: stewardResultsCounter!,
     adminEvents: adminEventsCounter!,
     observeErrors: observeErrors!,
     sync: syncCounter!,
@@ -173,6 +181,70 @@ export function recordStewardReport(input: {
     profile: input.profile,
     classification: input.classification,
   });
+}
+
+/**
+ * Record one typed result a steward skill reported (`march steward report`):
+ * `march.herald.steward_results` labelled by `kind` (`review` | `published`),
+ * `outcome` (the review verdict, `published`, or `refused` for a result Herald
+ * did not record) and `profile`. All three are low-cardinality. A slice whose trace shows a dispatch but no result here has
+ * a steward that never reported. No-op when telemetry is disabled.
+ */
+export function recordStewardResult(input: {
+  readonly profile: string;
+  readonly kind: "review" | "published";
+  readonly outcome: string;
+}): void {
+  const otel = getActiveOtel();
+  if (!otel.enabled) return;
+  heraldInstruments(otel.getMeter()).stewardResults.add(1, {
+    profile: input.profile,
+    kind: input.kind,
+    outcome: input.outcome,
+  });
+}
+
+/**
+ * Every series of `march.herald.steward_results` for one profile: the four
+ * review verdicts and `refused`, then `published` and `refused`. Kept here, not
+ * imported from the event taxonomy, so the metrics module stays a leaf; a test
+ * holds it against `STEWARD_REVIEW_VERDICTS`.
+ */
+export const STEWARD_RESULT_SERIES: ReadonlyArray<{ readonly kind: "review" | "published"; readonly outcome: string }> = [
+  { kind: "review", outcome: "passed" },
+  { kind: "review", outcome: "unavailable" },
+  { kind: "review", outcome: "failed" },
+  { kind: "review", outcome: "steering" },
+  { kind: "review", outcome: "refused" },
+  { kind: "published", outcome: "published" },
+  { kind: "published", outcome: "refused" },
+];
+
+let primedMeter: Meter | undefined;
+const primedStewardResultProfiles = new Set<string>();
+
+/**
+ * Publish every `march.herald.steward_results` series of each profile at 0,
+ * once per profile. Prometheus' increase() cannot see a series' first sample as
+ * an increase, so without a zero baseline the first failed review or the first
+ * publication of a profile would read as 0 on the dashboards. Called from the
+ * observe loop, which knows the registered profiles. No-op when telemetry is
+ * disabled.
+ */
+export function primeStewardResults(profiles: readonly string[]): void {
+  const otel = getActiveOtel();
+  if (!otel.enabled) return;
+  const meter = otel.getMeter();
+  if (meter !== primedMeter) {
+    primedMeter = meter;
+    primedStewardResultProfiles.clear();
+  }
+  const counter = heraldInstruments(meter).stewardResults;
+  for (const profile of profiles) {
+    if (!profile || primedStewardResultProfiles.has(profile)) continue;
+    primedStewardResultProfiles.add(profile);
+    for (const { kind, outcome } of STEWARD_RESULT_SERIES) counter.add(0, { profile, kind, outcome });
+  }
 }
 
 /**

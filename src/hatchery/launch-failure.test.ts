@@ -85,6 +85,18 @@ describe("classes and policies", () => {
     expect(launchFailureFromReason("agent_declined").retry).toBe("until_input_changes");
   });
 
+  it("classes a failed handoff as the Castra failure it is, and keeps its own reason code", () => {
+    expect(launchFailureFromReason("handoff_failed")).toEqual({ class: "castra_error", retry: "auto", reason: "handoff_failed" });
+  });
+
+  it("still parses the publication classes a folded failure may carry", () => {
+    for (const cls of ["commit_failed", "push_failed", "pr_failed"]) {
+      expect(parseLaunchFailure({ class: cls, retry: "auto", reason: cls })).toEqual({ class: cls, retry: "auto", reason: cls });
+    }
+    // Hatchery no longer words an error so that it maps to one.
+    expect(dispatchReasonCode(new Error("Steward publication failed (push_failed)"))).toBe("other");
+  });
+
   it("only adopt/operator/until_input_changes hold", () => {
     expect(isHeldPolicy("auto")).toBe(false);
     expect(isHeldPolicy(undefined)).toBe(false);

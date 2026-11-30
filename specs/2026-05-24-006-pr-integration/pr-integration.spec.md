@@ -17,6 +17,14 @@
 - PR integration creates reviewable GitHub pull requests from validated patch artifacts. It does not merge PRs, modify the operator's main checkout directly, or perform post-merge cleanup.
 - `docs/vision.md` and `docs/operating-philosophy.md` were unreadable in the original sandbox draft; both are present in this repository, and the spec has been confirmed consistent with their operating principles — no interactive surfaces inside autonomous components, minimum required access, and clean exits instead of hangs (also codified in `AGENTS.md`).
 
+### Session 2026-11-29
+
+- The Steward creates the commit, pushes the branch and opens the pull request (User Stories 3 and 4) in its own checkout. Hatchery's part ends when the validated patch is applied (User Story 2) and the Steward has been asked to review it. Hatchery-side publication, shipped in #739 and #742, pushed before the Steward's review, left the Steward unable to correct the change, and opened pull requests titled with the spawn id. It is withdrawn.
+- The Steward reviews before it publishes and corrects what it can. The commit FR-007 describes therefore holds the validated patch plus the Steward's review corrections, and the pull request description reports those corrections.
+- The pull request description leads with prose: a Summary with the plan parentage, the corrections, spec debt and uncertainty, and a validation line. FR-012's traceability in the description is one line with the spawn id and backend. Touched paths and the extraction summary stay in the handoff artifacts. Acceptance Scenario 4.4 is read this way.
+- The terminal state orchestration consumes (User Story 5, FR-014) has two parts. Hatchery's `PrIntegrationResult` succeeds at the handoff. The Steward's review verdict and its pull request are typed Herald events (`slice.steward.review`, `slice.steward.published`) that the Steward sends with `march steward report`. Hatchery no longer produces the commit, push and PR-creation failure reasons of FR-015; a Steward that cannot publish escalates.
+- FR-016's timeout bounds Hatchery's part. Legate's stranded-steward watchdog covers a Steward that does not report.
+
 ## Artifact Hierarchy
 
 RFC -> Milestone -> Feature -> User Story -> Slice -> Tasks

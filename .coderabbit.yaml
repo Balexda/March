@@ -1,15 +1,60 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 #
 # CodeRabbit reads the same reviewer rules as Copilot and Codex. This file
-# holds no rule text: it only maps each rule file to the paths it governs.
-# Layout, review requests, and the auto-review options are described in
+# holds no code-review rule text: it maps each rule file to the paths it
+# governs. The one exception is `reviews.pre_merge_checks`, because CodeRabbit
+# takes its criteria for a pull request's title and description from nowhere
+# else. Layout, review requests, and the auto-review options are described in
 # docs/reviewer-instructions.md; scripts/reviewer-instructions.test.mjs keeps
-# the map in step with the rule files.
+# the map in step with the rule files and the pre-merge checks switched on.
 
 # Keys this file leaves out (auto-review, tone, summaries) come from the
 # repository and organization settings in the CodeRabbit app, not from schema
 # defaults.
 inheritance: true
+
+reviews:
+  # The title and description are what a reviewer finds the plan from, and
+  # what the merge log keeps. Without `requirements` the title check reports
+  # "Inconclusive", and a `warning` sits in a collapsed section of the
+  # walkthrough while the pull request is approved. `error` makes it a failed
+  # check. AGENTS.md states the same rule for Copilot and Codex.
+  pre_merge_checks:
+    title:
+      mode: error
+      requirements: |
+        The title says what the change does, in words a reader of the merge
+        log understands without opening the pull request.
+
+        Fail a title that is only an identifier or a placeholder: a spawn,
+        session, run or slice id; a branch name; a file name; or a generic
+        label such as "Review spawn 20261129-a85ca8", "Update", "Changes" or
+        "WIP".
+
+        A pull request produced by a Smithy command is titled
+        "<verb>: <goal>". The verb is the command (render, mark, cut, forge,
+        strike, spark, ignite, engrave, audit, fix) with no "smithy" prefix.
+
+        Do not fail a title for its style when it names the change. Titles
+        such as "legate: serve one remediation per escalation" and
+        "RFC 2026-005: review outcome tracking" pass.
+    custom_checks:
+      - name: "Description states the change"
+        mode: error
+        instructions: |
+          Judge the description as its author wrote it. Ignore text that
+          CodeRabbit added, such as the "Summary by CodeRabbit" section.
+
+          Pass when the description says in prose what the change does and
+          why. A Smithy-pipeline description does this under "## Summary",
+          which opens with the plan the work came from: RFC, milestone,
+          feature, spec and slice.
+
+          Fail when the description is empty. Fail when it only lists
+          machine metadata: a spawn id, a backend name, a branch name, a
+          patch digest, touched paths, or a verification status with nothing
+          else. That metadata in a collapsed block beneath a real summary is
+          fine.
 
 knowledge_base:
   code_guidelines:

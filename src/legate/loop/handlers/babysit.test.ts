@@ -2,7 +2,10 @@
  * @l0 @deterministic @ci
  */
 import { describe, expect, it, vi } from "vitest";
-import { apply, assess, type BabysitDeps, type BabysitDecision } from "./babysit.js";
+import {
+  apply, assess, publishMessage, STRANDED_REVIEW_MESSAGE, strandedPublishMessage,
+  type BabysitDeps, type BabysitDecision,
+} from "./babysit.js";
 import type { HandlerContext, LoopState } from "../state/types.js";
 
 const NOW = "2026-05-20T01:00:00Z";
@@ -185,6 +188,15 @@ describe("babysit assess", () => {
     });
     // Detection short-circuits before PR logic → no pr-snapshot, just the escalation.
     expect(kindsOf(assess(state))).toEqual(["steward-awaiting-input"]);
+  });
+
+  it("does NOT raise awaiting-input for a running steward: its report is the previous turn's", () => {
+    const state = loopState({
+      slices: { s: { worker_session_id: "w", stage: "pr-open", pr: { number: 346 } } },
+      sessions: [session("w", "running")],
+      perSlice: { s: { stewardReport: { status: "awaiting_input", summary: "How should I resolve the reviewer's concern?", classified: true }, pr: { number: 346, state: "OPEN", checks: "PASS" } } },
+    });
+    expect(assess(state)).toEqual([]);
   });
 
   it("does NOT escalate a steward whose self-report is a non-awaiting state (working)", () => {
@@ -804,12 +816,12 @@ describe("babysit apply", () => {
     const state = loopState({ slices: { s: slice } });
     const d = deps();
     const res = await apply(
-      [{ kind: "steward-nudge", sliceId: "s", sessionId: "w", nudge: true, alert: false, nextCount: 1, detail: "n", alertRequestKey: "ak", alertDetail: "ad" }],
+      [{ kind: "steward-nudge", sliceId: "s", sessionId: "w", nudge: true, alert: false, nextCount: 1, detail: "n", alertRequestKey: "ak", alertDetail: "ad", message: "nudge text" }],
       ctx(),
       state,
       d,
     );
-    expect(d.sendMessage).toHaveBeenCalledWith("w", expect.any(String), "s");
+    expect(d.sendMessage).toHaveBeenCalledWith("w", "nudge text", "s");
     expect(slice.steward_nudge_count).toBe(1);
     expect(res.actions.map((a) => a.action)).toEqual(["steward-nudge"]);
     expect(res.requests).toHaveLength(0);
@@ -824,7 +836,7 @@ describe("babysit apply", () => {
       }),
     });
     const res = await apply(
-      [{ kind: "steward-nudge", sliceId: "s", sessionId: "w", nudge: true, alert: false, nextCount: 1, detail: "n", alertRequestKey: "ak", alertDetail: "ad" }],
+      [{ kind: "steward-nudge", sliceId: "s", sessionId: "w", nudge: true, alert: false, nextCount: 1, detail: "n", alertRequestKey: "ak", alertDetail: "ad", message: "nudge text" }],
       ctx(),
       state,
       d,
@@ -840,7 +852,7 @@ describe("babysit apply", () => {
     const state = loopState({ slices: { s: slice } });
     const d = deps();
     const res = await apply(
-      [{ kind: "steward-nudge", sliceId: "s", sessionId: "w", nudge: true, alert: true, nextCount: 2, detail: "n", alertRequestKey: "ak", alertDetail: "ad" }],
+      [{ kind: "steward-nudge", sliceId: "s", sessionId: "w", nudge: true, alert: true, nextCount: 2, detail: "n", alertRequestKey: "ak", alertDetail: "ad", message: "nudge text" }],
       ctx(),
       state,
       d,
@@ -1067,5 +1079,498 @@ describe("babysit review-fix comment-id dedup (#224)", () => {
     expect(state.raw.transient_retry_counts["conflict-recovery:s"]).toBe(0);
     expect(state.raw.conflict_recovery_backoff_until.s).toBeUndefined();
     expect(c.emitTransition).toHaveBeenCalledWith({ type: "retry.counted", key: "conflict-recovery:s", count: 0 });
+  });
+});
+
+describe("Steward publication (review verdict → publish prompt → reported PR)", () => {
+  const REVIEW_AT = "2026-05-20T00:58:00Z";
+  const review = (verdict: "passed" | "unavailable" | "failed" | "steering", over: Record<string, unknown> = {}) =>
+    ({ verdict, at: REVIEW_AT, ...over }) as any;
+  const published = (over: Record<string, unknown> = {}) => ({
+    prNumber: 77, url: "https://github.com/octo/march/pull/77", headSha: "a".repeat(40),
+    headBranch: "feature/smithy/forge/x", at: "2026-05-20T00:59:00Z", ...over,
+  }) as any;
+  /** One implementing slice with a parked Steward and the given folded facts. */
+  function parked(slice: Record<string, unknown> = {}, ext: Record<string, unknown> = {}, status = "waiting"): LoopState {
+    return loopState({
+      slices: { s: { worker_session_id: "w", stage: "implementing", implementing_started_at: NOW, ...slice } },
+      sessions: [session("w", status)],
+      perSlice: { s: { recentOutput: { output: "" }, ...ext } },
+    });
+  }
+  /** assess → apply, as one tick does. */
+  async function tick(state: LoopState, d: BabysitDeps, c = ctx()) {
+    const decisions = assess(state);
+    return { decisions, res: await apply(decisions, c, state, d), c };
+  }
+
+  it.each(["passed", "unavailable"] as const)("sends the publish prompt once for a %s verdict", async (verdict) => {
+    const state = parked({}, { stewardReview: review(verdict) });
+    const d = deps();
+    const { decisions, res } = await tick(state, d);
+
+    expect(decisions).toEqual([{
+      kind: "steward-publish", sliceId: "s", sessionId: "w", verdict, reviewAt: REVIEW_AT,
+      key: "steward-publish:" + REVIEW_AT, message: publishMessage(verdict),
+    }]);
+    expect(d.sendMessage).toHaveBeenCalledWith("w", publishMessage(verdict), "s");
+    expect(res.actions).toEqual([expect.objectContaining({ action: "steward-publish", sliceId: "s", sessionId: "w", verdict })]);
+    expect(state.slices.s).toMatchObject({
+      stage: "implementing", steward_publish_review_at: REVIEW_AT, steward_publish_sent_at: NOW,
+      last_processor_action: "steward-publish", last_processor_action_key: "steward-publish:" + REVIEW_AT,
+    });
+
+    // The same review on later ticks sends nothing more.
+    expect(assess(state)).toEqual([]);
+    expect(d.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("states the whole contract in the prompt, so it works without the skill", () => {
+    const text = publishMessage("passed");
+    expect(text).toContain("march-steward:steward-pr");
+    expect(text).toContain("Commit the reviewed change on this branch and push the branch.");
+    expect(text).toContain("'<verb>: <goal>'");
+    expect(text).toContain("march steward report published");
+    expect(text).not.toContain("march:needs-steering");
+  });
+
+  it("tells a steering verdict to open a labelled draft with its questions", async () => {
+    const state = parked({}, { stewardReview: review("steering", { questions: ["Which store?"] }) });
+    const d = deps();
+    await tick(state, d);
+    const sent = (d.sendMessage as any).mock.calls[0][1] as string;
+    expect(sent).toContain("as a draft");
+    expect(sent).toContain("march:needs-steering");
+    expect(sent).toContain("## Steering required");
+  });
+
+  it("keeps the prompt deduplicated after another action overwrites the last action key", async () => {
+    const state = parked({}, { stewardReview: review("passed") });
+    await tick(state, deps());
+    (state.slices.s as any).last_processor_action_key = "login-resume:w";
+    expect(assess(state)).toEqual([]);
+  });
+
+  it("sends a fresh prompt when the Steward reports a new review", async () => {
+    const state = parked({}, { stewardReview: review("passed") });
+    const d = deps();
+    await tick(state, d);
+    state.perSlice.s!.stewardReview = review("passed", { at: "2026-05-20T00:59:30Z" });
+    expect(kindsOf(assess(state))).toEqual(["steward-publish"]);
+  });
+
+  it("raises the send-failure request again when recording it failed", async () => {
+    const state = parked({}, { stewardReview: review("passed") });
+    const d = deps({ sendMessage: vi.fn(async () => { throw new Error("castra down"); }) });
+    vi.mocked(d.requestJudgement).mockRejectedValueOnce(new Error("append failed"));
+    await expect(tick(state, d)).rejects.toThrow("append failed");
+    expect(state.slices.s.steward_publish_send_failed_for).toBeUndefined();
+
+    // The next failed send raises the request, and only then is it marked.
+    const next = await tick(state, d);
+    expect(next.res.actions).toEqual([expect.objectContaining({ action: "steward-publish-failed" })]);
+    expect(next.res.requests).toHaveLength(1);
+    expect(state.slices.s.steward_publish_send_failed_for).toBe(REVIEW_AT);
+    await tick(state, d);
+    expect(d.requestJudgement).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a failed send next tick and records the failure once", async () => {
+    const state = parked({}, { stewardReview: review("passed") });
+    let down = true;
+    const send = vi.fn(async () => {
+      if (down) throw new Error("castra down");
+    });
+    const d = deps({ sendMessage: send });
+
+    const first = await tick(state, d);
+    expect(first.res.actions).toEqual([expect.objectContaining({ action: "steward-publish-failed", verdict: "passed" })]);
+    expect(first.res.requests).toHaveLength(1);
+    expect(state.slices.s.steward_publish_review_at).toBeUndefined();
+    expect(state.slices.s.last_processor_action).toBeUndefined();
+
+    // Still down: the prompt is retried, the failure is not recorded again.
+    const second = await tick(state, d);
+    expect(kindsOf(second.decisions)).toEqual(["steward-publish"]);
+    expect(second.res.actions).toEqual([]);
+    expect(d.requestJudgement).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(2);
+
+    // Back up: the prompt is delivered and recorded.
+    down = false;
+    const third = await tick(state, d);
+    expect(third.res.actions.map((a) => a.action)).toEqual(["steward-publish"]);
+    expect(state.slices.s.steward_publish_send_failed_for).toBeUndefined();
+    expect(assess(state)).toEqual([]);
+  });
+
+  it("holds a failed verdict for a human, once per review", async () => {
+    const state = parked({ worktree_path: "/wt/x" }, { stewardReview: review("failed", { summary: "tests fail in store.ts" }) });
+    const d = deps();
+    const { decisions, res, c } = await tick(state, d);
+
+    expect(kindsOf(decisions)).toEqual(["steward-review-failed"]);
+    expect(d.sendMessage).not.toHaveBeenCalled();
+    expect(state.slices.s).toMatchObject({
+      stage: "escalated", escalated_reason: "steward_review_failed", steward_review_escalated_for: REVIEW_AT,
+    });
+    expect(state.slices.s.last_action_note).toContain("tests fail in store.ts");
+    expect(state.slices.s.last_action_note).toContain("/wt/x");
+    expect(c.emitTransition).toHaveBeenCalledWith({ type: "slice.escalated", sliceId: "s", reason: "steward_review_failed" });
+    expect(d.requestJudgement).toHaveBeenCalledWith(expect.objectContaining({
+      reason: "steward_review_failed", requestKey: "steward-review-failed:s:" + REVIEW_AT,
+    }));
+    expect(res.actions).toEqual([expect.objectContaining({ action: "steward-review-failed", verdict: "failed" })]);
+
+    // Held: no prompt, no nudge, no second request while the verdict stands.
+    expect(assess(state)).toEqual([]);
+  });
+
+  it("raises a second failed review without escalating the held slice again", async () => {
+    const state = parked({}, { stewardReview: review("failed") });
+    const d = deps();
+    await tick(state, d);
+    state.perSlice.s!.stewardReview = review("failed", { at: "2026-05-20T00:59:30Z", summary: "still failing" });
+    const { res, c } = await tick(state, d);
+    expect(res.actions.map((a) => a.action)).toEqual(["steward-review-failed"]);
+    expect(c.emitTransition).not.toHaveBeenCalled();
+    expect(d.requestJudgement).toHaveBeenCalledTimes(2);
+    expect(state.slices.s.steward_review_escalated_for).toBe("2026-05-20T00:59:30Z");
+  });
+
+  it("releases the hold on the Steward's next verdict, then sends the publish prompt", async () => {
+    const state = parked({}, { stewardReview: review("failed") });
+    const d = deps();
+    await tick(state, d);
+    state.perSlice.s!.stewardReview = review("passed", { at: "2026-05-20T00:59:30Z" });
+
+    const cleared = await tick(state, d);
+    expect(cleared.decisions).toEqual([{ kind: "steward-review-cleared", sliceId: "s", sessionId: "w", verdict: "passed" }]);
+    expect(state.slices.s).toMatchObject({ stage: "implementing", implementing_started_at: NOW });
+    expect(state.slices.s.escalated_reason).toBeUndefined();
+    expect(state.slices.s.steward_review_escalated_for).toBeUndefined();
+    expect(cleared.c.emitTransition).toHaveBeenCalledWith({ type: "slice.stage.changed", sliceId: "s", stage: "implementing" });
+
+    const next = await tick(state, d);
+    expect(kindsOf(next.decisions)).toEqual(["steward-publish"]);
+    expect(d.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds a failed review even when the Steward that reported it is gone", async () => {
+    const state = parked({ worktree_path: "/wt/x" }, { stewardReview: review("failed", { summary: "tests fail in store.ts" }) });
+    state.sessions = []; // the session died before this tick
+    const d = deps();
+    const first = await tick(state, d);
+    expect(kindsOf(first.decisions)).toEqual(["steward-review-failed"]);
+    expect(state.slices.s).toMatchObject({ stage: "escalated", escalated_reason: "steward_review_failed" });
+    expect(d.requestJudgement).toHaveBeenCalledTimes(1);
+    expect(assess(state)).toEqual([]);
+    // Any other verdict with no session is relaunch's to handle, not babysit's.
+    const approved = parked({}, { stewardReview: review("passed") });
+    approved.sessions = [];
+    expect(assess(approved)).toEqual([]);
+  });
+
+  it("releases a failed-review hold on a newer verdict even when the Steward is gone", async () => {
+    const state = parked({ worktree_path: "/wt/x" }, { stewardReview: review("failed") });
+    const d = deps();
+    await tick(state, d);
+    state.sessions = []; // the session died while the slice was held
+    // A second failed review still reaches the operator.
+    state.perSlice.s!.stewardReview = review("failed", { at: "2026-05-20T00:59:20Z", summary: "still failing" });
+    const again = await tick(state, d);
+    expect(kindsOf(again.decisions)).toEqual(["steward-review-failed"]);
+    expect(d.requestJudgement).toHaveBeenCalledTimes(2);
+    // The operator corrects the preserved checkout and reports a new verdict.
+    state.perSlice.s!.stewardReview = review("passed", { at: "2026-05-20T00:59:30Z" });
+    const cleared = await tick(state, d);
+    expect(cleared.decisions).toEqual([{ kind: "steward-review-cleared", sliceId: "s", sessionId: "w", verdict: "passed" }]);
+    expect(state.slices.s).toMatchObject({ stage: "implementing", implementing_started_at: NOW });
+    expect(state.slices.s.escalated_reason).toBeUndefined();
+    expect(cleared.c.emitTransition).toHaveBeenCalledWith({ type: "slice.stage.changed", sliceId: "s", stage: "implementing" });
+    // Released: the slice is relaunch's now, and babysit sends nothing to a missing session.
+    expect(assess(state)).toEqual([]);
+    expect(d.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("releases an awaiting-input latch for a pending verdict even when the Steward is gone", async () => {
+    const latched = { stage: "escalated", escalated_reason: "steward_awaiting_input", steward_awaiting_input_at: NOW, pre_awaiting_stage: "implementing", worktree_path: "/wt/x" };
+    const state = parked(latched, { stewardReview: review("passed"), stewardReport: { status: "awaiting_input", summary: "waiting for the next step" } });
+    state.sessions = []; // the session died after it reported the verdict
+    const d = deps();
+    const cleared = await tick(state, d);
+    expect(cleared.decisions).toEqual([{ kind: "steward-awaiting-clear", sliceId: "s", sessionId: "w", cause: "verdict" }]);
+    expect(state.slices.s).toMatchObject({ stage: "implementing", implementing_started_at: NOW });
+    expect(state.slices.s.steward_awaiting_input_at).toBeUndefined();
+    // Released: relaunch re-attaches a Steward to publish, and babysit sends nothing to a missing session.
+    expect(assess(state)).toEqual([]);
+    expect(d.sendMessage).not.toHaveBeenCalled();
+
+    // A failed verdict under the latch becomes the failed-review hold, with its own request.
+    const failed = parked(latched, { stewardReview: review("failed", { summary: "tests fail" }), stewardReport: { status: "awaiting_input" } });
+    failed.sessions = [];
+    await tick(failed, d);
+    expect(kindsOf((await tick(failed, d)).decisions)).toEqual(["steward-review-failed"]);
+    expect(failed.slices.s).toMatchObject({ stage: "escalated", escalated_reason: "steward_review_failed" });
+
+    // No verdict: the latch is a real wait for a human and stays.
+    const waiting = parked(latched, { stewardReport: { status: "awaiting_input" } });
+    waiting.sessions = [];
+    expect(assess(waiting)).toEqual([]);
+  });
+
+  it("raises the failed-review request again when recording it failed", async () => {
+    const state = parked({}, { stewardReview: review("failed", { summary: "tests fail" }) });
+    const d = deps();
+    vi.mocked(d.requestJudgement).mockRejectedValueOnce(new Error("append failed"));
+    await expect(tick(state, d)).rejects.toThrow("append failed");
+    // The hold stands, and the request is not marked as raised.
+    expect(state.slices.s).toMatchObject({ stage: "escalated", escalated_reason: "steward_review_failed" });
+    expect(state.slices.s.steward_review_escalated_for).toBeUndefined();
+
+    const { decisions, c } = await tick(state, d);
+    expect(kindsOf(decisions)).toEqual(["steward-review-failed"]);
+    expect(c.emitTransition).not.toHaveBeenCalled(); // already escalated: no second transition
+    expect(d.requestJudgement).toHaveBeenCalledTimes(2);
+    expect(state.slices.s.steward_review_escalated_for).toBe(REVIEW_AT);
+    expect(assess(state)).toEqual([]);
+  });
+
+  it("acts on nothing while the Steward is still running", () => {
+    expect(assess(parked({}, { stewardReview: review("passed") }, "running"))).toEqual([]);
+    expect(assess(parked({}, { stewardReview: review("failed") }, "running"))).toEqual([]);
+  });
+
+  it("sends nothing once the Steward reported its pull request, and adopts the observed one", () => {
+    // Reported, not yet observed: no prompt and no nudge, even long after handoff.
+    const waiting = parked(
+      { implementing_started_at: T_30M_AGO },
+      { stewardReview: review("passed"), stewardPublished: published() },
+    );
+    expect(assess(waiting)).toEqual([]);
+
+    // Observed: adopted like any discovered PR.
+    const observed = parked({}, {
+      stewardReview: review("passed"), stewardPublished: published(),
+      pr: { number: 77, state: "OPEN", checks: "PENDING", mergeable: "MERGEABLE" },
+    });
+    expect(kindsOf(assess(observed))[0]).toBe("discover-pr");
+  });
+
+  it("alerts once when a reported pull request is never observed", async () => {
+    const state = parked({}, { stewardReview: review("passed"), stewardPublished: published({ at: T_30M_AGO }) });
+    const d = deps();
+    const { decisions, res } = await tick(state, d);
+    expect(decisions).toEqual([expect.objectContaining({ kind: "steward-nudge", nudge: false, alert: true })]);
+    expect((decisions[0] as any).alertDetail).toContain("PR #77");
+    expect(d.sendMessage).not.toHaveBeenCalled();
+    expect(res.actions.map((a) => a.action)).toEqual(["steward-stranded"]);
+    expect(assess(state)).toEqual([]);
+  });
+
+  it("ignores a verdict on a slice that already has a pull request", () => {
+    const state = parked(
+      { stage: "pr-open", pr: { number: 5 } },
+      { stewardReview: review("failed"), pr: { number: 5, state: "OPEN", checks: "PENDING", mergeable: "MERGEABLE" } },
+    );
+    expect(kindsOf(assess(state))).toEqual(["pr-snapshot"]);
+  });
+
+  describe("a recorded verdict outranks how the reply was worded", () => {
+    const awaiting = { status: "awaiting_input", summary: "Review complete, waiting for the publish request.", classified: true };
+
+    it("sends the publish prompt although the hook read the review reply as awaiting input", async () => {
+      const state = parked({}, { stewardReview: review("passed"), stewardReport: awaiting });
+      const d = deps();
+      const first = await tick(state, d);
+      expect(kindsOf(first.decisions)).toEqual(["steward-publish"]);
+      expect(state.slices.s.stage).toBe("implementing");
+      expect(d.sendMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it("honors awaiting input again once the publish prompt for that review is out", async () => {
+      const state = parked({}, { stewardReview: review("passed"), stewardReport: awaiting });
+      await tick(state, deps());
+      // Same report after the publish turn: the Steward could not publish.
+      const next = await tick(state, deps());
+      expect(kindsOf(next.decisions)).toEqual(["steward-awaiting-input"]);
+      expect(state.slices.s).toMatchObject({ stage: "escalated", escalated_reason: "steward_awaiting_input", pre_awaiting_stage: "implementing" });
+    });
+
+    it("does not escalate a Steward that is running the publish turn from the review turn's report", async () => {
+      const state = parked({}, { stewardReview: review("passed"), stewardReport: awaiting });
+      const d = deps();
+      expect(kindsOf((await tick(state, d)).decisions)).toEqual(["steward-publish"]);
+      // The Steward took the prompt and is working. The hook has not reported
+      // again, so the fold still holds the report from before the prompt.
+      state.sessions = [session("w", "running")];
+      for (let i = 0; i < 3; i++) {
+        const { decisions, c } = await tick(state, d);
+        expect(decisions).toEqual([]);
+        expect(c.emitTransition).not.toHaveBeenCalled();
+      }
+      expect(state.slices.s.stage).toBe("implementing");
+      // It parks with that same report: now it is the failure signal.
+      state.sessions = [session("w", "waiting")];
+      expect(kindsOf((await tick(state, d)).decisions)).toEqual(["steward-awaiting-input"]);
+    });
+
+    it("releases a slice that was latched as awaiting input before the verdict arrived", async () => {
+      const state = parked(
+        { stage: "escalated", escalated_reason: "steward_awaiting_input", steward_awaiting_input_at: NOW, pre_awaiting_stage: "implementing" },
+        { stewardReview: review("passed"), stewardReport: awaiting },
+      );
+      const d = deps();
+      expect(kindsOf((await tick(state, d)).decisions)).toEqual(["steward-awaiting-clear"]);
+      expect(state.slices.s.stage).toBe("implementing");
+      expect(kindsOf((await tick(state, d)).decisions)).toEqual(["steward-publish"]);
+    });
+
+    it("holds a failed review as a failed review, and never latches awaiting input over that hold", async () => {
+      const state = parked({}, { stewardReview: review("failed", { summary: "tests fail" }), stewardReport: awaiting });
+      const d = deps();
+      expect(kindsOf((await tick(state, d)).decisions)).toEqual(["steward-review-failed"]);
+      expect(state.slices.s).toMatchObject({ stage: "escalated", escalated_reason: "steward_review_failed" });
+      // The operator talks to the Steward and a reply ends in a question.
+      state.perSlice.s!.stewardReport = { status: "awaiting_input", summary: "Should I drop the migration?", classified: true } as any;
+      expect(assess(state)).toEqual([]);
+      expect(state.slices.s.escalated_reason).toBe("steward_review_failed");
+      // A new verdict still releases it, and the publish prompt follows.
+      state.perSlice.s!.stewardReview = review("passed", { at: "2026-05-20T00:59:30Z" });
+      expect(kindsOf((await tick(state, d)).decisions)).toEqual(["steward-review-cleared"]);
+      expect(kindsOf((await tick(state, d)).decisions)).toEqual(["steward-publish"]);
+    });
+
+    it("still escalates awaiting input when there is no verdict", () => {
+      expect(kindsOf(assess(parked({}, { stewardReport: awaiting })))).toEqual(["steward-awaiting-input"]);
+    });
+  });
+
+  it.each(["stopped", "starting", "other"])("does not send the publish prompt to a %s session", (status) => {
+    const state = parked({}, { stewardReview: review("passed") }, status);
+    expect(assess(state)).toEqual([]);
+    // The verdict is still acted on once the session is parked and able to take it.
+    state.sessions = [session("w", "waiting")];
+    expect(kindsOf(assess(state))).toEqual(["steward-publish"]);
+  });
+
+  describe("clearing an awaiting-input latch", () => {
+    const latched = (slice: Record<string, unknown>, ext: Record<string, unknown> = {}) => parked(
+      { stage: "escalated", escalated_reason: "steward_awaiting_input", steward_awaiting_input_at: "2026-05-20T00:10:00Z", ...slice },
+      { stewardReport: { status: "working", summary: "resumed", classified: true }, ...ext },
+    );
+
+    it("restores implementing, not pr-open, for a slice with no pull request and no remembered stage", async () => {
+      const state = latched({ implementing_started_at: "2026-05-20T00:00:00Z" });
+      const { decisions, c } = await tick(state, deps());
+      expect(kindsOf(decisions)).toContain("steward-awaiting-clear");
+      expect(state.slices.s.stage).toBe("implementing");
+      // Time held for a human does not count toward the stranded watchdog.
+      expect(state.slices.s.implementing_started_at).toBe(NOW);
+      expect(c.emitTransition).toHaveBeenCalledWith({ type: "slice.stage.changed", sliceId: "s", stage: "implementing" });
+    });
+
+    it("still restores pr-open for a slice that has a pull request", async () => {
+      const state = latched({ pr: { number: 5 } }, { pr: { number: 5, state: "OPEN", checks: "PENDING", mergeable: "MERGEABLE" } });
+      await tick(state, deps());
+      expect(state.slices.s.stage).toBe("pr-open");
+    });
+  });
+
+  describe("a steering verdict the pull request does not confirm", () => {
+    const clearPr = (over: Record<string, unknown> = {}) => ({
+      number: 5, url: "u", state: "OPEN", mergeable: "MERGEABLE", checks: "PASS", needs_response_count: 0,
+      head_sha: "abc123", merge_state_status: "clean", human_approval_count: 1, changes_requested_count: 0, ...over,
+    });
+    const open = (pr: Record<string, unknown>) => parked({ stage: "pr-open", pr: { number: 5 }, command: "smithy.cut" }, { pr });
+
+    it("holds the merge on the verdict and tells the operator once", async () => {
+      // What the fold reader hands babysit when the verdict is steering and Herald
+      // has no published result confirming a labelled draft.
+      const state = open(clearPr({ needs_steering: true, steering_unconfirmed: true }));
+      const d = deps();
+      const first = await tick(state, d);
+      expect(kindsOf(first.decisions)).toEqual(["pr-snapshot", "pr-steering-hold"]);
+      expect(first.res.actions.find((a) => a.action === "pr-steering-hold")?.detail).toContain("not confirmed");
+      expect(d.requestJudgement).toHaveBeenCalledTimes(1);
+      expect((d.requestJudgement as any).mock.calls[0][0]).toMatchObject({ reason: "steering_hold_unconfirmed", requestKey: "steering-hold-unconfirmed:s:5" });
+      expect((d.requestJudgement as any).mock.calls[0][0].detail).toContain("march steward report published");
+      // Held, and not repeated, on the next tick.
+      expect(kindsOf(assess(state))).toEqual(["pr-snapshot"]);
+    });
+
+    it("raises the unconfirmed-hold request again when recording it failed", async () => {
+      const state = open(clearPr({ needs_steering: true, steering_unconfirmed: true }));
+      const d = deps();
+      vi.mocked(d.requestJudgement).mockRejectedValueOnce(new Error("append failed"));
+      await expect(tick(state, d)).rejects.toThrow("append failed");
+      // The hold key is not recorded, so the decision comes back; the merge is held either way.
+      expect(state.slices.s.last_processor_action).not.toBe("pr-steering-hold");
+
+      const next = await tick(state, d);
+      expect(kindsOf(next.decisions)).toEqual(["pr-snapshot", "pr-steering-hold"]);
+      expect(d.requestJudgement).toHaveBeenCalledTimes(2);
+      expect(next.res.requests).toHaveLength(1);
+      // Recorded: held, and not raised a third time.
+      expect(kindsOf(assess(state))).toEqual(["pr-snapshot"]);
+    });
+
+    it("records the confirmed hold separately and raises no request for it", async () => {
+      const state = open(clearPr({ needs_steering: true, steering_unconfirmed: true }));
+      const d = deps();
+      await tick(state, d);
+      state.perSlice.s!.pr = clearPr({ needs_steering: true });
+      const next = await tick(state, d);
+      expect(kindsOf(next.decisions)).toEqual(["pr-snapshot", "pr-steering-hold"]);
+      expect(d.requestJudgement).toHaveBeenCalledTimes(1);
+    });
+
+    it("merges once neither the verdict nor the label holds it", () => {
+      expect(kindsOf(assess(open(clearPr({ needs_steering: false }))))).toEqual(["pr-snapshot", "pr-auto-merge"]);
+    });
+  });
+
+  describe("stranded nudge by phase", () => {
+    it("asks for the review verdict when none is recorded", () => {
+      const [d] = assess(parked({ implementing_started_at: T_30M_AGO })) as any[];
+      expect(d).toMatchObject({ kind: "steward-nudge", nudge: true, message: STRANDED_REVIEW_MESSAGE });
+      expect(d.message).toContain("march-steward:steward-review");
+      expect(d.message).toContain("march steward report review --verdict <passed|unavailable|failed|steering>");
+      expect(d.message).not.toContain("PR: <url>");
+      expect(d.detail).toContain("with no review verdict");
+    });
+
+    it("gives the publish phase its own window, then asks for the pull request", async () => {
+      // The review took 30 minutes; the publish prompt goes out now.
+      const state = parked({ implementing_started_at: T_30M_AGO, steward_nudge_sent_at: "2026-05-20T00:45:00Z", steward_nudge_count: 3 },
+        { stewardReview: review("steering") });
+      await tick(state, deps());
+      expect(state.slices.s.steward_nudge_count).toBeUndefined();
+      expect(assess(state)).toEqual([]);
+
+      // Ten minutes after the prompt with no PR: the publish nudge, counted from 1.
+      state.ts = "2026-05-20T01:10:00Z";
+      const [d] = assess(state) as any[];
+      expect(d).toMatchObject({ kind: "steward-nudge", nudge: true, alert: false, nextCount: 1, message: strandedPublishMessage("steering") });
+      expect(d.message).toContain("march-steward:steward-pr");
+      expect(d.message).toContain("march steward report published");
+      expect(d.message).toContain("march:needs-steering");
+      expect(d.message).toContain("no tracking issue");
+      expect(d.detail).toContain("asked to open the PR 10min ago");
+      expect(strandedPublishMessage("passed")).not.toContain("march:needs-steering");
+    });
+
+    it("raises the publish phase's own operator alert after the review phase raised one", async () => {
+      const state = parked({ implementing_started_at: T_30M_AGO, steward_stranded_escalated_at: "2026-05-20T00:56:00Z" },
+        { stewardReview: review("passed") });
+      await tick(state, deps());
+      (state.slices.s as any).steward_nudge_sent_at = "2026-05-20T01:20:00Z";
+      (state.slices.s as any).steward_nudge_count = 2;
+      state.ts = "2026-05-20T01:26:00Z";
+      const [d] = assess(state) as any[];
+      expect(d).toMatchObject({ kind: "steward-nudge", nudge: true, alert: true });
+      expect(d.alertRequestKey).toContain("alert-publish");
+      expect(d.alertDetail).toContain("asked to open the pull request");
+    });
   });
 });

@@ -38,6 +38,7 @@ import { resolveTesseraPort } from "../tessera/config.js";
  * hook needs the slice id / profile / Herald URL to tag its report — Castra
  * writes them per-session into `<root>/sessions/<worktree-dir>.json` at launch
  * (see {@link recordStewardSession}), keyed by the worktree the hook runs in.
+ * The same record carries the dispatch attempt id for `march steward report`.
  */
 
 const REL_SKILL_MARKER = path.join("skills", "steward-pr", "SKILL.md");
@@ -169,16 +170,25 @@ export function buildStewardSettings(
   };
 }
 
+/** The shape of a dispatch attempt id, as Hatchery's `POST /spawns` accepts it. */
+const ATTEMPT_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
 /**
  * Record the launch-time context the report hook echoes back: profile, slice
  * id, and the Herald URL to POST to. Best-effort and synchronous (the launch
  * path is sync) — a write failure must never break a launch. A no-op without a
  * slice id (nothing to tag) or worktree path (no key).
+ *
+ * `attemptId` is the dispatch attempt this session was launched for. `march
+ * steward report` sends it with each typed result, so Herald can refuse one
+ * from a Steward whose slice has since been dispatched again. It is written
+ * only when it has the attempt-id shape; a record without it still reports.
  */
 export function recordStewardSession(input: {
   readonly worktreePath: string;
   readonly profile: string;
   readonly sliceId?: string;
+  readonly attemptId?: string;
   /** Defaults to {@link resolveHeraldUrl} (the deterministic localhost port). */
   readonly heraldUrl?: string;
 }): void {
@@ -190,6 +200,7 @@ export function recordStewardSession(input: {
     const payload = {
       profile: input.profile,
       sliceId: input.sliceId,
+      ...(typeof input.attemptId === "string" && ATTEMPT_ID.test(input.attemptId) && { attemptId: input.attemptId }),
       heraldUrl: input.heraldUrl ?? resolveHeraldUrl(process.env),
     };
     fsSync.writeFileSync(

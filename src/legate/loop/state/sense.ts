@@ -3,6 +3,7 @@ import type { LoopMeta } from "../meta.js";
 import type { LoopState, MergeRequest, RequeueRequest, SliceExternalState, SmithyView } from "./types.js";
 import { looseSessionMatch, summarizeWorkers } from "../pure/session.js";
 import { DISPATCH_RECOVERY_BACKOFF_FIELD, dispatchableReady, isTerminalSlice } from "../pure/slice.js";
+import { steeringUnconfirmed, withUnconfirmedSteeringHold } from "../../../shared/steering.js";
 import { actionableLayer0Items, queueDepth } from "../pure/smithy-graph.js";
 import { prSnapshotErrored, prSnapshotNumber, type ObservedSession, type SliceState, type SystemState } from "../../../herald/events.js";
 
@@ -326,6 +327,17 @@ export function rebuildWorkingState(sys: SystemState, meta: LoopMeta): any {
       const until = Date.parse(s.escalationRetryAt);
       if (Number.isFinite(until)) dispatchRecoveryBackoff[sliceId] = until;
     }
+    // A slice held for a failed Steward review already raised its request for
+    // that review: restore the marker so a restart does not raise it again. A
+    // newer, non-failed verdict leaves it unset, so babysit releases the hold.
+    if (s.stage === "escalated" && s.escalatedReason === "steward_review_failed" &&
+        s.stewardReview?.verdict === "failed") {
+      slice.steward_review_escalated_for = s.stewardReview.at;
+    }
+    // When the slice entered `implementing`. The stranded-Steward watchdog counts
+    // from it, and it is the only safety net for a Steward that never reports a
+    // review verdict, so a restart must not reset it to "never started".
+    if (s.stage === "implementing" && s.implementingAt) slice.implementing_started_at = s.implementingAt;
     // Carry the graduated-recovery ladder rung (#412) so the rung driver (PR2)
     // resumes the walk at the right rung after a cold-start rebuild rather than
     // restarting it from zero.
@@ -417,10 +429,14 @@ export async function senseFromHerald(deps: FoldDeps, herald: HeraldInbox, prevR
     if (s.mergeRequested && !s.recovered) mergeRequests.push({ sliceId, ...s.mergeRequested });
     if (s.relaunchRequested && !s.recovered) relaunchRequests.push({ sliceId, seq: s.relaunchRequested.seq });
     const entry: SliceExternalState = {};
-    if (s.pr !== undefined) entry.pr = s.pr;
+    // A steering verdict holds the pull request until Herald recorded that the
+    // Steward applied the hold; from then on the label decides.
+    if (s.pr !== undefined) entry.pr = steeringUnconfirmed(s) ? withUnconfirmedSteeringHold(s.pr) : s.pr;
     if (s.recentOutput !== undefined) entry.recentOutput = s.recentOutput;
     if (s.stewardReport !== undefined) entry.stewardReport = s.stewardReport;
-    if (entry.pr !== undefined || entry.recentOutput !== undefined || entry.stewardReport !== undefined) perSlice[sliceId] = entry;
+    if (s.stewardReview !== undefined) entry.stewardReview = s.stewardReview;
+    if (s.stewardPublished !== undefined) entry.stewardPublished = s.stewardPublished;
+    if (Object.keys(entry).length > 0) perSlice[sliceId] = entry;
   }
 
   return {
@@ -666,6 +682,8 @@ export async function senseObserved(deps: SenseDeps, prev: SystemState): Promise
       worktree_path: s.worktreePath,
       worker_session_id: sessionId,
       stage: s.stage,
+      // The PR the Steward reported opening: discovery reads it by number.
+      steward_published: s.stewardPublished,
     };
     // #173: escalated slices are "terminal" for in-flight purposes (isTerminalSlice),
     // but Herald must still OBSERVE an open PR on an escalated slice's branch so the

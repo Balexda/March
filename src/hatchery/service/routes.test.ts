@@ -30,7 +30,6 @@ function fakeResult(): HatcherySpawnResult {
       metadataPath: "/l/j",
     },
     application: { spawnId: "spawn-1", status: "applied", touchedPaths: ["f"] },
-    commit: { spawnId: "spawn-1", branch: "recorded", commitSha: "abc", patchSha256: "def", committedAt: "2026-01-01T00:00:00Z" },
     exitCode: 0,
     summary: "ok",
   };
@@ -86,6 +85,26 @@ describe("validateSpawnRequest", () => {
   it("rejects an unknown toolchain string at the HTTP boundary", () => {
     const r = validateSpawnRequest({ prompt: "x", backend: "codex", repoPath: "/r", toolchain: "rust" });
     expect(r.ok).toBe(false);
+  });
+
+  it("accepts any Git branch name as the pull request base, and rejects what Git would refuse", () => {
+    const withBase = (baseBranch: unknown) =>
+      validateSpawnRequest({ prompt: "x", backend: "codex", repoPath: "/r", baseBranch: baseBranch as string });
+    expect(withBase("release")).toMatchObject({ ok: true, request: { baseBranch: "release" } });
+    expect(withBase(" release/été ")).toMatchObject({ ok: true, request: { baseBranch: "release/été" } });
+    for (const invalid of ["", "  ", "bad name", "a..b", "-x", "x.lock", "main^", 7]) {
+      expect(withBase(invalid)).toEqual({
+        ok: false,
+        error: "baseBranch must be a valid Git branch name (the rules of `git check-ref-format --branch`, at most 255 bytes).",
+      });
+    }
+  });
+
+  it("never takes legateTracked from the request body", () => {
+    const r = validateSpawnRequest({
+      prompt: "x", backend: "codex", repoPath: "/r", sliceId: "s-1", legateTracked: true,
+    } as Parameters<typeof validateSpawnRequest>[0]);
+    expect(r.ok && "legateTracked" in r.request).toBe(false);
   });
 
   it("rejects a non-string toolchain (would crash resolveToolchain)", () => {
@@ -220,13 +239,9 @@ it("uses the orchestration attempt as an idempotent job ID and exposes the termi
     spawnId: result.spawnId,
     status: "succeeded" as const,
     completedAt: "2026-01-01T00:00:00Z",
-    commit: result.commit,
     application: result.application,
-    pullRequest: {
-      provider: "github" as const, repository: "team/project", number: 42,
-      url: "https://github.com/team/project/pull/42", headBranch: result.commit.branch,
-      baseBranch: "main", state: "open" as const, observedAt: "2026-01-01T00:00:00Z",
-    },
+    branch: "recorded",
+    stewardSessionId: result.managerSession.sessionId,
   };
   const executor = vi.fn(async () => ({ ...result, integrationOutcome }));
   const app = await makeApp(undefined, new JobStore({ executor }));
