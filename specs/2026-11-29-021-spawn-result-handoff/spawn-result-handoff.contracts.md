@@ -141,7 +141,7 @@ The extraction result keeps its shape. It is written only when the outcome is `p
 | Aspect | Today | From User Story 2 |
 |--------|-------|-------------------|
 | Bound on `patch.patchText` | 1 MiB in UTF-8 | 16 MiB in UTF-8 |
-| Request body limit on session registration and session update, the two routes that accept an extraction result | The server default of 1 MiB | 100 MiB. JSON escaping can make a patch text up to six times larger in the request, 96 MiB at the bound, and 4 MiB is left for the result's other fields and the rest of the request. A result within the bound is never refused for its size before the check runs. |
+| Request body limit on session registration and session update, the two routes that accept an extraction result | The server default of 1 MiB | 100 MiB. JSON escaping can make a patch text up to six times larger in the request, 96 MiB at the bound, and 4 MiB is left for the result's other fields and the rest of the request. A request is never refused for the size of a patch text within the bound. It is refused for its size only when everything else in it exceeds 4 MiB. Those other fields gain no bound of their own. |
 | Where the bound applies | A request that registers or updates a session, a read of a stored row, the teardown archive | Unchanged |
 | A patch text over the bound | The request is refused as an invalid extraction result. A stored row reads as having no extraction result. | Unchanged |
 | Record shape, routes and archive sources | — | Unchanged |
