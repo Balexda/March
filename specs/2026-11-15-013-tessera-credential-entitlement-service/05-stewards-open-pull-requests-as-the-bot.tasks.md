@@ -103,6 +103,9 @@ Follow March's [vision](../../docs/vision.md) and [operating philosophy](../../d
 
 | ID | Title | Source Category | Impact | Confidence | Origin |
 |----|-------|-----------------|--------|------------|--------|
+| SD-011 | Interim PAT-backed `app` slot scope | Integration | High | Medium | spec:SD-011 |
+
+SD-011 applies to the S2 workflow-push task: while the operator token backs `app`, GitHub may accept a workflow-file push, so that task's escalation holds only once the GitHub App is configured, unless SD-011 adds an interim guard.
 
 ### Resolved
 

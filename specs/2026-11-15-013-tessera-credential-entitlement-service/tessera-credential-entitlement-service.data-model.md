@@ -95,7 +95,7 @@ Validation rules:
 | `token` | string | Yes | Installation token (`app`) or the operator PAT (`user`). |
 | `expires_at` | RFC 3339 string \| null | Yes | `null` only when a `user` token's expiry is not discoverable. |
 | `identity` | string | Yes | Login the token acts as: `<app-slug>[bot]` or the operator login. |
-| `commit_identity` | `{ name, email }` \| null | Yes | `app` only: `<app-slug>[bot]` and `<bot-user-id>+<app-slug>[bot]@users.noreply.github.com`. `null` for `user`. |
+| `commit_identity` | `{ name, email }` \| null | Yes | `app` only. From the GitHub App: `<app-slug>[bot]` and `<bot-user-id>+<app-slug>[bot]@users.noreply.github.com`. While the operator token backs `app` (spec User Story 1 scenario 8): the operator's GitHub profile name, or the login when the name is empty, and the profile's public email, or `<user-id>+<login>@users.noreply.github.com` when there is none, read from GitHub at startup. `null` for `user`. |
 | `access` | `"read" \| "write"` | Yes | Level actually granted. |
 | `repo` | `owner/name` \| null | Yes | Repository the token is scoped to; `null` for `user`. |
 

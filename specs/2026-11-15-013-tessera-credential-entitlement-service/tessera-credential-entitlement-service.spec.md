@@ -72,7 +72,7 @@ As a March service, I want to ask Tessera for a GitHub token scoped to one repos
 5. **Given** the app is not installed on the repository's owner, **When** a token is requested, **Then** the request fails with `repo_not_installed` and no broader token is issued.
 6. **Given** GitHub is unreachable, **When** a request arrives for a key with an unexpired cached token, **Then** that token is served; **and when** no unexpired token exists, **Then** the request fails with `provider_unavailable` within a bounded time.
 7. **Given** neither a GitHub App nor an operator token is configured, **When** Tessera starts, **Then** it serves, reports the provider as unconfigured, and fails app requests with `provider_unconfigured`.
-8. **Given** no GitHub App but a configured operator token, **When** a client requests `app`, **Then** Tessera serves the operator token, within the same policy checks, with the operator's login and commit identity; it never claims to be the bot.
+8. **Given** no GitHub App but a configured operator token, **When** a client requests `app`, **Then** Tessera applies the same policy checks and serves the operator token with the operator's login and commit identity (as the data model's Entitlement defines it); it never claims to be the bot. The token itself is not downscoped, so it carries the PAT's full scope (SD-011).
 
 ---
 
@@ -240,7 +240,7 @@ As an operator, I want the long-lived `GH_TOKEN` removed from every container on
 - A token revoked on GitHub while still cached in Tessera or in a client.
 - Clock skew between the Tessera container and GitHub when signing the app assertion.
 - GitHub returning a secondary rate limit on mint.
-- A steward push that changes files under `.github/workflows/`: it fails closed, because the `write` profile excludes `workflows` (SD-005), and the steward escalates.
+- A steward push that changes files under `.github/workflows/`: once the GitHub App backs `app`, it fails closed, because the `write` profile excludes `workflows` (SD-005), and the steward escalates. While the operator token backs `app`, see SD-011.
 - Tessera restarting while services hold cached tokens.
 - Operator-authored and bot-authored PRs open at the same time during migration.
 - A steward worktree whose repository cannot be resolved.
@@ -361,8 +361,7 @@ Recommended implementation sequence:
 
 | ID | Description | Source Category | Impact | Confidence | Status | Resolution |
 |----|-------------|-----------------|--------|------------|--------|------------|
-
-No open items.
+| SD-011 | While the operator token backs the `app` slot, Tessera's policy decides who gets a token, but the token is the unscoped PAT. Read-only clients (Herald, Brood, Hatchery, Statio) then hold the operator's full write scope, and the `write` profile's `workflows` exclusion (SD-005) does not apply, so a steward push touching `.github/workflows/*` can succeed if the PAT allows it. Options: (a) accept and document both as residual risks until the GitHub App is configured; (b) add a steward-side guard (for example a pre-push check in the steward Git configuration) that rejects pushes touching `.github/workflows/*` in the interim; (c) require the operator token to be a fine-grained PAT without `workflows` permission and have Tessera refuse it otherwise, subject to User Story 7's Copilot-review verification. | Integration | High | Medium | open | — |
 
 ### Resolved
 
