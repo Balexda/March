@@ -83,7 +83,8 @@
 
   - Each new or relaunched steward session holds its own key in its process environment only. No steward key exists in a file under the shared HOME or in the tmux server's global environment. Castra receives each key only in the issue response, passes it to the session and keeps no copy; no other service container ever holds one. Relaunching or removing a session makes its old key fail as `unauthorized` (AS 5.8).
   - Only `castra` can issue or revoke, and `castra` itself is denied every token request. Requests made with a session key are audited as `steward` with the session in `session_id`, separate from `subject`. Key digests survive a Tessera restart and `march up`, so running stewards keep working.
-  - If Tessera cannot issue a key, the steward launch fails with a one-line reason and no session starts. `march tessera provision` no longer writes a steward key, and existing installs remove it. Update the Tessera and Castra subsystem contracts.
+  - If Tessera cannot issue a key, the steward launch fails with a one-line reason and no session starts. `march tessera provision` no longer writes a steward key, and existing installs remove it.
+  - Hatchery's PR and integration publishers (`src/hatchery/pr-publisher.ts`, `src/hatchery/integration-publisher.ts`) and the steward launcher template stop reading `~/.march/steward/tessera-client-key` in this same task, so no step removes the file while a reader remains. Publication keeps working with the credential source IQ-003 settles. Update the Tessera and Castra subsystem contracts.
 
 - [ ] **Escalate a rejected workflow-file push**
 
@@ -123,6 +124,7 @@ The parent spec resolved these on 2026-11-29; see its Specification Debt section
 |----|----------|-------|------------|--------|
 | IQ-001 | Which launch hook preserves steward Git configuration across both new and reused worktrees? | S2 | reading code | local |
 | IQ-002 | How does Castra put the session key into the steward process environment through agent-deck, without setting it in the tmux server's global environment? | S2 | reading code | spec:SD-003 |
+| IQ-003 | Which credential do Hatchery's PR and integration publishers use once the steward key file is gone: the steward session's own key, through a call the session makes, or a Hatchery-held grant? The spec forbids any service container holding a steward key. | S2 | reading code | spec:SD-003 |
 
 ## Dependency Order
 <!-- audience: builder+ai-input; mode: reference; length: tables only; diagram: optional; examples: discouraged -->
