@@ -15,11 +15,20 @@
  *
  * With a local origin there is no Tessera call and no PR can be opened, so the
  * furthest a change gets is `pr_failed` with the patch applied and committed.
+ * That is the "next dispatch succeeds" outcome the launch-failure scenarios
+ * assert once their cause is removed.
+ *
+ * Each launch-failure class is caused the way production causes it: the daemon
+ * is unreachable, Castra or Brood is down, Tessera is unconfigured or
+ * unreachable for a GitHub origin, the agent prints a recorded expired-login
+ * error, the agent hangs past the deadline, a branch is left over, the steward
+ * checkout moves under the patch, or the origin is gone at push time.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { buildServer } from "./server.js";
@@ -44,6 +53,14 @@ const CASTRA_TOKEN = "integration-test-token";
 const CLI_PATH = resolve(import.meta.dirname, "../../../dist/cli.js");
 const AGENT_STDERR = "fake-agent: diagnostic on stderr";
 const DECLINE_MESSAGE = "Slice 1 is blocked on SD-001. No change was made.";
+/**
+ * Recorded codex output from a live spawn whose login had expired (codex exits
+ * 0 when its turn fails). Replayed verbatim by the stand-in agent, never typed.
+ */
+const RECORDED_EXPIRED_LOGIN = fs.readFileSync(resolve(
+  import.meta.dirname,
+  "../../templates/skills/march.debug/scripts/fixtures/hatchery-logs/hatchery-spawns/20260603-39888a/spawn-output.log",
+), "utf-8").trimEnd();
 
 /**
  * The stand-in agent CLI, installed as both `codex` and `claude`. It reads its
@@ -82,6 +99,26 @@ case "$prompt" in
   *LANE_SCENARIO=quote-exit3*)
     say "The scaffold prints '${NO_COMMIT_LINE}' when nothing changed."
     exit 3 ;;
+  *LANE_SCENARIO=own-line-exit3*)
+    say "${DECLINE_MESSAGE}"
+    echo '${NO_COMMIT_LINE}'
+    exit 3 ;;
+  *LANE_SCENARIO=expired-login*)
+    cat <<'RECORDED'
+${RECORDED_EXPIRED_LOGIN}
+RECORDED
+    ;;
+  *LANE_SCENARIO=hang*)
+    sleep 600 ;;
+  *LANE_SCENARIO=empty-commit*)
+    git commit -q --allow-empty -m "an empty commit"
+    say "Committed nothing." ;;
+  *LANE_SCENARIO=conflict*)
+    # Long enough for the test to move the steward checkout under the snapshot.
+    sleep 8
+    printf 'agent edit\n' > README.md
+    git commit -qam "agent edits README"
+    say "Edited README.md." ;;
   *)
     echo "fake-agent: no LANE_SCENARIO in prompt" >&2
     exit 41 ;;
@@ -147,6 +184,13 @@ describe.skipIf(!sqliteAvailable || skipWithoutDocker(probe))("hatchery service 
     "MARCH_HATCHERY_PARK_FAILED",
     "CASTRA_URL",
     "CASTRA_API_TOKEN",
+    "MARCH_STEWARD_TIMEOUT_MS",
+    "MARCH_TESSERA_URL",
+    "MARCH_TESSERA_CLIENT_KEY",
+    "MARCH_TESSERA_CLIENT_KEY_FILE",
+    "MARCH_TESSERA_GH_TOKEN_FALLBACK",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
   ] as const;
   let savedKeys: Record<string, string | undefined>;
   let basePath: string;
@@ -207,6 +251,12 @@ describe.skipIf(!sqliteAvailable || skipWithoutDocker(probe))("hatchery service 
     const remote = path.join(caseDir, "remote.git");
     git(repoRoot, "init", "-q", "--bare", remote);
     git(repoRoot, "remote", "add", "origin", remote);
+    // Like a real clone: main is on origin and origin/HEAD names it. Without
+    // origin/HEAD, a local origin gives the branch-safety check no default
+    // branch, and every leftover branch reads as diverged.
+    git(repoRoot, "push", "-q", "origin", "main");
+    git(repoRoot, "fetch", "-q", "origin");
+    git(repoRoot, "remote", "set-head", "origin", "main");
     return repoRoot;
   }
 
@@ -237,9 +287,12 @@ if [ "$1" = "launch" ]; then
   done
   SAFE_BRANCH=$(printf '%s' "$BRANCH" | tr '/' '-')
   WORKTREE="$(dirname "$REPO")/agent-deck-worktrees/feature-$SAFE_BRANCH"
+  # agent-deck creates the worktree branch with a feature/ prefix, and fails
+  # the launch (with git's own message) when that branch already exists.
+  LOCAL_BRANCH="feature/\${BRANCH#feature/}"
   mkdir -p "$(dirname "$WORKTREE")"
-  git -C "$REPO" worktree add -q -b "$BRANCH" "$WORKTREE" HEAD
-  printf '{"id":"manager-session","title":"%s","group":"%s","worktree_branch":"%s","worktree_path":"%s","created_at":"2026-05-14T00:00:00Z"}\\n' "$TITLE" "$GROUP" "$BRANCH" "$WORKTREE" > "${invocationLog}.session.json"
+  git -C "$REPO" worktree add -q -b "$LOCAL_BRANCH" "$WORKTREE" HEAD || exit 1
+  printf '{"id":"manager-session","title":"%s","group":"%s","worktree_branch":"%s","worktree_path":"%s","created_at":"2026-05-14T00:00:00Z"}\\n' "$TITLE" "$GROUP" "$LOCAL_BRANCH" "$WORKTREE" > "${invocationLog}.session.json"
   exit 0
 fi
 if [ "$1" = "list" ]; then
@@ -277,14 +330,46 @@ exit 0
     readonly agentDeckLog: string;
   }
 
+  interface StackOptions {
+    readonly park?: boolean;
+    readonly homeIsFile?: boolean;
+    /** A GitHub-shaped origin URL: the base pin then asks Tessera for a token first. */
+    readonly githubOrigin?: string;
+    /** Tessera client configuration; unset means Tessera is unconfigured. */
+    readonly tessera?: { readonly url: string; readonly key: string };
+  }
+
+  /** Stand up a real Castra whose adapter shells out to the agent-deck stub on PATH. */
+  async function startCastra(): Promise<void> {
+    const castra = buildCastraServer({ adapter: createAgentDeckAdapter(), token: CASTRA_TOKEN, logger: false });
+    await castra.listen({ port: 0, host: "127.0.0.1" });
+    castraApp = castra;
+    const address = castra.server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    process.env.CASTRA_URL = `http://127.0.0.1:${port}`;
+    process.env.CASTRA_API_TOKEN = CASTRA_TOKEN;
+  }
+
+  /** Stand up a real Brood (in-memory registry) and point the worker at it. */
+  async function startBrood(): Promise<void> {
+    brood = await buildBroodServer({ logger: silentLogger, storeOptions: { dbPath: ":memory:" } });
+    process.env.MARCH_BROOD_URL = await brood.app.listen({ port: 0, host: "127.0.0.1" });
+  }
+
+  async function stopBrood(): Promise<void> {
+    await brood?.app.close();
+    brood?.store.close();
+    brood = undefined;
+  }
+
   /**
    * Point the worker's environment at the disposable daemon and the stubs, then
-   * stand up a real Castra (whose adapter shells out to the agent-deck stub on
-   * PATH), a real Brood and the Hatchery service. Everything is set on
-   * process.env BEFORE the first submit, because the worker copies it.
+   * stand up a real Castra, a real Brood and the Hatchery service. Everything
+   * is set on process.env BEFORE the first submit, because the worker copies it.
    */
-  async function startStack(options: { park?: boolean; homeIsFile?: boolean } = {}): Promise<Stack> {
+  async function startStack(options: StackOptions = {}): Promise<Stack> {
     const repoRoot = makeRealRepo();
+    if (options.githubOrigin) git(repoRoot, "remote", "set-url", "origin", options.githubOrigin);
     const home = path.join(caseDir, "home");
     fs.mkdirSync(home);
     const codexHome = path.join(home, "codex-home");
@@ -302,17 +387,22 @@ exit 0
     if (options.park) process.env.MARCH_HATCHERY_PARK_FAILED = "1";
     else delete process.env.MARCH_HATCHERY_PARK_FAILED;
     process.env.MARCH_HATCHERY_WORKER_ENTRY = CLI_PATH;
+    delete process.env.MARCH_STEWARD_TIMEOUT_MS;
+    // Never the operator's Tessera or an ambient GitHub token: a lane spawn
+    // reaches Tessera only when a scenario configures one, and never GitHub.
+    for (const key of ["MARCH_TESSERA_CLIENT_KEY_FILE", "MARCH_TESSERA_GH_TOKEN_FALLBACK", "GH_TOKEN", "GITHUB_TOKEN"]) {
+      delete process.env[key];
+    }
+    if (options.tessera) {
+      process.env.MARCH_TESSERA_URL = options.tessera.url;
+      process.env.MARCH_TESSERA_CLIENT_KEY = options.tessera.key;
+    } else {
+      delete process.env.MARCH_TESSERA_URL;
+      delete process.env.MARCH_TESSERA_CLIENT_KEY;
+    }
 
-    const castra = buildCastraServer({ adapter: createAgentDeckAdapter(), token: CASTRA_TOKEN, logger: false });
-    await castra.listen({ port: 0, host: "127.0.0.1" });
-    castraApp = castra;
-    const address = castra.server.address();
-    const port = typeof address === "object" && address ? address.port : 0;
-    process.env.CASTRA_URL = `http://127.0.0.1:${port}`;
-    process.env.CASTRA_API_TOKEN = CASTRA_TOKEN;
-
-    brood = await buildBroodServer({ logger: silentLogger, storeOptions: { dbPath: ":memory:" } });
-    process.env.MARCH_BROOD_URL = await brood.app.listen({ port: 0, host: "127.0.0.1" });
+    await startCastra();
+    await startBrood();
     app = (await buildServer({ logger: silentLogger })).app;
     return { repoRoot, home, agentDeckLog };
   }
@@ -327,14 +417,18 @@ exit 0
     throw new Error("spawn job did not finish in time");
   }
 
-  async function spawn(stack: Stack, payload: Record<string, unknown>): Promise<JobRecord> {
+  async function submit(stack: Stack, payload: Record<string, unknown>): Promise<string> {
     const res = await app!.inject({
       method: "POST",
       url: "/spawns",
       payload: { repoPath: stack.repoRoot, ...payload },
     });
     expect(res.statusCode, res.body).toBe(202);
-    return poll((res.json() as { id: string }).id);
+    return (res.json() as { id: string }).id;
+  }
+
+  async function spawn(stack: Stack, payload: Record<string, unknown>): Promise<JobRecord> {
+    return poll(await submit(stack, payload));
   }
 
   function failureReason(job: JobRecord): string | undefined {
@@ -353,41 +447,77 @@ exit 0
     return path.join(path.dirname(stack.repoRoot), "agent-deck-worktrees", `feature-${branch.replace(/\//g, "-")}`);
   }
 
-  function branchExists(stack: Stack, branch: string): boolean {
+  /** The local branch agent-deck creates for a dispatch branch. */
+  const localBranch = (branch: string) => `feature/${branch}`;
+
+  function branchExists(stack: Stack, ref: string): boolean {
     try {
-      git(stack.repoRoot, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`);
+      git(stack.repoRoot, "rev-parse", "--verify", "--quiet", `refs/heads/${ref}`);
       return true;
     } catch {
       return false;
     }
   }
 
-  async function expectChangeLanded(backend: string, scenario: "commit" | "edit"): Promise<void> {
-    const stack = await startStack();
-    const branch = `smithy/cut/${backend}-${scenario}`;
-    const job = await spawn(stack, { backend, prompt: `LANE_SCENARIO=${scenario}`, title: "manager title", branch });
+  /** What the job, the integration outcome and the operator-facing text report. */
+  interface Reported {
+    readonly class: string;
+    readonly retry: string;
+    /** The bounded reason code (`march_hatchery_dispatches_total{reason}`). */
+    readonly reason?: string;
+    readonly failureReason: string;
+    /** The job's `error.message`: the integration diagnostic, a fixed string. */
+    readonly message: string;
+  }
 
-    // The patch the worker produced was applied and committed in the steward
-    // worktree; only publishing a PR (no GitHub remote) failed.
+  function expectReported(job: JobRecord, expected: Reported): void {
+    expect(job.status, JSON.stringify(job.result)).toBe("failed");
+    expect(job.error?.failure, JSON.stringify(job.error)).toMatchObject({
+      class: expected.class, retry: expected.retry, ...(expected.reason && { reason: expected.reason }),
+    });
+    expect(failureReason(job), JSON.stringify(job.integrationOutcome)).toBe(expected.failureReason);
+    expect(job.error?.message).toBe(expected.message);
+  }
+
+  /** No worker container or image was created for this job's spawn. */
+  function expectNoContainer(job: JobRecord): void {
+    const spawnId = job.integrationOutcome?.spawnId;
+    expect(spawnId).toBeTruthy();
+    expect(daemon!.docker(["ps", "-aq", "--filter", `name=march-spawn-${spawnId}`])).toBe("");
+  }
+
+  /**
+   * The lane's success: the worker's patch was applied and committed in the
+   * steward worktree; only publishing a PR (no GitHub remote) failed.
+   */
+  async function expectLanded(stack: Stack, job: JobRecord, branch: string, backend: string): Promise<void> {
+    const ref = localBranch(branch);
     expect(job.status, JSON.stringify(job.error)).toBe("failed");
-    expect(job.integrationOutcome).toMatchObject({
+    expect(job.integrationOutcome, JSON.stringify(job.error)).toMatchObject({
       status: "failed",
       failureReason: "pr_failed",
       application: { status: "applied", touchedPaths: ["generated.txt"], appliedAt: expect.any(String) },
-      commit: { branch, commitSha: expect.stringMatching(/^[0-9a-f]{40}$/) },
+      commit: { branch: ref, commitSha: expect.stringMatching(/^[0-9a-f]{40}$/) },
     });
     expect(job.error?.failure).toMatchObject({ class: "pr_failed", retry: "auto" });
     expect(await new BroodClient().readIntegrationAttempt(job.id)).toMatchObject({
       spawnId: job.integrationOutcome?.spawnId,
       outcome: job.integrationOutcome,
     });
-
+    const agent = backend === "codex" ? "codex" : "claude";
     const worktree = managerWorktree(stack, branch);
-    expect(fs.readFileSync(path.join(worktree, "generated.txt"), "utf-8")).toBe(`generated by ${backend === "codex" ? "codex" : "claude"}\n`);
+    expect(fs.readFileSync(path.join(worktree, "generated.txt"), "utf-8")).toBe(`generated by ${agent}\n`);
     const commitSha = job.integrationOutcome!.commit!.commitSha;
-    expect(git(stack.repoRoot, "rev-parse", `refs/heads/${branch}`)).toBe(commitSha);
+    expect(git(stack.repoRoot, "rev-parse", `refs/heads/${ref}`)).toBe(commitSha);
     expect(git(stack.repoRoot, "show", "--format=", "--name-only", commitSha)).toBe("generated.txt");
-    expect(git(stack.repoRoot, "show", `${commitSha}:generated.txt`)).toBe(`generated by ${backend === "codex" ? "codex" : "claude"}`);
+    expect(git(stack.repoRoot, "show", `${commitSha}:generated.txt`)).toBe(`generated by ${agent}`);
+  }
+
+  async function expectChangeLanded(backend: string, scenario: "commit" | "edit"): Promise<void> {
+    const stack = await startStack();
+    const branch = `smithy/cut/${backend}-${scenario}`;
+    const job = await spawn(stack, { backend, prompt: `LANE_SCENARIO=${scenario}`, title: "manager title", branch });
+    await expectLanded(stack, job, branch, backend);
 
     // What Hatchery read back from the container: the scaffold's patch line,
     // and only the container's stdout.
@@ -401,20 +531,24 @@ exit 0
     expect(agentDeck).toMatch(/^-p default session send manager-session /m);
   }
 
+  const DECLINED: Reported = {
+    class: "agent_declined", retry: "until_input_changes", reason: "agent_declined",
+    failureReason: "spawn_failed", message: "The agent made no change and declined the task.",
+  };
+  const WORKER_EXIT: Reported = {
+    class: "worker_exit", retry: "auto", reason: "worker_exit",
+    failureReason: "spawn_failed", message: "The worker exited with an error before producing a patch.",
+  };
+
   /** Assert a decline, and that the failed attempt left no worktree or branch behind. */
   function expectDeclined(stack: Stack, job: JobRecord, backend: string): void {
-    expect(job.status).toBe("failed");
-    expect(job.error?.failure).toMatchObject({ class: "agent_declined", retry: "until_input_changes" });
+    expectReported(job, DECLINED);
     // The agent's own last message is the evidence, for the backend whose
     // output the classifier parses. claude's `--output-format json` result is
     // not recognised by `lastAgentMessage` (reported as a finding).
     if (backend === "codex") {
       expect(job.error?.failure?.evidence?.agentMessage).toBe(DECLINE_MESSAGE);
     }
-    // Known wrong name, kept as-is here: the decline's integration reason and
-    // message still say extraction_rejected / "did not yield an eligible patch".
-    expect(failureReason(job)).toBe("extraction_rejected");
-    expect(job.error?.message).toBe("Spawn output did not yield an eligible patch.");
     const output = spawnOutput(stack, job);
     expect(output.split("\n")).toContain(NO_COMMIT_LINE);
     expect(output).not.toContain(AGENT_STDERR);
@@ -430,7 +564,7 @@ exit 0
       const branch = `smithy/cut/${backend}-decline`;
       const job = await spawn(stack, { backend, prompt: "LANE_SCENARIO=decline", branch });
       expectDeclined(stack, job, backend);
-      expect(branchExists(stack, branch)).toBe(false);
+      expect(branchExists(stack, localBranch(branch))).toBe(false);
       expect(fs.existsSync(managerWorktree(stack, branch))).toBe(false);
       expect(fs.readFileSync(stack.agentDeckLog, "utf-8")).toMatch(
         /^-p default session remove manager-session --prune-worktree --force$/m,
@@ -446,30 +580,31 @@ exit 0
     const stack = await startStack();
     const branch = "smithy/cut/crash";
     const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=crash", branch });
-    expect(job.status).toBe("failed");
-    expect(job.error?.failure).toMatchObject({ class: "worker_exit", retry: "auto" });
-    // Known wrong name (see expectDeclined): every worker exit is reported as
-    // extraction_rejected with the "no eligible patch" text.
-    expect(failureReason(job)).toBe("extraction_rejected");
-    expect(job.error?.message).toBe("Spawn output did not yield an eligible patch.");
+    expectReported(job, WORKER_EXIT);
     const output = spawnOutput(stack, job);
     expect(output).toContain("fake-agent: crashing");
     expect(output).not.toContain(NO_COMMIT_LINE + "\n");
-    expect(branchExists(stack, branch)).toBe(false);
+    expect(branchExists(stack, localBranch(branch))).toBe(false);
   }, 180_000);
 
   it("codex: an agent that quotes the no-commit line and exits 3 itself is a worker_exit, not a decline", async () => {
     const stack = await startStack();
     const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=quote-exit3", branch: "smithy/cut/quote" });
-    expect(job.status).toBe("failed");
-    expect(job.error?.failure).toMatchObject({ class: "worker_exit", retry: "auto" });
-    // Known wrong name (see expectDeclined): every worker exit is reported as
-    // extraction_rejected with the "no eligible patch" text.
-    expect(failureReason(job)).toBe("extraction_rejected");
-    expect(job.error?.message).toBe("Spawn output did not yield an eligible patch.");
+    expectReported(job, WORKER_EXIT);
     const output = spawnOutput(stack, job);
     expect(output).toContain(NO_COMMIT_LINE);
     expect(output.split("\n")).not.toContain(NO_COMMIT_LINE);
+  }, 180_000);
+
+  it("codex: an agent that prints the no-commit line on its own line and exits 3 is a decline", async () => {
+    // The scaffold passes an agent's own exit 3 through, and the line is the
+    // scaffold's whole contract: Hatchery cannot tell who printed it. Held as a
+    // decline on purpose. A real agent CLI's own output is structured (codex
+    // JSON events, claude's one result object), so a bare line on stdout is a
+    // deliberate verdict, and the hold is reversible (Retry now, or a plan edit).
+    const stack = await startStack();
+    const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=own-line-exit3", branch: "smithy/cut/own-line" });
+    expectDeclined(stack, job, "codex");
   }, 180_000);
 
   it("codex: the same request after a decline is accepted and reaches the same result", async () => {
@@ -480,7 +615,7 @@ exit 0
     const second = await spawn(stack, request);
     expectDeclined(stack, second, "codex");
     expect(second.integrationOutcome?.spawnId).not.toBe(first.integrationOutcome?.spawnId);
-    expect(branchExists(stack, request.branch)).toBe(false);
+    expect(branchExists(stack, localBranch(request.branch))).toBe(false);
   }, 300_000);
 
   it("codex: with parking on, each decline is parked aside, the next is not blocked, and the cap keeps the first and latest", async () => {
@@ -493,7 +628,7 @@ exit 0
       expectDeclined(stack, job, "codex");
       jobs.push(job);
       // The canonical names are freed for the next dispatch.
-      expect(branchExists(stack, branch)).toBe(false);
+      expect(branchExists(stack, localBranch(branch))).toBe(false);
       expect(fs.existsSync(managerWorktree(stack, branch))).toBe(false);
     }
     const [first, middle, latest] = jobs.map((job) => job.integrationOutcome!.spawnId!);
@@ -515,12 +650,224 @@ exit 0
     expect(manifests).toEqual([`${first}.json`, `${latest}.json`].sort());
   }, 420_000);
 
-  it("a spawn-record write failure prunes the manager session before any container runs", async () => {
+  it("a spawn-record write failure is a persistence failure, and prunes the manager session before any container runs", async () => {
     const stack = await startStack({ homeIsFile: true });
     const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=commit" });
-    expect(job.status).toBe("failed");
+    expectReported(job, {
+      class: "persistence", retry: "auto", reason: "persistence",
+      failureReason: "spawn_failed", message: "Hatchery could not record the spawn.",
+    });
+    expectNoContainer(job);
     const agentDeck = fs.readFileSync(stack.agentDeckLog, "utf-8");
     expect(agentDeck).toMatch(/^-p default launch /m);
     expect(agentDeck).toMatch(/^-p default session remove manager-session --prune-worktree --force$/m);
   }, 60_000);
+
+  // ── Launch-failure classes, caused for real ───────────────────────────────
+
+  it("docker_error: the daemon is unreachable; retried, and the next dispatch succeeds once it is back", async () => {
+    const stack = await startStack();
+    const request = { backend: "codex", prompt: "LANE_SCENARIO=commit", branch: "smithy/cut/no-daemon", sliceId: "lane-no-daemon" };
+    // What a stopped daemon looks like to the client: nothing listens on the socket.
+    process.env.DOCKER_HOST = `unix://${path.join(caseDir, "no-daemon.sock")}`;
+    const job = await spawn(stack, request);
+    expectReported(job, {
+      class: "docker_error", retry: "auto", reason: "docker_error",
+      failureReason: "spawn_failed", message: "Docker could not build or run the worker container.",
+    });
+    expect(branchExists(stack, localBranch(request.branch))).toBe(false);
+
+    Object.assign(process.env, daemon!.clientEnv);
+    await expectLanded(stack, await spawn(stack, request), request.branch, "codex");
+  }, 240_000);
+
+  it("castra_error: Castra is down; retried, and the next dispatch succeeds once it is back", async () => {
+    const stack = await startStack();
+    const request = { backend: "codex", prompt: "LANE_SCENARIO=commit", branch: "smithy/cut/no-castra", sliceId: "lane-no-castra" };
+    await castraApp!.close();
+    castraApp = undefined;
+    const job = await spawn(stack, request);
+    expectReported(job, {
+      class: "castra_error", retry: "auto", reason: "castra_error",
+      failureReason: "spawn_failed", message: "Castra could not launch the Steward session.",
+    });
+    expectNoContainer(job);
+
+    await startCastra();
+    await expectLanded(stack, await spawn(stack, request), request.branch, "codex");
+  }, 240_000);
+
+  it("persistence: Brood is down; retried, and the next dispatch succeeds once it is back", async () => {
+    const stack = await startStack();
+    const request = { backend: "codex", prompt: "LANE_SCENARIO=commit", branch: "smithy/cut/no-brood", sliceId: "lane-no-brood" };
+    await stopBrood();
+    const job = await spawn(stack, request);
+    expectReported(job, {
+      class: "persistence", retry: "auto", reason: "persistence",
+      failureReason: "persistence", message: "Brood could not confirm the integration attempt or its outcome.",
+    });
+    expect(branchExists(stack, localBranch(request.branch))).toBe(false);
+
+    await startBrood();
+    await expectLanded(stack, await spawn(stack, request), request.branch, "codex");
+  }, 240_000);
+
+  it("auth: Tessera is unconfigured for a GitHub origin; nothing reaches GitHub and no container runs", async () => {
+    const stack = await startStack({ githubOrigin: "https://github.com/march-lane/fixture.git" });
+    const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=commit", branch: "smithy/cut/no-tessera" });
+    expectReported(job, {
+      class: "auth", retry: "auto", reason: "tessera:unconfigured",
+      failureReason: "spawn_failed", message: "A credential is missing or was rejected (Tessera, or the agent's login).",
+    });
+    expectNoContainer(job);
+  }, 120_000);
+
+  it("tessera_unreachable: Tessera is configured but not listening; no container runs", async () => {
+    const closed = net.createServer();
+    await new Promise<void>((r) => closed.listen(0, "127.0.0.1", () => r()));
+    const port = (closed.address() as net.AddressInfo).port;
+    await new Promise<void>((r) => closed.close(() => r()));
+    const stack = await startStack({
+      githubOrigin: "https://github.com/march-lane/fixture.git",
+      tessera: { url: `http://127.0.0.1:${port}`, key: "lane-client-key" },
+    });
+    const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=commit", branch: "smithy/cut/tessera-down" });
+    expectReported(job, {
+      class: "tessera_unreachable", retry: "auto", reason: "tessera:unreachable",
+      failureReason: "spawn_failed", message: "Hatchery could not reach Tessera or GitHub to pin the worker's base.",
+    });
+    expectNoContainer(job);
+  }, 120_000);
+
+  it("auth: the agent's recorded expired-login output; the next dispatch succeeds once the login works", async () => {
+    const stack = await startStack();
+    const branch = "smithy/cut/expired-login";
+    const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=expired-login", branch, sliceId: "lane-login" });
+    expectReported(job, {
+      class: "auth", retry: "auto", reason: "auth",
+      failureReason: "spawn_failed", message: "A credential is missing or was rejected (Tessera, or the agent's login).",
+    });
+    // What the spawn breaker reads.
+    expect(job.error?.agentFailureReason).toBe("auth");
+    expect(spawnOutput(stack, job)).toContain("refresh token was already used");
+
+    await expectLanded(stack, await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=commit", branch, sliceId: "lane-login" }), branch, "codex");
+  }, 240_000);
+
+  it("timeout: the agent hangs past the deadline; the leftover branch is cleared, then a dispatch succeeds", async () => {
+    const stack = await startStack();
+    const branch = "smithy/cut/hang";
+    process.env.MARCH_STEWARD_TIMEOUT_MS = "30000";
+    const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=hang", branch, sliceId: "lane-hang" });
+    expectReported(job, {
+      class: "timeout", retry: "auto", reason: "timeout",
+      failureReason: "timeout", message: "The Steward integration timed out.",
+    });
+
+    // A timed-out spawn's Steward is stopped, but its worktree and branch are
+    // kept (the attempt may still be running). The next dispatch collides on
+    // that clean branch: Hatchery removes it and reports a retried collision,
+    // and the dispatch after that succeeds.
+    delete process.env.MARCH_STEWARD_TIMEOUT_MS;
+    expect(branchExists(stack, localBranch(branch))).toBe(true);
+    const request = { backend: "codex", prompt: "LANE_SCENARIO=commit", branch, sliceId: "lane-hang" };
+    const collided = await spawn(stack, request);
+    expectReported(collided, {
+      class: "branch_collision", retry: "auto", reason: "branch_collision",
+      failureReason: "spawn_failed", message: "The dispatch branch already exists.",
+    });
+    expect(collided.error?.failure?.evidence).toMatchObject({ verdict: "safe:orphan-ref" });
+    await expectLanded(stack, await spawn(stack, request), branch, "codex");
+  }, 300_000);
+
+  /** Leave `feature/<branch>` behind with one commit that is not on origin. */
+  function leaveUnpushedBranch(stack: Stack, branch: string): string {
+    const scratch = path.join(caseDir, "leftover");
+    git(stack.repoRoot, "worktree", "add", "-q", "-b", localBranch(branch), scratch, "HEAD");
+    fs.writeFileSync(path.join(scratch, "leftover.txt"), "work that was never pushed\n");
+    git(scratch, "add", "leftover.txt");
+    git(scratch, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "unpushed work");
+    const sha = git(scratch, "rev-parse", "HEAD");
+    git(stack.repoRoot, "worktree", "remove", scratch);
+    return sha;
+  }
+
+  it("branch_collision: a leftover branch with unpushed work is held for the operator, then dispatches once it is gone", async () => {
+    const stack = await startStack();
+    const request = { backend: "codex", prompt: "LANE_SCENARIO=commit", branch: "smithy/cut/leftover", sliceId: "lane-leftover" };
+    const sha = leaveUnpushedBranch(stack, request.branch);
+    const job = await spawn(stack, request);
+    expectReported(job, {
+      class: "branch_collision", retry: "operator", reason: "branch_collision",
+      failureReason: "spawn_failed", message: "The dispatch branch already exists.",
+    });
+    expect(job.error?.failure?.evidence).toMatchObject({ branch: localBranch(request.branch), commits: [sha], commitCount: 1 });
+    // The unpushed work is never touched.
+    expect(git(stack.repoRoot, "rev-parse", `refs/heads/${localBranch(request.branch)}`)).toBe(sha);
+
+    git(stack.repoRoot, "branch", "-D", localBranch(request.branch));
+    await expectLanded(stack, await spawn(stack, request), request.branch, "codex");
+  }, 240_000);
+
+  it("branch_collision: a leftover branch with no unique commits is removed by Hatchery, and the next dispatch succeeds", async () => {
+    const stack = await startStack();
+    const request = { backend: "codex", prompt: "LANE_SCENARIO=commit", branch: "smithy/cut/orphan", sliceId: "lane-orphan" };
+    git(stack.repoRoot, "branch", localBranch(request.branch));
+    const job = await spawn(stack, request);
+    expectReported(job, {
+      class: "branch_collision", retry: "auto", reason: "branch_collision",
+      failureReason: "spawn_failed", message: "The dispatch branch already exists.",
+    });
+    expect(job.error?.failure?.evidence).toMatchObject({ verdict: "safe:orphan-ref" });
+    expect(branchExists(stack, localBranch(request.branch))).toBe(false);
+    await expectLanded(stack, await spawn(stack, request), request.branch, "codex");
+  }, 240_000);
+
+  it("patch_conflict: the steward checkout changes the patched file after the snapshot", async () => {
+    const stack = await startStack();
+    const branch = "smithy/cut/conflict";
+    const id = await submit(stack, { backend: "codex", prompt: "LANE_SCENARIO=conflict", branch });
+    // Once the worker is running (its snapshot taken), move the checkout.
+    for (let i = 0; daemon!.docker(["ps", "-q", "--filter", "name=march-spawn-"]) === ""; i++) {
+      if (i > 600) throw new Error("worker container never started");
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const worktree = managerWorktree(stack, branch);
+    fs.writeFileSync(path.join(worktree, "README.md"), "steward edit\n");
+    git(worktree, "-c", "commit.gpgsign=false", "commit", "-qam", "steward edits README");
+    const job = await poll(id);
+    expectReported(job, {
+      class: "patch_conflict", retry: "auto", reason: "patch_conflict",
+      failureReason: "patch_conflict", message: "The validated patch could not be applied to the Steward checkout.",
+    });
+  }, 180_000);
+
+  it("extraction_rejected: the worker commits an empty change, so the patch line carries no patch", async () => {
+    const stack = await startStack();
+    const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=empty-commit", branch: "smithy/cut/empty" });
+    expectReported(job, {
+      class: "extraction_rejected", retry: "auto", reason: "extraction_rejected",
+      failureReason: "extraction_rejected", message: "Spawn output did not yield an eligible patch.",
+    });
+    expect(spawnOutput(stack, job).split("\n").some((line) => line.startsWith(`${PATCH_SENTINEL}:`))).toBe(true);
+  }, 180_000);
+
+  it("push_failed: the origin is gone at push time; the commit is kept, and the next dispatch resumes it", async () => {
+    const stack = await startStack();
+    const request = { backend: "codex", prompt: "LANE_SCENARIO=commit", branch: "smithy/cut/no-origin", sliceId: "lane-no-origin" };
+    const remote = path.join(caseDir, "remote.git");
+    fs.rmSync(remote, { recursive: true, force: true });
+    const job = await spawn(stack, request);
+    expectReported(job, {
+      class: "push_failed", retry: "auto", reason: "push_failed",
+      failureReason: "push_failed", message: "The integration commit could not be pushed.",
+    });
+    const commitSha = job.integrationOutcome?.commit?.commitSha;
+    expect(commitSha).toMatch(/^[0-9a-f]{40}$/);
+    expect(git(stack.repoRoot, "rev-parse", `refs/heads/${localBranch(request.branch)}`)).toBe(commitSha);
+
+    git(stack.repoRoot, "init", "-q", "--bare", remote);
+    const next = await spawn(stack, request);
+    expect(next.integrationOutcome).toMatchObject({ failureReason: "pr_failed", commit: { commitSha } });
+  }, 240_000);
 });

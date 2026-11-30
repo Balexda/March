@@ -131,9 +131,14 @@ fenced attempts, and late results other than a timeout return 409. Success
 requires a tracked spawn, the application result, the exact Git branch and
 commit SHA, and the PR record. A failure includes `completedAt`,
 `failureReason`, a redacted diagnostic of at most 500 characters, and any
-available artifact identifiers. Stable reasons are `extraction_rejected`,
-`missing_lifecycle`, `patch_conflict`, `commit_failed`, `push_failed`,
-`pr_failed`, `timeout`, and `persistence`.
+available artifact identifiers. Stable reasons are `spawn_failed`,
+`extraction_rejected`, `missing_lifecycle`, `patch_conflict`, `commit_failed`,
+`push_failed`, `pr_failed`, `timeout`, and `persistence`. `spawn_failed` means
+the spawn failed before its worker produced a patch (Castra, Docker, Tessera,
+the agent, a leftover branch); Hatchery's job record names the launch-failure
+class, and the diagnostic is that class's fixed text. `extraction_rejected` is
+only a worker patch that was produced and then refused. A Brood older than
+`spawn_failed` rejects it, so Brood is upgraded with or before Hatchery.
 
 `POST /integration-attempts/:attemptId/confirm-failure` returns the attempt
 state after an atomic decision. An existing outcome wins. Otherwise Brood

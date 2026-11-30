@@ -59,6 +59,8 @@ durable failure or fences an attempt without an outcome. When the attempt
 matches the current dispatch, the fold stores `integrationFailure`
 and moves the slice to `escalated` with reason `hatchery_dispatch_failed`.
 The failure has a null spawn ID when no spawn was linked or reported.
+`POST /events` validates the outcome with Brood's parser, so its
+`failureReason` is one of Brood's stable reasons, `spawn_failed` included.
 A `slice.escalated` transition may carry a `failure` (the Hatchery launch-failure
 `{ class, retry, reason, evidence? }`, see the Hatchery contract). `POST /events`
 rejects an unknown class or retry policy and stores only the bounded evidence

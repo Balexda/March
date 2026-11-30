@@ -2,7 +2,7 @@ import { BroodClient } from "../brood/service/client.js";
 import type { PrIntegrationResult } from "../brood/service/types.js";
 import type { AgentFailureReason } from "../observability/agent-output.js";
 import type { PublicationFailure } from "./integration-publisher.js";
-import type { LaunchFailure } from "./launch-failure.js";
+import type { LaunchFailure, LaunchFailureClass } from "./launch-failure.js";
 import type { PatchApplicationResult } from "./spawn-handoff.js";
 import { buildTraceparent, spanIdForDispatch, traceIdForDispatch } from "../observability/trace-ids.js";
 import type { DispatchTrace } from "../observability/spawn-trace.js";
@@ -14,6 +14,7 @@ type Artifacts = Pick<FailedOutcome, "application" | "commit" | "pullRequest" |
   "stewardSessionId" | "worktreePath" | "artifactsDir">;
 
 const diagnostics: Record<FailureReason, string> = {
+  spawn_failed: "The spawn failed before the worker produced a patch.",
   extraction_rejected: "Spawn output did not yield an eligible patch.",
   missing_lifecycle: "Brood has no lifecycle record for this spawn.",
   patch_conflict: "The validated patch could not be applied to the Steward checkout.",
@@ -23,6 +24,37 @@ const diagnostics: Record<FailureReason, string> = {
   timeout: "The Steward integration timed out.",
   persistence: "Brood could not confirm the integration attempt or its outcome.",
 };
+
+/**
+ * The fixed diagnostic of a `spawn_failed` outcome, per launch-failure class, so
+ * the text an operator reads names what failed without echoing raw subprocess
+ * output. Classes that have their own integration reason use its diagnostic.
+ */
+const SPAWN_FAILED_DIAGNOSTICS: Readonly<Record<LaunchFailureClass, string>> = {
+  castra_error: "Castra could not launch the Steward session.",
+  docker_error: "Docker could not build or run the worker container.",
+  timeout: diagnostics.timeout,
+  worker_exit: "The worker exited with an error before producing a patch.",
+  tessera_unreachable: "Hatchery could not reach Tessera or GitHub to pin the worker's base.",
+  rate_limit: "The agent was rate-limited.",
+  patch_apply_failed: "The worker's patch could not be applied.",
+  patch_conflict: diagnostics.patch_conflict,
+  extraction_rejected: diagnostics.extraction_rejected,
+  commit_failed: diagnostics.commit_failed,
+  push_failed: diagnostics.push_failed,
+  pr_failed: diagnostics.pr_failed,
+  persistence: "Hatchery could not record the spawn.",
+  missing_lifecycle: diagnostics.missing_lifecycle,
+  branch_collision: "The dispatch branch already exists.",
+  agent_declined: "The agent made no change and declined the task.",
+  auth: "A credential is missing or was rejected (Tessera, or the agent's login).",
+  other: diagnostics.spawn_failed,
+};
+
+/** The fixed diagnostic for a failure reason, refined by the launch class for `spawn_failed`. */
+export function integrationDiagnostic(reason: FailureReason, cls?: LaunchFailureClass): string {
+  return reason === "spawn_failed" && cls ? SPAWN_FAILED_DIAGNOSTICS[cls] : diagnostics[reason];
+}
 
 /** Structured failure details that the job API reports beside the outcome. */
 export interface IntegrationErrorDetails {
@@ -51,19 +83,22 @@ export class IntegrationOutcomeError extends Error {
   }
 }
 
-function failedOutcome(spawnId: string | null, failureReason: FailureReason, artifacts: Artifacts): FailedOutcome {
+function failedOutcome(
+  spawnId: string | null, failureReason: FailureReason, artifacts: Artifacts, cls?: LaunchFailureClass,
+): FailedOutcome {
+  const diagnostic = integrationDiagnostic(failureReason, cls);
   return {
     ...artifacts,
     // Use fixed diagnostics for the terminal API. Subprocess messages and
     // remote responses may contain credentials or raw backend output.
     application: artifacts.application && {
       ...artifacts.application,
-      ...(artifacts.application.diagnostic && { diagnostic: diagnostics[failureReason] }),
+      ...(artifacts.application.diagnostic && { diagnostic }),
     },
     spawnId,
     status: "failed",
     failureReason,
-    diagnostic: diagnostics[failureReason],
+    diagnostic,
     completedAt: new Date().toISOString(),
   };
 }
@@ -146,9 +181,10 @@ export class IntegrationAttempt {
     stewardTimeRemaining(BROOD_TIMEOUT_MS);
   }
 
-  async fail(reason: FailureReason): Promise<never> {
+  /** Record a failed outcome; `cls` picks a `spawn_failed` outcome's fixed diagnostic. */
+  async fail(reason: FailureReason, cls?: LaunchFailureClass): Promise<never> {
     this.timedOut = reason === "timeout";
-    const outcome = failedOutcome(this.spawnId, reason, this.artifacts);
+    const outcome = failedOutcome(this.spawnId, reason, this.artifacts, cls);
     if (!this.bound) throw new IntegrationOutcomeError(outcome);
     const recorded = await this.persist(outcome);
     if (recorded.status === "failed") throw new IntegrationOutcomeError(recorded);
