@@ -112,7 +112,7 @@ As an operator debugging a launch failure, I want the retrieved worker result ke
 | ID | Title | Depends On | Artifact |
 |----|-------|------------|----------|
 | US1 | Classify the Worker Ending from a Typed Result | — | specs/2026-11-29-021-spawn-result-handoff/01-classify-the-worker-ending-from-a-typed-result.tasks.md |
-| US2 | Hand Off the Patch as a File | US1 | — |
+| US2 | Hand Off the Patch as a File | US1 | specs/2026-11-29-021-spawn-result-handoff/02-hand-off-the-patch-as-a-file.tasks.md |
 | US3 | Keep the Worker Result with the Spawn Evidence | US1 | — |
 
 ## Requirements *(mandatory)*
