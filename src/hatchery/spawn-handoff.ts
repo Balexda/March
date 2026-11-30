@@ -2555,7 +2555,10 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       (err instanceof LaunchError && /timed out/.test(err.message)) ||
       (err instanceof StewardApplyError && err.application.diagnostic === "timeout");
     let thrownClass = err instanceof IntegrationOutcomeError ? launchFailureOf(err)
-      : timeout ? launchFailureOf(err) ?? launchFailureFromReason("timeout")
+      // A recorded timeout always carries the timeout class: a failure built
+      // before the deadline passed (a decline still collecting evidence) must
+      // not keep its own class under a timeout reason.
+      : timeout ? launchFailureFromReason("timeout")
       : classifyLaunchThrow(err, stage);
     let terminalError: IntegrationOutcomeError | undefined;
     // Set when recording the outcome replaced the failure: the job then

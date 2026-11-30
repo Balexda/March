@@ -15,6 +15,7 @@ import { removeSpawnWorktree } from "../brood/worktree.js";
 import { BroodClient } from "../brood/service/client.js";
 import type { IntegrationAttemptState } from "../brood/service/types.js";
 import { jobFailure } from "./service/jobs.js";
+import { agentDeclinedFailure } from "./launch-failure-evidence.js";
 
 // Issue #244 acceptance: a steward.apply failure must produce a span carrying the
 // slice/spawn/worktree/patch diagnostics AND a trace-correlated log. This drives
@@ -38,6 +39,12 @@ const { worktreePath, sendPrompt, sessionOutput, workerPatch, recordedState, rem
 vi.mock("../brood/worktree.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../brood/worktree.js")>();
   return { ...actual, removeSpawnWorktree: vi.fn() };
+});
+
+// The real decline evidence, wrapped so a test can pass the deadline while it is collected.
+vi.mock("./launch-failure-evidence.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./launch-failure-evidence.js")>();
+  return { ...actual, agentDeclinedFailure: vi.fn(actual.agentDeclinedFailure) };
 });
 
 vi.mock("../brood/spawn-record.js", async (importOriginal) => {
@@ -792,6 +799,22 @@ it("records a decline read after the Steward deadline as a timeout, so reason an
   expect(failure).toMatchObject({ outcome: { failureReason: "timeout", status: "failed" } });
   expect(jobFailure(failure)).toEqual({ class: "timeout", retry: "auto", reason: "timeout" });
   expect(sendPrompt).not.toHaveBeenCalled();
+});
+
+it("records a timeout class when the deadline passes while decline evidence is collected", async () => {
+  const brood = integrationFixture();
+  vi.mocked(readSpawnWorkerResult).mockImplementationOnce(async () => recordedNoChangesResult());
+  const actual = await vi.importActual<typeof import("./launch-failure-evidence.js")>("./launch-failure-evidence.js");
+  vi.mocked(agentDeclinedFailure).mockImplementationOnce((input) => {
+    const failure = actual.agentDeclinedFailure(input);
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse(brood.request.stewardDeadline) + 1);
+    return failure;
+  });
+  const failure = await runTracked(brood.request).catch((error: unknown) => error);
+  expect(vi.mocked(agentDeclinedFailure)).toHaveBeenCalledTimes(1);
+  expect(failure).toMatchObject({ outcome: { failureReason: "timeout", status: "failed" } });
+  expect(brood.write.mock.calls[0][1]).toMatchObject({ failureReason: "timeout" });
+  expect(jobFailure(failure)).toEqual({ class: "timeout", retry: "auto", reason: "timeout" });
 });
 
 it("keeps an on-time decline as agent_declined", async () => {
