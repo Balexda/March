@@ -1277,6 +1277,49 @@ describe("Steward publication (review verdict → publish prompt → reported PR
     expect(d.sendMessage).not.toHaveBeenCalled();
   });
 
+  it("releases an awaiting-input latch for a pending verdict even when the Steward is gone", async () => {
+    const latched = { stage: "escalated", escalated_reason: "steward_awaiting_input", steward_awaiting_input_at: NOW, pre_awaiting_stage: "implementing", worktree_path: "/wt/x" };
+    const state = parked(latched, { stewardReview: review("passed"), stewardReport: { status: "awaiting_input", summary: "waiting for the next step" } });
+    state.sessions = []; // the session died after it reported the verdict
+    const d = deps();
+    const cleared = await tick(state, d);
+    expect(cleared.decisions).toEqual([{ kind: "steward-awaiting-clear", sliceId: "s", sessionId: "w", cause: "verdict" }]);
+    expect(state.slices.s).toMatchObject({ stage: "implementing", implementing_started_at: NOW });
+    expect(state.slices.s.steward_awaiting_input_at).toBeUndefined();
+    // Released: relaunch re-attaches a Steward to publish, and babysit sends nothing to a missing session.
+    expect(assess(state)).toEqual([]);
+    expect(d.sendMessage).not.toHaveBeenCalled();
+
+    // A failed verdict under the latch becomes the failed-review hold, with its own request.
+    const failed = parked(latched, { stewardReview: review("failed", { summary: "tests fail" }), stewardReport: { status: "awaiting_input" } });
+    failed.sessions = [];
+    await tick(failed, d);
+    expect(kindsOf((await tick(failed, d)).decisions)).toEqual(["steward-review-failed"]);
+    expect(failed.slices.s).toMatchObject({ stage: "escalated", escalated_reason: "steward_review_failed" });
+
+    // No verdict: the latch is a real wait for a human and stays.
+    const waiting = parked(latched, { stewardReport: { status: "awaiting_input" } });
+    waiting.sessions = [];
+    expect(assess(waiting)).toEqual([]);
+  });
+
+  it("raises the failed-review request again when recording it failed", async () => {
+    const state = parked({}, { stewardReview: review("failed", { summary: "tests fail" }) });
+    const d = deps();
+    vi.mocked(d.requestJudgement).mockRejectedValueOnce(new Error("append failed"));
+    await expect(tick(state, d)).rejects.toThrow("append failed");
+    // The hold stands, and the request is not marked as raised.
+    expect(state.slices.s).toMatchObject({ stage: "escalated", escalated_reason: "steward_review_failed" });
+    expect(state.slices.s.steward_review_escalated_for).toBeUndefined();
+
+    const { decisions, c } = await tick(state, d);
+    expect(kindsOf(decisions)).toEqual(["steward-review-failed"]);
+    expect(c.emitTransition).not.toHaveBeenCalled(); // already escalated: no second transition
+    expect(d.requestJudgement).toHaveBeenCalledTimes(2);
+    expect(state.slices.s.steward_review_escalated_for).toBe(REVIEW_AT);
+    expect(assess(state)).toEqual([]);
+  });
+
   it("acts on nothing while the Steward is still running", () => {
     expect(assess(parked({}, { stewardReview: review("passed") }, "running"))).toEqual([]);
     expect(assess(parked({}, { stewardReview: review("failed") }, "running"))).toEqual([]);

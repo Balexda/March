@@ -227,7 +227,7 @@ export type BabysitDecision =
   | { kind: "steward-stuck"; sliceId: string; sessionId: string; pr: any; requestKey: string; reason: string; detail: string }
   | { kind: "steward-unstuck"; sliceId: string; sessionId: string; pr: any }
   | { kind: "steward-awaiting-input"; sliceId: string; sessionId: string; detail: string }
-  | { kind: "steward-awaiting-clear"; sliceId: string; sessionId: string }
+  | { kind: "steward-awaiting-clear"; sliceId: string; sessionId: string; cause?: "verdict" }
   | { kind: "ci-fix"; sliceId: string; sessionId: string; pr: any; key: string; message: string; detail: string; attempt: number; notify: boolean }
   | { kind: "pr-open-clear"; sliceId: string; sessionId: string; pr: any }
   | { kind: "pr-auto-merge"; sliceId: string; sessionId: string; pr: any; key: string }
@@ -377,6 +377,15 @@ export function assess(state: LoopState): BabysitDecision[] {
       // `implementing` with nothing acting on it, and a hold corrected in the
       // preserved checkout (a newer verdict) would never be released.
       const review = ext.stewardReview;
+      // The same precedence the live path applies: a verdict the loop has not
+      // acted on outranks an awaiting-input latch. Without a session nothing
+      // else clears it, and relaunch leaves an escalated slice alone, so the
+      // verdict would never be published. Cleared here, the slice is
+      // `implementing` again and the branches below, or relaunch, take it.
+      if (slice.steward_awaiting_input_at && reviewVerdictPending(slice, ext)) {
+        out.push({ kind: "steward-awaiting-clear", sliceId, sessionId, cause: "verdict" });
+        continue;
+      }
       const reviewHeld = slice.stage === "escalated" && slice.escalated_reason === "steward_review_failed";
       if (review && !slice.pr && !ext.stewardPublished && (slice.stage === "implementing" || reviewHeld) &&
           slice.steward_review_escalated_for !== review.at) {
@@ -1085,11 +1094,13 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         const alreadyHeld = slice.stage === "escalated" && slice.escalated_reason === "steward_review_failed";
         slice.stage = "escalated";
         slice.escalated_reason = "steward_review_failed";
-        slice.steward_review_escalated_for = d.reviewAt;
         slice.last_action = ts;
         slice.last_action_note = d.detail;
         if (!alreadyHeld) ctx.emitTransition?.({ type: "slice.escalated", sliceId: d.sliceId, reason: "steward_review_failed" });
         await fireRequest({ ts, slice, requestKey: d.requestKey, sliceId: d.sliceId, sessionId: d.sessionId, reason: "steward_review_failed", detail: d.detail });
+        // Marked only once the request is recorded. If recording throws, the
+        // hold stands and the next tick raises the request again (same key).
+        slice.steward_review_escalated_for = d.reviewAt;
         res.actions.push({ action: "steward-review-failed", sliceId: d.sliceId, sessionId: d.sessionId, verdict: "failed", detail: d.detail });
         res.mutated = true;
         break;
@@ -1322,9 +1333,11 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         // Time held for a human does not count against the Steward.
         if (slice.stage === "implementing") slice.implementing_started_at = ts;
         slice.last_action = ts;
-        slice.last_action_note = "steward resumed — cleared awaiting-input escalation";
+        slice.last_action_note = d.cause === "verdict"
+          ? "a recorded review verdict outranks the awaiting-input report — cleared the escalation"
+          : "steward resumed — cleared awaiting-input escalation";
         ctx.emitTransition?.({ type: "slice.stage.changed", sliceId: d.sliceId, stage: slice.stage });
-        res.actions.push({ action: "steward-awaiting-clear", sliceId: d.sliceId, sessionId: d.sessionId, detail: "steward resumed" });
+        res.actions.push({ action: "steward-awaiting-clear", sliceId: d.sliceId, sessionId: d.sessionId, detail: d.cause === "verdict" ? "a recorded review verdict released the awaiting-input hold" : "steward resumed" });
         res.mutated = true;
         break;
       }

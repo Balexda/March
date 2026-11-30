@@ -29,6 +29,7 @@ import {
   type AppendEventInput, type EventType, type OperatorSliceAction, type SliceState, type StewardReviewVerdict,
 } from "../events.js";
 import { NEEDS_STEERING_LABEL } from "../../shared/steering.js";
+import { resolveOriginRepo, sameGitHubRepo } from "../../shared/github-remote.js";
 
 /** Snapshot of the server's last observe tick, surfaced on `/status`. */
 export interface ObserveStatus {
@@ -52,6 +53,13 @@ export interface RoutesOptions {
    */
   readonly env?: NodeJS.ProcessEnv;
   readonly brood?: Pick<BroodClient, "readIntegrationAttempt">;
+  /**
+   * The GitHub repository (`owner/name`) a profile works in, or null when it
+   * cannot be resolved. Defaults to the `origin` remote of the registered
+   * profile's checkout, the same rule observation uses
+   * (`src/shared/github-remote.ts`). Injectable for tests.
+   */
+  readonly profileRepository?: (profile: string) => Promise<string | null>;
 }
 
 /** Env var gating the break-glass `POST /admin/events` endpoint (#265). */
@@ -328,6 +336,12 @@ function steeringNotHeld(prNumber: number): string {
 function attemptSuperseded(sliceId: string): string {
   return `This Steward's dispatch was superseded: slice "${sliceId.slice(0, 200)}" is on a newer dispatch with its own Steward. ` +
     "Nothing was recorded. Stop work in this checkout and end your reply with a plain statement that the dispatch was superseded, not with a NEED: line.";
+}
+
+/** Why Herald refuses a published result for a pull request in another repository. */
+function foreignRepository(url: string, repository: string, profile: string): string {
+  return `Pull request ${url} is not in ${repository}, the repository profile "${profile.slice(0, 100)}" works in. ` +
+    "Nothing was recorded. Report the pull request opened in this checkout's origin repository.";
 }
 
 /** Why Herald refuses a published result for a branch the slice does not own. */
@@ -734,7 +748,11 @@ export async function registerRoutes(
   // The skill sends them itself, so nothing is inferred from the Steward's
   // prose. Herald validates and records; the Legate acts on the fold. A report
   // the fold cannot place is refused, not recorded, so the skill sees it fail.
-  const stewardResultTarget = (body: Record<string, unknown>):
+  const profileRepository = opts.profileRepository ?? (async (profile: string) => {
+    const repoPath = opts.profileStore?.get(profile)?.repoPath;
+    return repoPath ? resolveOriginRepo(repoPath) : null;
+  });
+  const stewardResultTarget = (body: Record<string, unknown>, kind: "review" | "published"):
     { profile: string; sliceId: string; slice: SliceState } | { status: number; error: string } => {
     const profile = typeof body.profile === "string" ? body.profile : "";
     const sliceId = typeof body.sliceId === "string" ? body.sliceId : "";
@@ -744,13 +762,22 @@ export async function registerRoutes(
     const slices = store.projectionFor(profile).slices;
     const slice = Object.hasOwn(slices, sliceId) ? slices[sliceId] : undefined;
     if (!slice) return { status: 404, error: `No slice "${sliceId.slice(0, 200)}" in profile "${profile.slice(0, 100)}".` };
-    if (slice.recovered) return { status: 409, error: "The slice was recovered. This result no longer applies to it." };
+    if (slice.recovered) {
+      // A refusal the fold can place is a failure leg of that slice's trace.
+      recordStewardResult({ profile, kind, outcome: "refused" });
+      startHeraldSpan({
+        name: `herald.steward.${kind}`,
+        dispatchKey: sliceId,
+        attributes: { "march.steward.refusal": "recovered_slice" },
+      }).end({ error: true });
+      return { status: 409, error: "The slice was recovered. This result no longer applies to it." };
+    }
     return { profile, sliceId, slice };
   };
 
   app.post("/steward-report/review", async (request, reply) => {
     const body = (request.body ?? {}) as Record<string, unknown>;
-    const target = stewardResultTarget(body);
+    const target = stewardResultTarget(body, "review");
     if ("error" in target) {
       reply.code(target.status);
       return { error: target.error };
@@ -791,7 +818,7 @@ export async function registerRoutes(
 
   app.post("/steward-report/published", async (request, reply) => {
     const body = (request.body ?? {}) as Record<string, unknown>;
-    const target = stewardResultTarget(body);
+    const target = stewardResultTarget(body, "published");
     if ("error" in target) {
       reply.code(target.status);
       return { error: target.error };
@@ -824,6 +851,16 @@ export async function registerRoutes(
     if (stewardAttemptSuperseded(target.slice, pull.attemptId)) {
       return refuse("superseded_attempt", attemptSuperseded(target.sliceId));
     }
+    // A pull request is owner, repository and number. Discovery reads the
+    // reported number in the profile's own repository, so a report from any
+    // other repository names a different pull request. Unchecked when the
+    // profile's repository cannot be resolved; the parser has already held the
+    // address to `https://github.com/<owner>/<repo>/pull/<number>`.
+    const repository = await profileRepository(target.profile);
+    const reported = pull.url.slice("https://github.com/".length).split("/").slice(0, 2).join("/");
+    if (repository && !sameGitHubRepo(repository, reported)) {
+      return refuse("foreign_repository", foreignRepository(pull.url, repository, target.profile));
+    }
     // The Legate adopts the reported number, so the pull request must come
     // from the slice's own branch. Unchecked when the fold has no branch for
     // the slice; discovery then applies its own branch check before adopting.
@@ -837,10 +874,13 @@ export async function registerRoutes(
     // Once a held report for this pull request is on the fold the label alone
     // decides: a later report for the same pull request, after the human
     // answered and the label came off, is accepted. Any other pull request
-    // must show the hold itself.
+    // must show the hold itself. "The same" is the whole identity: a number
+    // repeats across repositories, so the address (owner, repository, number)
+    // must match too.
     const steering = target.slice.stewardReview?.verdict === "steering";
     const prior = target.slice.stewardPublished;
-    const alreadyHeld = prior?.steeringHeld === true && prior.prNumber === pull.prNumber;
+    const alreadyHeld = prior?.steeringHeld === true && prior.prNumber === pull.prNumber &&
+      prior.url.toLowerCase() === pull.url.toLowerCase();
     const held = steering && (alreadyHeld || (pull.draft === true && body.needsSteering === true));
     if (steering && !held) {
       return refuse("steering_not_held", steeringNotHeld(pull.prNumber), { "march.steward.verdict": "steering" });

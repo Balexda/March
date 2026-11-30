@@ -7,6 +7,14 @@ import type { IntegrationAttemptState } from "../../brood/service/types.js";
 import { OPERATOR_REQUEST_TYPES, registerRoutes, validateEvent, type ObserveStatus, type RoutesOptions } from "./routes.js";
 import { sqliteAvailable } from "./sqlite.js";
 import { EventStore } from "./store.js";
+import { startHeraldSpan } from "../../observability/herald-trace.js";
+
+// Pass-through spy: the routes keep the real (no-op when telemetry is off)
+// span helper, and a test can read which spans a request asked for.
+vi.mock("../../observability/herald-trace.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../observability/herald-trace.js")>();
+  return { ...actual, startHeraldSpan: vi.fn(actual.startHeraldSpan) };
+});
 
 const stewardDeadline = "2026-11-27T12:00:00.000Z";
 const integrationFailure = {
@@ -21,10 +29,11 @@ async function buildApp(
   getObserveStatus?: () => ObserveStatus,
   env?: NodeJS.ProcessEnv,
   brood?: RoutesOptions["brood"],
+  profileRepository?: RoutesOptions["profileRepository"],
 ): Promise<{ app: FastifyInstance; store: EventStore }> {
   const store = new EventStore({ dbPath: ":memory:" });
   const app = Fastify();
-  await registerRoutes(app, { store, getObserveStatus, env, brood });
+  await registerRoutes(app, { store, getObserveStatus, env, brood, profileRepository });
   return { app, store };
 }
 
@@ -348,8 +357,8 @@ describe.skipIf(!sqliteAvailable)("herald routes", () => {
       headSha: head.toUpperCase(), headBranch: "smithy/forge/s1", baseBranch: "main", draft: false,
     };
 
-    async function appWithSlice() {
-      const built = await buildApp();
+    async function appWithSlice(profileRepository?: RoutesOptions["profileRepository"]) {
+      const built = await buildApp(undefined, undefined, undefined, profileRepository);
       close = async () => { await built.app.close(); built.store.close(); };
       built.store.append({ type: "slice.dispatched", source: "legate", profile: "march", sliceId: "s1", jobId: "job-1" } as any);
       const post = (url: string, payload: unknown) => built.app.inject({ method: "POST", url, payload: payload as any });
@@ -391,8 +400,15 @@ describe.skipIf(!sqliteAvailable)("herald routes", () => {
       expect(store.lastSeq()).toBe(before);
 
       store.append({ type: "slice.recovery.requested", source: "legate", profile: "march", sliceId: "s1", rung: 3 } as any);
+      vi.mocked(startHeraldSpan).mockClear();
       expect((await post("/steward-report/review", review)).statusCode).toBe(409);
       expect((await post("/steward-report/published", published)).statusCode).toBe(409);
+      // Each refusal is a leg of the slice's trace, with a bounded reason.
+      const refusals = vi.mocked(startHeraldSpan).mock.calls.map(([span]) => span).filter((span) => span.name.startsWith("herald.steward."));
+      expect(refusals).toEqual([
+        { name: "herald.steward.review", dispatchKey: "s1", attributes: { "march.steward.refusal": "recovered_slice" } },
+        { name: "herald.steward.published", dispatchKey: "s1", attributes: { "march.steward.refusal": "recovered_slice" } },
+      ]);
     });
 
     it.each([
@@ -524,6 +540,31 @@ describe.skipIf(!sqliteAvailable)("herald routes", () => {
         });
       });
 
+      it("refuses every result between a recovery dispatch and the dispatch that follows it", async () => {
+        const { post, store } = await appWithAttempt("attempt-1");
+        expect((await post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed", attemptId: "attempt-1" })).statusCode).toBe(201);
+        // Recovery replaces the dispatch. Its new attempt is not recorded yet,
+        // so the old Steward's id still matches the slice's.
+        store.append({ type: "slice.recovery.dispatched", source: "legate", profile: "march", sliceId: "s1" } as any);
+        expect(store.projectionFor("march").slices.s1.stewardReview).toBeUndefined();
+        const before = store.lastSeq();
+        for (const attemptId of ["attempt-1", undefined]) {
+          const review = await post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed", attemptId });
+          expect(review.statusCode).toBe(409);
+          expect(review.json().error).toBe(superseded);
+          expect((await post("/steward-report/published", { ...published, attemptId })).statusCode).toBe(409);
+        }
+        expect(store.lastSeq()).toBe(before);
+        expect(store.projectionFor("march").slices.s1.stewardReview).toBeUndefined();
+
+        // The new dispatch is recorded: its Steward reports, the old one is still refused.
+        store.append({
+          type: "slice.dispatched", source: "legate", profile: "march", sliceId: "s1", jobId: "attempt-2", attemptId: "attempt-2", stewardDeadline,
+        } as any);
+        expect((await post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed", attemptId: "attempt-1" })).statusCode).toBe(409);
+        expect((await post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed", attemptId: "attempt-2" })).statusCode).toBe(201);
+      });
+
       it("refuses a result from a superseded attempt, and records nothing", async () => {
         const { post, store } = await appWithAttempt();
         const before = store.lastSeq();
@@ -579,6 +620,45 @@ describe.skipIf(!sqliteAvailable)("herald routes", () => {
       const held = await post("/steward-report/published", { ...other, draft: true, needsSteering: true });
       expect(held.statusCode).toBe(201);
       expect(store.projectionFor("march").slices.s1.stewardPublished).toMatchObject({ prNumber: 13, steeringHeld: true });
+    });
+
+    it("does not lend a recorded hold to the same number in another repository", async () => {
+      const { post, store } = await appWithSlice();
+      await post("/steward-report/review", steering);
+      expect((await post("/steward-report/published", { ...published, draft: true, needsSteering: true })).statusCode).toBe(201);
+
+      // Same number, same head branch, another repository: not the held pull request.
+      const elsewhere = { ...published, url: "https://github.com/other/widgets/pull/12" };
+      const before = store.lastSeq();
+      const refused = await post("/steward-report/published", elsewhere);
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json().error).toContain("must be a draft that carries the march:needs-steering label");
+      expect(store.lastSeq()).toBe(before);
+      expect(store.projectionFor("march").slices.s1.stewardPublished).toMatchObject({ url: published.url, steeringHeld: true });
+
+      // The held one is still exempt after its label came off; GitHub addresses ignore case.
+      const released = await post("/steward-report/published", {
+        ...published, url: "https://github.com/Acme/Widgets/pull/12", draft: false, needsSteering: false,
+      });
+      expect(released.statusCode).toBe(201);
+    });
+
+    it("refuses a pull request outside the profile's repository", async () => {
+      const repositories: Record<string, string | null> = { march: "Acme/Widgets" };
+      const { post, store } = await appWithSlice(async (profile) => repositories[profile] ?? null);
+      const before = store.lastSeq();
+      const res = await post("/steward-report/published", { ...published, url: "https://github.com/other/widgets/pull/12" });
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error).toBe(
+        'Pull request https://github.com/other/widgets/pull/12 is not in Acme/Widgets, the repository profile "march" works in. ' +
+        "Nothing was recorded. Report the pull request opened in this checkout's origin repository.",
+      );
+      expect(store.lastSeq()).toBe(before);
+      // The profile's own repository is accepted whatever its case.
+      expect((await post("/steward-report/published", published)).statusCode).toBe(201);
+      // A profile whose repository cannot be resolved is not checked.
+      repositories.march = null;
+      expect((await post("/steward-report/published", { ...published, url: "https://github.com/other/widgets/pull/12" })).statusCode).toBe(201);
     });
 
     it("asks for the hold again after a second steering verdict", async () => {

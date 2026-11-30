@@ -170,6 +170,49 @@ describe("reduce / fold", () => {
       .slices.s2.stewardPublished).toBeUndefined();
   });
 
+  it("accepts no typed Steward result between a recovery dispatch and the dispatch that follows it", () => {
+    seq = 0;
+    const deadline = "2026-05-20T01:00:00.000Z";
+    const review = { type: "slice.steward.review", sliceId: "s1", verdict: "passed" };
+    const published = {
+      type: "slice.steward.published", sliceId: "s1", prNumber: 12, url: "https://github.com/acme/widgets/pull/12",
+      headSha: "a".repeat(40), headBranch: "smithy/forge/s1",
+    };
+    const first = foldEvents([
+      ev({ type: "slice.dispatched", sliceId: "s1", jobId: "a1", attemptId: "a1", stewardDeadline: deadline }),
+      ev({ ...review, attemptId: "a1" }),
+    ]);
+
+    // Recovery clears the results but the old attempt id is still the slice's:
+    // a late report that names it, or names none, must not put them back.
+    const gap = foldEvents([
+      ev({ type: "slice.recovery.dispatched", sliceId: "s1" }),
+      ev({ ...review, attemptId: "a1" }),
+      ev({ ...published, attemptId: "a1" }),
+      ev({ ...review }),
+    ], structuredClone(first));
+    expect(gap.slices.s1).toMatchObject({ attemptId: "a1", awaitingDispatch: true });
+    expect(gap.slices.s1.stewardReview).toBeUndefined();
+    expect(gap.slices.s1.stewardPublished).toBeUndefined();
+
+    // The new dispatch is recorded: its Steward reports, the old one is still refused.
+    const next = foldEvents([
+      ev({ type: "slice.dispatched", sliceId: "s1", jobId: "a2", attemptId: "a2", stewardDeadline: deadline }),
+      ev({ ...review, verdict: "failed", summary: "late", attemptId: "a1" }),
+      ev({ ...review, attemptId: "a2" }),
+    ], structuredClone(gap));
+    expect(next.slices.s1).not.toHaveProperty("awaitingDispatch");
+    expect(next.slices.s1.stewardReview?.verdict).toBe("passed");
+
+    // A Steward attached without a new dispatch (an adoption) also ends the gap.
+    const adopted = foldEvents([
+      ev({ type: "slice.steward.attached", sliceId: "s1", sessionId: "sess-2" }),
+      ev({ ...review, attemptId: "a1" }),
+    ], structuredClone(gap));
+    expect(adopted.slices.s1).not.toHaveProperty("awaitingDispatch");
+    expect(adopted.slices.s1.stewardReview?.verdict).toBe("passed");
+  });
+
   it("ignores a typed Steward result from a superseded dispatch attempt", () => {
     seq = 0;
     const deadline = "2026-05-20T01:00:00.000Z";

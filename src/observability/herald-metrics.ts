@@ -205,6 +205,49 @@ export function recordStewardResult(input: {
 }
 
 /**
+ * Every series of `march.herald.steward_results` for one profile: the four
+ * review verdicts and `refused`, then `published` and `refused`. Kept here, not
+ * imported from the event taxonomy, so the metrics module stays a leaf; a test
+ * holds it against `STEWARD_REVIEW_VERDICTS`.
+ */
+export const STEWARD_RESULT_SERIES: ReadonlyArray<{ readonly kind: "review" | "published"; readonly outcome: string }> = [
+  { kind: "review", outcome: "passed" },
+  { kind: "review", outcome: "unavailable" },
+  { kind: "review", outcome: "failed" },
+  { kind: "review", outcome: "steering" },
+  { kind: "review", outcome: "refused" },
+  { kind: "published", outcome: "published" },
+  { kind: "published", outcome: "refused" },
+];
+
+let primedMeter: Meter | undefined;
+const primedStewardResultProfiles = new Set<string>();
+
+/**
+ * Publish every `march.herald.steward_results` series of each profile at 0,
+ * once per profile. Prometheus' increase() cannot see a series' first sample as
+ * an increase, so without a zero baseline the first failed review or the first
+ * publication of a profile would read as 0 on the dashboards. Called from the
+ * observe loop, which knows the registered profiles. No-op when telemetry is
+ * disabled.
+ */
+export function primeStewardResults(profiles: readonly string[]): void {
+  const otel = getActiveOtel();
+  if (!otel.enabled) return;
+  const meter = otel.getMeter();
+  if (meter !== primedMeter) {
+    primedMeter = meter;
+    primedStewardResultProfiles.clear();
+  }
+  const counter = heraldInstruments(meter).stewardResults;
+  for (const profile of profiles) {
+    if (!profile || primedStewardResultProfiles.has(profile)) continue;
+    primedStewardResultProfiles.add(profile);
+    for (const { kind, outcome } of STEWARD_RESULT_SERIES) counter.add(0, { profile, kind, outcome });
+  }
+}
+
+/**
  * Record one operator-authored break-glass admin append (#265): increments
  * `march.herald.admin.events` labelled by the appended event's `type` (kept
  * low-cardinality — it is a metric label). No-op when telemetry is disabled.

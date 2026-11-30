@@ -506,7 +506,7 @@ it.each([
   });
 });
 
-it("fails the spawn at steward_send and rolls back when the prompt cannot be delivered", async () => {
+it("fails the spawn at steward_send and rolls back when the send fails, whether or not it was delivered", async () => {
   workerPatch.value = ADD_PATCH;
   sendPrompt.mockRejectedValue(new Error("session not accepting input"));
   const spans = captureSpans();
@@ -524,7 +524,9 @@ it("fails the spawn at steward_send and rolls back when the prompt cannot be del
   expect(send?.status.code).toBe(2);
   expect(send?.spanContext().traceId).toBe(traceIdForDispatch(sliceId));
   expect(spans.find((span) => span.name === "hatchery.spawn")?.attributes["march.failure_stage"]).toBe("steward_send");
-  // The unprompted Steward and its checkout are removed, so a retry starts clean.
+  // Delivery is unknown after a failed send (Castra finishes a send it started).
+  // The attempt is recorded as failed either way, so its Steward and checkout
+  // are removed and a retry starts clean.
   expect(spans.find((span) => span.name === "spawn.rollback")?.attributes).toMatchObject({
     "march.failure_stage": "steward_send", "march.rollback.steward_kept": false,
   });

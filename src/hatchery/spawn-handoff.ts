@@ -2468,6 +2468,11 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
         castra,
       );
     });
+    // Set only when Castra accepted the send. A send that throws may still have
+    // reached the Steward (Castra finishes a send it started), and the rollback
+    // removes that Steward anyway: the attempt is recorded as failed, a failed
+    // attempt's Steward is always removed (here or by the Legate's cull), and
+    // nothing it did is committed before a verdict.
     promptSent = true;
     // Recorded only after the send: a success means the Steward has the work.
     const integrationOutcome = await attempt?.succeed(application, integrationBranch);

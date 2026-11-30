@@ -170,10 +170,17 @@ label for a `steering` verdict, are described in the
 [Steward contract](../steward/contract.md).
 
 For a job with an integration attempt, Hatchery records the success in Brood
-only after Castra accepts the prompt. If the prompt cannot be delivered the job
-fails with `handoff_failed`, and Hatchery removes the Steward session and its
-worktree and branch (or parks them, with `MARCH_HATCHERY_PARK_FAILED`), so the
-next dispatch starts clean. If the prompt was delivered and the success then
+only after Castra accepts the prompt. If the send fails the job fails with
+`handoff_failed`, and Hatchery removes the Steward session and its worktree and
+branch (or parks them, with `MARCH_HATCHERY_PARK_FAILED`), so the next dispatch
+starts clean. A failed send does not prove the Steward is unprompted: Castra
+finishes a send it has started even when the caller stops waiting. Hatchery
+removes that Steward all the same, because the attempt is now recorded as
+failed, and a failed attempt's Steward is always removed (here, or by the
+Legate's cull once the slice is escalated). Nothing that Steward did is
+committed before its verdict, so the removal discards at most the edits of an
+attempt that is dispatched again from the start; with parking they stay in the
+parked checkout. If the prompt was delivered and the success then
 cannot be recorded, the job fails with `persistence` and Hatchery removes
 nothing of the Steward: its session, checkout and branch stay, and are not
 parked. The Steward already has the work, and what Brood holds is unknown,

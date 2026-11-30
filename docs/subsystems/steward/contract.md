@@ -163,7 +163,9 @@ record's attempt id is not the slice's current one, the slice was dispatched
 again and this Steward was superseded: Herald refuses the result (HTTP 409),
 records nothing, and tells the Steward to stop work and end with a plain
 statement, not a `NEED:` line. A record written before attempt ids were
-recorded sends none, and its results are accepted.
+recorded sends none, and its results are accepted. While a recovery is
+replacing the slice's dispatch, Herald refuses every result the same way,
+with or without an attempt id, until the new dispatch is recorded.
 
 | Command | Sends | Herald route |
 |---------|-------|--------------|
@@ -174,8 +176,9 @@ recorded sends none, and its results are accepted.
 checkout's `HEAD` and its head branch is the checkout's current branch, so a
 report cannot name work that is not pushed or a pull request this checkout did
 not open. With a `--pr` address it also refuses a repository other than the
-checkout's origin. Herald checks the branch again against the slice's own
-(HTTP 409 for any other). When the
+checkout's origin. Herald checks the branch again against the slice's own,
+and the address against the profile's repository (HTTP 409 for any other).
+When the
 slice's recorded verdict is `steering` and the pull request is not a labelled
 draft, Herald refuses the result (HTTP 409); the command prints Herald's
 instruction (convert to draft, add the label, run it again) and exits 1.

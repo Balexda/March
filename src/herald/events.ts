@@ -533,6 +533,12 @@ export interface SliceState extends SliceActionKey {
    *  `slice.stage.changed`). The Legate restores its stranded-Steward clock
    *  from it after a restart. Cleared by a fresh dispatch. */
   implementingAt?: string;
+  /** Set by `slice.recovery.dispatched` and cleared by the `slice.dispatched`
+   *  (or a Steward attach or relaunch) that follows it. Between the two the slice has no
+   *  current dispatch: its old attempt id is still in the projection, so a late
+   *  result from the Steward that recovery replaced would otherwise match it.
+   *  No typed Steward result is accepted while this is set. */
+  awaitingDispatch?: boolean;
   /**
    * Tombstone set by `slice.recovery.requested` (#238): the operator recovered this
    * slice, so it carries no live/archived facts and must not block re-dispatch.
@@ -658,7 +664,13 @@ function sliceOf(state: SystemState, sliceId: string): SliceState {
  * not comparable, so they are never superseded. Herald's report routes refuse
  * such a result; the fold ignores one that reaches the log another way.
  */
-export function stewardAttemptSuperseded(slice: Pick<SliceState, "attemptId">, attemptId: string | undefined): boolean {
+export function stewardAttemptSuperseded(
+  slice: Pick<SliceState, "attemptId" | "awaitingDispatch">,
+  attemptId: string | undefined,
+): boolean {
+  // A recovery dispatch is under way and its new attempt is not recorded yet:
+  // whoever reports now belongs to the dispatch that recovery replaced.
+  if (slice.awaitingDispatch) return true;
   return attemptId !== undefined && slice.attemptId !== undefined && attemptId !== slice.attemptId;
 }
 
@@ -864,6 +876,10 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       slice.archived = false;
       delete slice.recovered; // a fresh dispatch re-establishes the slice (#238)
       delete slice.recoveryRung; // …and ends any graduated-recovery walk (#412)
+      // `slice.recovery.dispatched` comes before the job-bearing
+      // `slice.dispatched`, and the old attempt id stays until that arrives.
+      if (event.type === "slice.recovery.dispatched") slice.awaitingDispatch = true;
+      else delete slice.awaitingDispatch;
       // A new attempt starts new work: the previous attempt's verdict and pull
       // request say nothing about it.
       if (!sameAttempt) {
@@ -884,6 +900,7 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
     }
     case "slice.steward.attached": {
       const slice = sliceOf(state, event.sliceId);
+      delete slice.awaitingDispatch; // the slice has a current Steward again
       slice.sessionId = event.sessionId;
       if (event.spawnId !== undefined) slice.spawnId = event.spawnId;
       if (event.branch !== undefined) slice.branch = event.branch;
@@ -981,7 +998,9 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       ) {
         delete slice.relaunchRequested;
       }
-      if (event.sessionId !== undefined) slice.sessionId = event.sessionId;
+// A relaunched Steward is the slice's current one (see awaitingDispatch).
+      delete slice.awaitingDispatch;
+            if (event.sessionId !== undefined) slice.sessionId = event.sessionId;
       // Record the LIVE worktree the relaunch attached to (#410/#412) so a
       // cold-start rebuild keeps it instead of the relaunch handler re-guessing a
       // colliding path. Merged additively — never clobber a known path with absent.

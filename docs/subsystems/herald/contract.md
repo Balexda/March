@@ -89,6 +89,23 @@ result with no `attemptId` (a session record written before it was carried) is
 accepted, and so is any result for a slice whose fold has no `attemptId`. On
 replay the fold applies the same rule and ignores a superseded result.
 
+A `slice.recovery.dispatched` replaces the dispatch before the new attempt is
+recorded, and the old `attemptId` stays in the fold until the
+`slice.dispatched` that follows. Over that gap the fold marks the slice
+`awaitingDispatch`, and both routes return the same 409 for every result,
+with or without an `attemptId`: whoever reports then was launched by the
+dispatch that recovery replaced. The next `slice.dispatched`, a
+`slice.steward.attached` or a `steward.relaunched` clears the mark. The fold ignores such a result on
+replay too.
+
+`POST /steward-report/published` returns 409, and appends nothing, when the
+pull request's address is not in the profile's repository: the `origin` remote
+of the registered profile's checkout (`src/shared/github-remote.ts`, the rule
+observation uses), compared without regard to case. A pull request is its
+owner, repository and number, and discovery reads the reported number in the
+profile's repository only. The check is skipped when that repository cannot
+be resolved (an unregistered profile, or a checkout with no GitHub `origin`).
+
 `POST /steward-report/published` also returns 409, and appends nothing, when
 `headBranch` is not one of the slice's own branches: the fold's `branch` for
 the slice or its `feature/` twin (`x` and `feature/x`), as pull request
@@ -103,7 +120,8 @@ label. When the slice's `stewardReview.verdict` is `steering`,
 pull request to a draft, add the label and report again. Nothing is appended.
 An accepted report stores `steeringHeld: true`. Once the fold holds
 `stewardPublished.steeringHeld` for a pull request, later reports for that
-same pull request (the same `prNumber`) are accepted whatever it carries, and
+same pull request (the same `prNumber` and the same address, compared without
+regard to case) are accepted whatever it carries, and
 keep `steeringHeld: true`: the label alone decides the hold from then on, so a
 report after the human answered and the label came off is not refused. A
 report for any other pull request must show the hold itself. For any other
@@ -141,10 +159,14 @@ Each accepted result from a `/steward-report/*` route adds one to
 `herald.steward.review` or `herald.steward.published` span on the slice's
 trace. The review span is errored for a `failed` verdict. A refused result
 counts with `outcome` `refused` under its `kind` and emits an errored span of
-the same name that carries `march.steward.refusal`: `superseded_attempt`
-(either route), `foreign_branch` or `steering_not_held` (published only; the
-last also carries `march.steward.verdict` `steering`). A result refused with
-400 or 404, or on `POST /events`, is not counted.
+the same name that carries `march.steward.refusal`: `superseded_attempt` or
+`recovered_slice` (either route), `foreign_repository`, `foreign_branch` or
+`steering_not_held` (published only; the last also carries
+`march.steward.verdict` `steering`). A result refused with 400 or 404, or on
+`POST /events`, is not counted. Every series of a registered profile (each
+verdict, `published`, and `refused` under both kinds) is published at 0 on the
+first observe tick that lists the profile, so `increase()` sees its first
+result.
 
 A `slice.escalated` transition may carry a `failure` (the Hatchery launch-failure
 `{ class, retry, reason, evidence? }`, see the Hatchery contract). `POST /events`
