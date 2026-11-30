@@ -73,7 +73,8 @@ async function withHatcheryGitHubRead<T>(
   sliceId: string | undefined,
   operation: (token: string) => Promise<{ status: number; value: T }>,
 ): Promise<T> {
-  const request = { repo, identity: "app", access: "read", sliceId } as const;
+  // An ad-hoc spawn has no slice: send none, since Tessera rejects an empty one.
+  const request = { repo, identity: "app", access: "read", ...(sliceId?.trim() && { sliceId: sliceId.trim() }) } as const;
   try {
     const result = await operation((await getGitHubToken(request)).token);
     if (result.status !== 401) return result.value;

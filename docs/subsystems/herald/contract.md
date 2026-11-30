@@ -64,6 +64,9 @@ durable failure or fences an attempt without an outcome. When the attempt
 matches the current dispatch, the fold stores `integrationFailure`
 and moves the slice to `escalated` with reason `hatchery_dispatch_failed`.
 The failure has a null spawn ID when no spawn was linked or reported.
+`POST /events` validates the outcome with Brood's parser, so its
+`failureReason` is one of Brood's stable reasons, `spawn_failed` included.
+
 A Steward skill reports typed results with `march steward report` (see the
 [Steward contract](../steward/contract.md#march-steward-report)). Herald
 validates each, appends it and folds it onto the slice. Legate acts on the

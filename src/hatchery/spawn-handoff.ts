@@ -96,7 +96,7 @@ import {
   DEFAULT_MANAGER_MODEL,
 } from "./defaults.js";
 import { registerStewardLaunchWithBrood } from "./service/brood-registration.js";
-import type { PrIntegrationResult } from "../brood/service/types.js";
+import type { IntegrationFailureReason, PrIntegrationResult } from "../brood/service/types.js";
 import { IntegrationAttempt, IntegrationOutcomeError } from "./integration-outcome.js";
 import {
   classForAgentFailure,
@@ -105,6 +105,7 @@ import {
   launchFailureOf,
   type CarriesLaunchFailure,
   type LaunchFailure,
+  type LaunchFailureClass,
 } from "./launch-failure.js";
 import { collisionFailure, workerExitFailure } from "./launch-failure-evidence.js";
 import { INVALID_BASE_BRANCH, inlineCode, isGitBranchName, shellArgument } from "./git-branch-name.js";
@@ -317,6 +318,55 @@ export function writeParkedSpawnManifest(homeDir: string = os.homedir(), manifes
   } catch {
     return null;
   }
+}
+
+/** The stages a spawn fails in before its worker has produced a patch. */
+const PRE_PATCH_STAGES: ReadonlySet<SpawnFailureStage> = new Set<SpawnFailureStage>([
+  "manager_launch", "record_init", "pin_base", "image_build", "container_run",
+]);
+
+/**
+ * The launch-failure class of an error thrown during a spawn, from the error
+ * TYPE and the STAGE it was thrown in, never its message: a class the throw
+ * site attached wins; a Tessera/GitHub read failure maps its bounded code; a
+ * Docker build or container error is `docker_error`; a spawn-record write is
+ * `persistence`; anything else thrown while launching the Steward session is
+ * Castra's (a "branch already exists" launch is the collision the self-heal
+ * refines). Undefined after the worker produced a patch, where the integration
+ * reason already names the failure.
+ */
+export function classifyLaunchThrow(err: unknown, stage: SpawnFailureStage): LaunchFailure | undefined {
+  const carried = launchFailureOf(err);
+  if (carried) return carried;
+  const of = (cls: LaunchFailureClass, reason: string = cls): LaunchFailure =>
+    ({ class: cls, retry: DEFAULT_RETRY_POLICY[cls], reason });
+  if (err instanceof HatcheryGitHubError) return launchFailureFromReason(dispatchReasonCode(err));
+  if (err instanceof BuildError || err instanceof LaunchError) return of("docker_error");
+  if (err instanceof SpawnRecordError) return of("persistence");
+  if (err instanceof CastraClientError) return of("castra_error");
+  if (!PRE_PATCH_STAGES.has(stage)) return undefined;
+  if (stage === "manager_launch") return isBranchAlreadyExistsError(err) ? of("branch_collision") : of("castra_error");
+  return of("other");
+}
+
+/**
+ * The integration `failureReason` recorded for an error with no outcome of its
+ * own. A failure before the worker ran to completion is `spawn_failed` (the
+ * class's fixed diagnostic names what failed), including a Steward-target check
+ * that fails while pinning the base, since no patch was applied. A spawn-record
+ * write that fails at any stage is also `spawn_failed`, with the `persistence`
+ * class's text: the failure is Hatchery's storage, not the worker's output. A
+ * worker that exited 0 but whose output yielded no eligible patch (no patch
+ * line, an empty patch, or one the eligibility check refused) is
+ * `extraction_rejected`.
+ */
+export function integrationFailureReason(
+  err: unknown, stage: SpawnFailureStage, timeout: boolean,
+): IntegrationFailureReason {
+  if (timeout) return "timeout";
+  if (PRE_PATCH_STAGES.has(stage) || err instanceof SpawnRecordError) return "spawn_failed";
+  if (err instanceof StewardApplyError) return "patch_conflict";
+  return stage === "steward_send" ? "handoff_failed" : "extraction_rejected";
 }
 
 /** The failure class a parked spawn is grouped under for the per-slice cap. */
@@ -2338,6 +2388,10 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
         input.homeDir,
       );
     } catch (err) {
+      // The spawn record could not be written: a storage failure, not the
+      // worker's output. Reported as itself (`persistence`), never as a
+      // rejected patch.
+      if (err instanceof SpawnRecordError) throw err;
       const managerPrompt = buildManagerPrompt({
         operatorPrompt: input.prompt,
         mode: handoffMode,
@@ -2512,24 +2566,38 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       ].join("\n"),
     };
   } catch (err) {
+    // Classified once, before the outcome is recorded, so the integration
+    // reason, its diagnostic and the job's class all name the same failure.
+    const timeout = agentFailureReason === "timeout" || stewardDeadlineExpired() || gitTimedOut(err) ||
+      (err instanceof LaunchError && /timed out/.test(err.message)) ||
+      (err instanceof StewardApplyError && err.application.diagnostic === "timeout");
+    let thrownClass = err instanceof IntegrationOutcomeError ? launchFailureOf(err)
+      : timeout ? launchFailureOf(err) ?? launchFailureFromReason("timeout")
+      : classifyLaunchThrow(err, stage);
     let terminalError: IntegrationOutcomeError | undefined;
+    // Set when recording the outcome replaced the failure: the job then
+    // reports what was recorded, ahead of any class derived later.
+    let outcomeReplaced = false;
     if (attempt) {
       if (err instanceof StewardApplyError) Object.assign(attempt.artifacts, { application: err.application });
       const artifactsDir = hatcherySpawnLogDir(spawnId, input.homeDir);
       if (fs.existsSync(artifactsDir)) Object.assign(attempt.artifacts, { artifactsDir });
       if (err instanceof IntegrationOutcomeError) terminalError = err;
       else {
-        const timeout = agentFailureReason === "timeout" || stewardDeadlineExpired() || gitTimedOut(err) ||
-          (err instanceof LaunchError && /timed out/.test(err.message)) ||
-          (err instanceof StewardApplyError && err.application.diagnostic === "timeout");
-        const reason = timeout ? "timeout" : err instanceof StewardApplyError ? "patch_conflict" :
-          stage === "steward_send" ? "handoff_failed" : "extraction_rejected";
+        const reason = integrationFailureReason(err, stage, timeout);
         try {
           if (!attempt.isBound()) await attempt.bind(spawnId);
-          await attempt.fail(reason);
+          await attempt.fail(reason, thrownClass?.class);
         } catch (error) {
           if (!(error instanceof IntegrationOutcomeError)) throw error;
           terminalError = error;
+          // Binding or recording the outcome can itself fail (Brood down, the
+          // deadline passed): the job then reports what was recorded, so its
+          // class follows that outcome, not the error it replaced.
+          if (error.outcome.failureReason !== reason) {
+            outcomeReplaced = true;
+            thrownClass = launchFailureOf(error) ?? launchFailureFromReason(error.outcome.failureReason);
+          }
         }
       }
     }
@@ -2603,7 +2671,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
                 branch: integrationBranch,
                 worktreePath: mgr.worktreePath,
               });
-              const failureClass = parkedFailureClass(err);
+              const failureClass = thrownClass?.class ?? parkedFailureClass(err);
               const manifestPath = writeParkedSpawnManifest(input.homeDir, {
                 spawnId,
                 sliceId,
@@ -2678,15 +2746,17 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
     }
     // The structured class the legate's retry policy follows. A collision is
     // classified from the self-heal's verdict (carried, not re-derived); every
-    // other failure keeps the class its throw site attached.
-    const launchFailure: LaunchFailure | undefined = selfHeal
+    // other failure keeps the class its throw site attached. When the recorded
+    // outcome replaced the failure (Brood could not record the collision), the
+    // recorded outcome's class wins; the self-heal still ran.
+    const launchFailure: LaunchFailure | undefined = selfHeal && !outcomeReplaced
       ? collisionFailure({
           repoPath: input.repoPath,
           branch: selfHeal.orphanBranch,
           verdict: selfHeal.verdict,
           worktreePath: selfHeal.worktreePath,
         })
-      : launchFailureOf(err);
+      : thrownClass;
     if (launchFailure) {
       dispatch.setAttributes({
         "march.failure_class": launchFailure.class,

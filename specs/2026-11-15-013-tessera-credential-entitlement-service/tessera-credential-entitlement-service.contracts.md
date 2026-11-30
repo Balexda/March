@@ -10,7 +10,7 @@ Field-level shapes and validation live in the
 ### Issue a GitHub Token (HTTP)
 
 **Purpose**: The single way a March process obtains a GitHub credential.
-**Consumers**: Herald, Brood, Hatchery, Legate, Statio (via the Node client); steward sessions (via the `gh` wrapper and git credential helper).
+**Consumers**: Herald, Brood, Hatchery, Legate, Statio (via the Node client); steward sessions (via the `gh` wrapper and git credential helper, authenticated by their Steward Session Key).
 **Providers**: `march tessera serve`.
 
 #### Signature
@@ -171,6 +171,38 @@ class TesseraClient {
 The client may reuse an entitlement in memory until it is within 10 minutes of
 `expiresAt`; on a GitHub 401 the caller retries once with `refresh: true`.
 
+### Issue and Revoke Steward Session Keys (HTTP)
+
+**Purpose**: Give each steward session its own key without a key file under the shared HOME (spec SD-003, FR-045).
+**Consumers**: Castra, when it launches, relaunches or removes a steward session.
+**Providers**: `march tessera serve`.
+
+#### Signature
+
+```
+POST /v1/steward-keys
+Authorization: Bearer <castra client key>
+{ "session_id": "<castra session id>" }
+
+201
+{ "session_id": "<castra session id>", "key": "<steward session key>" }
+
+DELETE /v1/steward-keys/<session id>
+Authorization: Bearer <castra client key>
+
+204
+```
+
+#### Error Conditions
+
+| Condition | Response | Description |
+|-----------|----------|-------------|
+| Caller is not `castra` | `403 policy_denied` | No other client, including a steward session, can issue or revoke. |
+| Missing or invalid `session_id` | `400 invalid_request` | |
+| Unknown session on `DELETE` | `204` | Revoking is idempotent. |
+
+The plaintext key appears only in the `201` body. `POST` for a session that already has a key replaces it, so a relaunch invalidates the old one. Castra puts the key in the session's process environment at launch, never in a file under the shared HOME or the tmux server's global environment. If Tessera cannot issue, the launch fails with a one-line reason; no steward starts without its own key.
+
 ### CLI
 
 **Purpose**: Run the service, and give the operator and the steward shims a credential-free control surface.
@@ -228,7 +260,9 @@ gh <args…>
 git push / fetch (github.com remotes, ssh or https)
   → rewritten to https
   → credential helper: march tessera git-credential get
-  → commit identity per the spec's SD-004 (bot commit_identity is available)
+  → commits: bot commit_identity as author + committer; Co-authored-by: the operator,
+    from the host git user.name / user.email the session inherits; either unset
+    → the commit fails with a one-line reason (spec SD-004, FR-044)
 ```
 
 #### Inputs
@@ -236,7 +270,7 @@ git push / fetch (github.com remotes, ssh or https)
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | wrapper name | file | Yes | Must be named `gh` and precede the real `gh` on the session `PATH`. |
-| steward client key | secret | Yes | The `steward` client's key, available to the session but not exported as `GH_TOKEN`. |
+| steward session key | secret | Yes | This session's Steward Session Key, delivered by Castra into the session's process environment at launch and not exported as `GH_TOKEN`. No key file under the shared HOME. |
 
 #### Outputs
 
@@ -354,7 +388,8 @@ No metric or span attribute carries a repository name, token, or client key.
 | GitHub App API | Tessera → GitHub | App JWT; resolve installation for a repo; `POST /app/installations/{id}/access_tokens` with `repositories` and `permissions`; read the app and bot user at startup. | `provider_unavailable`, `credential_invalid`, `repo_not_installed`, `mint_failed`. |
 | GitHub user API | Tessera → GitHub | One authenticated probe with the PAT to read its login and expiry header. | Expiry `null` when not discoverable; `credential_invalid` on 401. |
 | March services | service → Tessera | Node client with the service's own client key. | Typed error; fail closed unless the migration fallback flag is on. |
-| Steward sessions | host process → Tessera on `127.0.0.1` | `gh` wrapper and git credential helper via `march tessera token` / `git-credential`. | Non-zero exit; never falls through to host credentials. |
+| Steward sessions | host process → Tessera on `127.0.0.1` | `gh` wrapper and git credential helper via `march tessera token` / `git-credential`, with the session's own key. | Non-zero exit; never falls through to host credentials. |
+| Castra | Castra → Tessera | Issues a Steward Session Key at each steward launch or relaunch and revokes it on removal, with Castra's own client key. Castra gets no GitHub token. | Steward launch fails with a one-line reason. |
 | Statio | Statio → Tessera | App/read token for its `gh` calls; closes Statio's forge-auth provisioning debt (SD-002). | As any service. |
 | Legate → GitHub (Copilot review) | Legate → GitHub with a `user` token | Request Copilot as a reviewer when spec `2026-11-16-014-legate-per-verb-review-requests-and-merge-gates` makes it due (per-verb opt-in, hard UTC caps, and a durable per-head wait). | Errored span; does not block the merge gate. |
 | `march up` / `march doctor` | CLI → Tessera | Starts Tessera before its consumers; injects each client key into its own service only; checks wiring and ambient-credential exposure. | Reported by `march doctor`. |

@@ -96,12 +96,25 @@ Different scopes have different natural assertion shapes, and one framework does
 - **L3 — System.** Gherkin via **Cucumber.js**, same toolchain as L2. At L3 the assertion shape is "*given* this seed repo and Smithy plan, *when* Legate runs the loop end-to-end against replayed cassettes, *then* a PR exists in state X with these properties." Trying to write that in vitest collapses readability; Gherkin is the native shape. The L3 step-definition library is largely a superset of L2's, with extra orchestration helpers.
 - **Stochastic suite — PromptFoo.** The L0–L3 framework choices above cover the deterministic, cassette-replayed PR-gate tier. The orthogonal stochastic suite — live-backend runs scheduled outside the PR critical path, asserting `pass^k` shape properties and detecting cassette drift — uses **PromptFoo** (`promptfoo`). Test cases live as YAML/JSON config in the repo, alongside the cassettes they back-check, and the runner ships as an npm package that composes with the same `package.json` script convention as the deterministic tiers. PromptFoo's role is orthogonal to Cucumber.js — Cucumber drives *how* the harness behaves against a cassette; PromptFoo asserts *what* the backend produces when called live — and the two coexist without overlap.
 
-The day-one baseline still contains legacy L2-shaped Vitest tests:
+The day-one baseline contained two legacy L2-shaped Vitest tests:
 `src/spawn/container-launch.test.ts` and `src/spawn/snapshot-build.test.ts`.
-They are classified `@l2 @deterministic @ci`, but they mock
-`node:child_process` and do not exercise real docker. They remain Vitest tests
-until the migration policy in [`CONTRIBUTING.md`](../CONTRIBUTING.md#test-layer-migration)
-requires a Cucumber.js port for a material governed-file edit.
+They mock `node:child_process` and do not exercise real docker, so they are
+now tagged `@l0 @deterministic @ci`, the scope their content matches; a label
+says what the test does, and `npm run test:taxonomy` rejects an `@l2` or
+`@l3` file that mocks `node:child_process`. They remain Vitest tests, still
+governed by the migration policy in [`CONTRIBUTING.md`](../CONTRIBUTING.md#test-layer-migration):
+a material governed-file edit requires a Cucumber.js port.
+
+**Deviation: vitest L2 files with a real daemon.** Ahead of the Cucumber.js
+tier (RFC 2026-002 M3, not started), the repository has `@l2` vitest files
+that run a disposable `docker:dind` daemon through the real capture code: the
+`march spawn dispatch` concurrency and decline tests, and the Hatchery
+service-path lane (`src/hatchery/service/serve-spawn.integration.test.ts`).
+They were written in vitest because they extend existing vitest harnesses,
+and real-daemon coverage of the spawn path should not wait on a framework
+migration. They satisfy this section's intent (real processes across the
+boundary) but not its framework choice. M3 can port their scenarios to
+Cucumber.js; until then, new L2 coverage may follow the same pattern.
 
 Cucumber.js was picked over the alternatives because it is the canonical Gherkin runner for Node, has first-class TypeScript support and parallel execution, and a healthy 2026 release cadence — it is the safe place to land an integration tier the rest of the strategy depends on. Considered and rejected: `@amiceli/vitest-cucumber` (would give a unified vitest story, but the ecosystem — single maintainer, ~90 GitHub stars — is too thin a foundation for the integration tier); `jest-cucumber` (we don't use Jest, and it couples Gherkin to Jest's structure less cleanly than Cucumber.js stands alone). `playwright-bdd` and Maestro are named in §7 as the future browser and mobile paths that keep `.feature` files reusable.
 
@@ -125,7 +138,7 @@ The scheduled cadence and the specific budget cap are tactical knobs owned by th
 This document is principles-first, but the principles are easier to apply when you can see them in someone else's code. The exemplars below are the inspiration set, not a mandate — when a milestone spec lands, the spec picks which (if any) to adopt directly.
 
 - **Anthropic's evals framework** — the three grader types (code-based, model-based, human) map cleanly onto our Determinism axis: code-based ≈ deterministic-CI, model-based ≈ stochastic-scheduled, human ≈ H-tests.
-- **Testcontainers philosophy** — "real services in containers, not mocks" for the future integration tier. The current legacy L2-shaped Vitest baseline does not satisfy this yet; it mocks `node:child_process` and records where the later Cucumber.js migration needs to move.
+- **Testcontainers philosophy** — "real services in containers, not mocks" for the future integration tier. The `@l2` vitest files that run a disposable `docker:dind` daemon (§5) follow it; the two governed files that mock `node:child_process` are tagged `@l0` for that reason.
 - **VCR / `pytest-recording` / `vcr-langchain` / `proxymock`** — the cassette-replay pattern as the canonical record-replay primitive.
 - **LangSmith trace-as-fixture** — production traces become regression fixtures by converting them into cassettes. Aspirational; depends on Herald landing.
 - **`pass@k` / `pass^k` metrics** from the agent-eval literature — the right way to score a stochastic test that runs a small number of trials.

@@ -24,9 +24,10 @@ fallback to another identity (rule 3).
 Where the codebase audit contradicts the operator's brief, the audit wins and
 the difference is recorded here.
 
-- _The sessions that run `git push` and `gh pr create` are host-side stewards: agent-deck panes on the host tmux server, running as the operator's uid. Spawn worker containers hold no GitHub credential and never push. This spec says "steward" throughout and drops "workers" and "castra" from the policy (Castra makes no GitHub calls). Corrected v1 policy: herald, brood, hatchery and statio get app/read; steward gets app/write; legate gets app/write plus user. Default is deny._ `[Critical Assumption]`
+- _The sessions that run `git push` and `gh pr create` are host-side stewards: agent-deck panes on the host tmux server, running as the operator's uid. Spawn worker containers hold no GitHub credential and never push. This spec says "steward" throughout and drops "workers" from the policy. Castra makes no GitHub calls; it is a Tessera client only to obtain a key for each steward session it launches (SD-003). Corrected v1 policy: herald, brood, hatchery and statio get app/read; steward gets app/write; legate gets app/write plus user; castra gets no GitHub identity. Default is deny._ `[Critical Assumption]`
 - _Scrubbing the steward environment is a requirement. `march up` removes only the Castra token from the tmux environment today, so `GH_TOKEN`/`GITHUB_TOKEN` reach every steward pane. `march up` must remove them from the tmux anchor environment and from an already-running tmux server's global environment. The `gh` wrapper and the credential helper must not rely on the scrub alone: each call overrides any inherited token with the Tessera token and points `gh` at an empty config directory so the host `~/.config/gh/hosts.yml` is never read._ `[Critical Assumption]`
 - _The wrapper must be an executable literally named `gh`, earlier on the steward `PATH`, because the steward PR skill's allowed-tools match the literal `gh pr create` / `gh pr view`. Steward origin remotes are ssh, so an HTTPS credential helper never fires unless github.com remotes are rewritten to HTTPS for steward sessions; the helper plus that rewrite is the push path._ `[Critical Assumption]`
+- _Every March GitHub caller goes through Tessera under its own client identity, even while no GitHub App is configured. Until then, when an operator token is configured, Tessera backs the `app` slot with the operator's PAT. Every caller then receives the operator's token, with the operator's login and the operator commit identity the data model's Entitlement defines, so steward PRs and commits are the operator's (User Story 1 scenario 8). Configuring the GitHub App is the migration gate: from then on the `app` slot returns the bot, and the bot-authorship requirements (FR-044, User Story 5 scenarios 1 and 7) take effect with no change to any caller._ `[Critical Assumption]`
 - _Statio becomes an app/read client of Tessera. Tessera issues credentials; Statio runs `gh`. This resolves Statio's open SD-002 (forge-auth provisioning) and retires its "only forge-credentialed image" claim; updating that spec's row is a back-reference made when Statio is migrated, not new debt here._ `[Critical Assumption]`
 - _Whether a fine-grained PAT can add Copilot as a reviewer is verification work inside User Story 7, with a classic token as the documented fallback. The review request is idempotent and never blocks the merge gate._ `[Critical Assumption]`
 - _The rate-limit budget is a verification and observability requirement, not a design choice. An installation token has its own budget, separate from the operator's PAT; moving Herald's reads to the app separates the two. Remaining budget or secondary-limit errors are exposed as a low-cardinality metric._ `[Critical Assumption]`
@@ -70,7 +71,8 @@ As a March service, I want to ask Tessera for a GitHub token scoped to one repos
 4. **Given** two concurrent requests for the same key and no cache entry, **When** both are processed, **Then** GitHub receives one mint call.
 5. **Given** the app is not installed on the repository's owner, **When** a token is requested, **Then** the request fails with `repo_not_installed` and no broader token is issued.
 6. **Given** GitHub is unreachable, **When** a request arrives for a key with an unexpired cached token, **Then** that token is served; **and when** no unexpired token exists, **Then** the request fails with `provider_unavailable` within a bounded time.
-7. **Given** no GitHub App is configured yet, **When** Tessera starts, **Then** it serves, reports the provider as unconfigured, and fails app requests with `provider_unconfigured`.
+7. **Given** neither a GitHub App nor an operator token is configured, **When** Tessera starts, **Then** it serves, reports the provider as unconfigured, and fails app requests with `provider_unconfigured`.
+8. **Given** no GitHub App but a configured operator token, **When** a client requests `app`, **Then** Tessera applies the same policy checks and serves the operator token with the operator's login and commit identity (as the data model's Entitlement defines it); it never claims to be the bot. The token itself is not downscoped, so it carries the PAT's full scope (SD-011).
 
 ---
 
@@ -145,6 +147,8 @@ As an operator, I want stewards to keep running plain `gh pr create` and `git pu
 4. **Given** Tessera is unreachable or denies the request, **When** the steward runs `gh` or `git push`, **Then** the command exits non-zero with a one-line reason and no host credential is used.
 5. **Given** `march up` runs on a host whose shell exports `GH_TOKEN`, **When** steward panes are later created, **Then** their environment does not contain `GH_TOKEN` or `GITHUB_TOKEN`, including when the tmux server was already running.
 6. **Given** a steward session, **When** it runs `gh` many times in a row, **Then** each invocation obtains its token from Tessera and no token is written to disk.
+7. **Given** a steward session, **When** it commits, **Then** the commit's author and committer are the bot's `commit_identity` and its message ends with a `Co-authored-by:` trailer naming the operator.
+8. **Given** Castra launches or relaunches a steward session, **When** the session starts, **Then** it holds a steward key that Castra obtained from Tessera for that session alone, no steward key exists in a file under the shared HOME, and the key stops working when Castra removes or relaunches the session.
 
 ---
 
@@ -236,7 +240,7 @@ As an operator, I want the long-lived `GH_TOKEN` removed from every container on
 - A token revoked on GitHub while still cached in Tessera or in a client.
 - Clock skew between the Tessera container and GitHub when signing the app assertion.
 - GitHub returning a secondary rate limit on mint.
-- A steward push that changes files under `.github/workflows/`.
+- A steward push that changes files under `.github/workflows/`: once the GitHub App backs `app`, it fails closed, because the `write` profile excludes `workflows` (SD-005), and the steward escalates. While the operator token backs `app`, see SD-011.
 - Tessera restarting while services hold cached tokens.
 - Operator-authored and bot-authored PRs open at the same time during migration.
 - A steward worktree whose repository cannot be resolved.
@@ -289,8 +293,8 @@ Recommended implementation sequence:
 - **FR-016**: The app private key and the operator token MUST be stored where only the Tessera container mounts them, and never under a path any other March container mounts. *(US3)*
 - **FR-017**: Tessera MUST NOT mount the host HOME and MUST refuse to start when a secret path resolves under the shared host HOME. *(US3)*
 - **FR-018**: Tessera's port MUST be published on `127.0.0.1` only and reachable otherwise only on the March Docker network. *(US3)*
-- **FR-019**: `march up` MUST start Tessera before the services that consume it, and MUST give each service its own client key without exposing that key to any other service's environment or to the steward tmux environment. *(US3)*
-- **FR-020**: The operator MUST be able to import or replace a secret through the CLI without the secret appearing in a command-line argument, and Tessera MUST pick up a replaced secret without an image rebuild. *(US3)*
+- **FR-019**: `march up` MUST start Tessera before the services that consume it, and MUST give each service its own client key without exposing that key to any other service's environment or to the steward tmux environment. On every run it MUST mint fresh plaintext keys, register only their digests with Tessera, and inject each key into its own service; no plaintext service key persists on the host between runs (SD-002). Castra is one of these services. Docker-socket holders are the documented exception (FR-021). *(US3)*
+- **FR-020**: The operator MUST be able to import or replace a secret with `march tessera secrets import`, which reads it from stdin into the `march-tessera-secrets` named volume mounted only into Tessera, without the secret appearing in a command-line argument or a file under the shared HOME; Tessera MUST pick up a replaced secret without an image rebuild (SD-001). *(US3)*
 - **FR-021**: The Tessera compose file header MUST document setup, host-specific configuration, the secret placement, and the residual risks (Docker-socket holders and host stewards). *(US3)*
 
 **Consumers**
@@ -302,6 +306,8 @@ Recommended implementation sequence:
 - **FR-026**: Steward sessions MUST have github.com remotes rewritten to HTTPS and a git credential helper that supplies a bot token per invocation. *(US5)*
 - **FR-027**: The steward wrapper and helper MUST override any inherited `GH_TOKEN`/`GITHUB_TOKEN`, MUST prevent `gh` from reading the host `gh` configuration, and MUST fail closed when Tessera cannot issue. *(US5)*
 - **FR-028**: `march up` MUST remove `GH_TOKEN` and `GITHUB_TOKEN` from the steward tmux environment, including an already-running server's global environment. *(US5)*
+- **FR-044**: Steward commits MUST carry the bot's `commit_identity` as author and committer and a `Co-authored-by:` trailer naming the operator, taken from the host Git `user.name` and `user.email`; if either is unset, the commit MUST fail with a one-line reason (SD-004). While the operator token backs the `app` slot, `commit_identity` is the operator's, so the commit is the operator's and the trailer is omitted rather than naming the author as co-author. *(US5)*
+- **FR-045**: Each steward session MUST receive its own steward key, which Castra requests from Tessera with Castra's client key when it launches or relaunches the session. Castra MUST deliver the key into that session's process environment only, never into a file under the shared HOME or the tmux server's global environment. Tessera MUST store only the key's digest, bound to the session, and MUST revoke it when Castra removes or relaunches the session. Castra's key MUST grant no GitHub identity. `march tessera provision` MUST stop writing a steward key file (SD-003). *(US5)*
 - **FR-029**: Herald, Brood, Hatchery, Legate (including its conductor skill scripts) and Statio MUST obtain GitHub credentials from the client and pass them to child processes per call. *(US6)*
 - **FR-030**: Service containers MUST run `gh` with a configuration directory that does not contain the operator's login. *(US6)*
 - **FR-031**: PR discovery, review classification and comment dedup MUST work for operator-authored and bot-authored PRs at the same time, and MUST NOT treat the March bot's own comments as external bot reviews. *(US6)*
@@ -327,6 +333,7 @@ Recommended implementation sequence:
 ### Key Entities *(include if feature involves data)*
 
 - **Client Registration**: A named caller and the hash of its bearer key.
+- **Steward Session Key**: The hash of one steward session's key, bound to that session, issued to Castra and revoked when the session is removed or relaunched.
 - **Policy Rule**: What one client may request — identities, repositories, maximum access.
 - **Access Profile**: The fixed permission set behind `read` and `write`.
 - **Entitlement Request**: Identity kind, repository and access level asked for.
@@ -352,18 +359,65 @@ Recommended implementation sequence:
 ## Specification Debt
 <!-- audience: reviewer; mode: reference; length: tables only; diagram: optional; examples: discouraged -->
 
-| ID | Description | Source Category | Impact | Confidence | Status | Resolution |
-|----|-------------|-----------------|--------|------------|--------|------------|
-| SD-001 | Where should the app private key and PAT be stored? Option 1: a named docker volume mounted only into Tessera and filled by an npm-safe `march tessera secrets import`. Host stewards running as the operator can't read it, but it adds an import step. Option 2: a host directory outside `$HOME`, wired through compose `secrets:`. That is simpler, but any process running as the operator uid, including every steward pane, can read it. (Recommended: named volume.) | Non-Functional Quality | High | Medium | open | — |
-| SD-002 | Where should the plaintext per-service client keys persist between `march up` runs? `~/.march` is mounted into every container, so following the castra-token precedent would let any container read every key. Options: (a) 0600 files under `~/.march`, following the castra precedent; (b) only hashes kept in Tessera's volume, with plaintext keys regenerated and re-injected on every `march up` so services restart onto fresh keys; (c) a separate host directory outside the shared HOME. (Recommended: b.) | Domain & Data Model | High | Medium | open | — |
-| SD-003 | How should a steward pane receive its Tessera client key? Options: (a) a 0600 key file beside `~/.march/steward` that the wrapper and helper read; (b) a pane env var injected by Castra/agent-deck at launch, which would have to be exempt from the tmux-env scrub; (c) a key minted per steward session. Every option is reachable by other processes on the host; the policy caps the damage at app/write. | Interaction & UX | Medium | Low | open | — |
-| SD-004 | Which identity should steward commits carry? Options: (a) the bot as author and committer, with the noreply email, so history fully reflects the bot; (b) the operator stays author and the bot is only the push/PR identity; (c) the bot as committer with a `Co-authored-by:` trailer for the operator. The brief's motivation, "history misrepresents authorship", points to (a) or (c), but the brief only says *PRs* are bot-authored. | Domain & Data Model | High | Medium | open | — |
-| SD-005 | How should v1 handle steward pushes that touch `.github/workflows/*`? GitHub rejects those without `workflows:write`. Options: (a) leave it out of write, so such pushes fail closed and the steward escalates; (b) add an opt-in `write+workflows` access level that the policy grants per client or per repo; (c) include it in the default write profile. | Integration | Medium | Medium | open | — |
-| SD-006 | SD-001 is open between a named volume filled by `march tessera secrets import` and a host directory outside `$HOME` wired through compose `secrets:`, but FR-020, User Story 3 scenario 4 and the CLI contract make the CLI import mandatory — option 1's mechanism — so the artifacts effectively commit to it. | plan-review:Internal contradiction | Important | Low | open | — |
-| SD-007 | SD-002 is open, but User Story 3 scenario 3 and FR-019 ("each service receives its own client key and no other service's key") quietly exclude option (a) if "receives" means "can obtain", and the data model calls the client-keys file "operator-owned" although option (b) has `march up` write it. | plan-review:Internal contradiction | Important | Low | open | — |
-| SD-009 | The Copilot review request must happen exactly once per PR (FR-032, User Story 7 scenario 3, SC-008), but no idempotency mechanism is given: Legate's working state is rebuilt from the Herald fold, so after a restart it would request again unless a transition event in the fold or a check of GitHub's requested reviewers prevents it. | plan-review:Logical gap | Important | Low | resolved | Resolved 2026-11-16 — spec `2026-11-16-014-legate-per-verb-review-requests-and-merge-gates` records each request as a durable `review.requested` Herald event keyed by (PR, reviewer, head commit), rebuilt from the fold on restart. |
+| ID | Title | Source Category | Impact | Confidence | Origin |
+|----|-------|-----------------|--------|------------|--------|
+| SD-011 | Interim PAT-backed `app` slot scope | Integration | High | Medium | local |
+
+#### SD-011 — Interim PAT-backed `app` slot scope
+
+While the operator token backs the `app` slot, Tessera's policy decides who gets a token, but the token is the unscoped PAT. Read-only clients (Herald, Brood, Hatchery, Statio) then hold the operator's full write scope, and the `write` profile's `workflows` exclusion (SD-005) does not apply, so a steward push touching `.github/workflows/*` can succeed if the PAT allows it.
+
+Options: (a) accept and document both as residual risks until the GitHub App is configured; (b) add a steward-side guard (for example a pre-push check in the steward Git configuration) that rejects pushes touching `.github/workflows/*` in the interim; (c) require the operator token to be a fine-grained PAT without `workflows` permission and have Tessera refuse it otherwise, subject to User Story 7's Copilot-review verification.
 
 ### Resolved
+
+#### SD-001 — Provider secret storage
+
+**Question:** Where should the app private key and PAT be stored? Option 1: a named docker volume mounted only into Tessera and filled by an npm-safe `march tessera secrets import`. Host stewards running as the operator can't read it, but it adds an import step. Option 2: a host directory outside `$HOME`, wired through compose `secrets:`. That is simpler, but any process running as the operator uid, including every steward pane, can read it.
+
+**Answer:** Resolved 2026-11-29 — option 1. The app private key and the PAT live in a named docker volume (`march-tessera-secrets`) mounted only into Tessera and filled by `march tessera secrets import` from stdin (FR-020). The interim `~/.march/tessera` host directory written by `march tessera provision` is migrated off: it sits under the shared HOME, which other containers and host stewards can read.
+
+#### SD-002 — Service client-key persistence
+
+**Question:** Where should the plaintext per-service client keys persist between `march up` runs? `~/.march` is mounted into every container, so following the castra-token precedent would let any container read every key. Options: (a) 0600 files under `~/.march`; (b) only hashes kept in Tessera's volume, with plaintext keys regenerated and re-injected on every `march up` so services restart onto fresh keys; (c) a separate host directory outside the shared HOME.
+
+**Answer:** Resolved 2026-11-29 — option (b). Tessera's volume keeps only key digests. `march up` mints a fresh plaintext key per service on every run, registers its digest, and injects each key into its own service only; services restart onto the new keys. No plaintext client key persists on the host between runs (FR-019).
+
+#### SD-003 — Steward client-key delivery
+
+**Question:** How should a steward pane receive its Tessera client key? Options: (a) a 0600 key file beside `~/.march/steward` that the wrapper and helper read, which is what shipped; (b) a pane env var injected by Castra/agent-deck at launch; (c) a key minted per steward session; (d) option (a), with the HOME bind mount removed from the service containers that do not need it. Option (a) alone is not enough: Castra, Herald and Statio run as the operator's uid and bind-mount the host HOME, so each can read a 0600 file under `~/.march/steward` and present it to Tessera as the steward, gaining app/write beyond its own grant.
+
+**Answer:** Resolved 2026-11-29 — option (c), with Castra as the broker. Castra becomes a Tessera client with its own per-service key (FR-019) and no GitHub identity. When it launches or relaunches a steward, it asks Tessera for a key for that session and delivers it into the session's process environment. Tessera keeps only the digest and revokes it when Castra removes or relaunches the session. No steward key file stays under the shared HOME, so Herald and Statio cannot present the steward key (FR-045, User Story 5 scenario 8). Castra holds the Docker socket and other host stewards share the operator's uid; both remain the residual risks FR-021 documents. Herald and Statio keep fetching their own tokens from Tessera under their own identities (FR-029). While Tessera backs `app` with the operator's PAT, every caller receives the same token, so this fixes the routing before the bot key is configured.
+
+#### SD-004 — Steward commit identity
+
+**Question:** Which identity should steward commits carry? Options: (a) the bot as author and committer; (b) the operator stays author and the bot is only the push/PR identity; (c) the bot as committer with a `Co-authored-by:` trailer for the operator.
+
+**Answer:** Resolved 2026-11-29 — option (c). Steward commits carry the bot's `commit_identity` as author and committer, and a `Co-authored-by:` trailer naming the operator. The operator's name and email come from the host Git configuration (`user.name`, `user.email`) that the steward session inherits; if either is unset, the commit fails with a one-line reason (FR-044, User Story 5 scenario 7).
+
+#### SD-005 — Steward workflow-file pushes
+
+**Question:** How should v1 handle steward pushes that touch `.github/workflows/*`? GitHub rejects those without `workflows:write`. Options: (a) leave it out of write, so such pushes fail closed and the steward escalates; (b) an opt-in `write+workflows` level; (c) include it in the default write profile.
+
+**Answer:** Resolved 2026-11-29 — option (a). The `write` profile excludes `workflows`; a steward push touching `.github/workflows/*` fails closed and the steward escalates. It reports the rejected push through its existing escalation path as awaiting operator input and does not retry with broader access. No opt-in level in v1.
+
+#### SD-006 — Mandatory stdin import versus open SD-001
+
+**Question:** FR-020, User Story 3 scenario 4 and the CLI contract made the CLI import mandatory while SD-001 was still open.
+
+**Answer:** Resolved 2026-11-29 by SD-001: the named volume filled by `march tessera secrets import` is the chosen mechanism, so those artifacts are consistent with it.
+
+#### SD-007 — Per-service key isolation versus open SD-002
+
+**Question:** User Story 3 scenario 3 and FR-019 ("each service receives its own client key and no other service's key") excluded option (a) of SD-002 while it was open, and the data model called the client-keys file "operator-owned".
+
+**Answer:** Resolved 2026-11-29 by SD-002: "receives" in FR-019 and User Story 3 scenario 3 means no service can obtain another service's key; the client-keys file holds digests only, is written by `march up`, and is not operator-owned. Since SD-003 the steward key is covered too: each steward session's key is delivered into that session alone. The guarantee excludes Docker-socket holders (Hatchery, Brood and Castra), which can read other containers' configuration; that residual risk is documented under FR-021, not prevented.
+
+#### SD-009 — Copilot review request idempotency
+
+**Question:** The Copilot review request must happen exactly once per PR (FR-032, User Story 7 scenario 3, SC-008), but no idempotency mechanism was given.
+
+**Answer:** Resolved 2026-11-16 — spec `2026-11-16-014-legate-per-verb-review-requests-and-merge-gates` records each request as a durable `review.requested` Herald event keyed by (PR, reviewer, head commit), rebuilt from the fold on restart.
 
 #### SD-008 — Non-issuing key verification
 

@@ -47,10 +47,7 @@
 ## Specification Debt
 <!-- audience: reviewer; mode: reference; length: tables only; diagram: optional; examples: discouraged -->
 
-| ID | Title | Source Category | Impact | Confidence | Origin |
-|----|-------|-----------------|--------|------------|--------|
-| SD-002 | Plaintext client-key persistence | Domain & Data Model | High | Medium | spec:SD-002 |
-| SD-005 | Workflow permission in the app access profiles | Integration | Medium | Medium | spec:SD-005 |
+No open items. The parent spec resolved its SD-001 to SD-009 by 2026-11-29; see its Specification Debt section. For this story: SD-002 keeps only key digests, which `march up` rewrites on every run, and SD-005 leaves `workflows` out of the `write` profile.
 
 ## Open Implementation Questions
 <!-- audience: builder; mode: reference; length: one table row per question; diagram: optional; examples: discouraged -->
