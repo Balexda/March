@@ -75,6 +75,12 @@ paths they cover. The rules that matter most:
 - **Do not flag** pre-existing bugs in moved code, auto permission mode for
   sessions, the lack of a contract-freshness CI gate, or the Smithy snapshot
   under `.claude/commands/`, `.agents/`, and `.codex/`.
+- **The title and description are part of the review.** The title says what
+  the change does: `<verb>: <goal>` for a Smithy-pipeline pull request. The
+  description says in prose what changed and why. Flag once a title that is
+  only an id, a branch name, or a placeholder such as `Review spawn <id>`, and
+  a description that only lists machine metadata (ids, digests, touched
+  paths). You cannot review such a pull request against its plan.
 - **Begin a comment with "Steering question:"** when it asks for a choice
   only a person can make, and leave it as a question.
 - **Detailed procedures.** For `src/` changes, read

@@ -20,6 +20,16 @@ const at = (slice: any, raw: any = { slices: { [ID]: slice } }, nowMs = Date.par
   remediationFor({ sliceId: ID, slice, raw, nowMs });
 
 describe("remediationFor", () => {
+  it("failed Steward review with no PR → nothing offered; the uncommitted change is kept for the agent to correct", () => {
+    const r = at(escalated({ escalated_reason: "steward_review_failed", worktree_path: "/wt/x" }))!;
+    expect(r).toMatchObject({ action: "none", destructive: false, title: "Correct it with the agent" });
+    expect(r.explanation).toContain("not yet committed");
+    expect(r.discards).toBeUndefined();
+    expect(r.expectDiscard).toBeUndefined();
+    // With an open PR the change is published, so the ordinary agent restart applies.
+    expect(at(escalated({ escalated_reason: "steward_review_failed", pr: { number: 9, state: "OPEN" } }))).toMatchObject({ action: "recover" });
+  });
+
   it("is null for a slice that is not escalated", () => {
     expect(at({ stage: "pr-open", pr: { number: 3 } })).toBeNull();
     expect(at(undefined)).toBeNull();

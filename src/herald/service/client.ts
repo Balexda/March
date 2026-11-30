@@ -2,7 +2,7 @@ import { parseIntegrationOutcome } from "../../brood/service/integration.js";
 import { heraldPort } from "../config.js";
 import type { PrIntegrationResult } from "../../brood/service/types.js";
 import type { MultiStateProjection, StateProjection } from "./state-projection.js";
-import type { HeraldEvent } from "../events.js";
+import type { HeraldEvent, StewardReviewVerdict } from "../events.js";
 import type { AdminEventRequest } from "./admin.js";
 import type { EventsPage } from "./types.js";
 
@@ -50,6 +50,20 @@ export function resolveHeraldUrl(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 type FetchImpl = typeof fetch;
+
+/**
+ * The stored event a 201 must carry: the `seq` Herald assigned and the type
+ * that was sent. A proxy's empty 201 is not an acknowledgement, so it fails
+ * here and the caller never reads an undefined `seq`.
+ */
+function storedEvent(body: unknown, type: string, route: string): HeraldEvent {
+  const event = body as { seq?: unknown; type?: unknown } | null;
+  if (!event || typeof event !== "object" || typeof event.seq !== "number" ||
+      !Number.isSafeInteger(event.seq) || event.seq <= 0 || event.type !== type) {
+    throw new HeraldClientError(`herald POST ${route} answered 201 without the stored ${type} event.`);
+  }
+  return body as HeraldEvent;
+}
 
 async function parseJsonBody(res: Response): Promise<unknown> {
   const text = await res.text();
@@ -188,6 +202,53 @@ export class HeraldClient {
       throw new HeraldClientError(bodyError(body, `herald POST /steward-report failed (${status})`));
     }
     return body as HeraldEvent;
+  }
+
+  /**
+   * Record a Steward's typed review verdict (`POST /steward-report/review`).
+   * Herald refuses a result it cannot place on a live slice, or one whose
+   * `attemptId` is not the slice's current dispatch, and the error carries its
+   * reason.
+   */
+  async stewardReview(input: {
+    profile: string;
+    sliceId: string;
+    attemptId?: string;
+    verdict: StewardReviewVerdict;
+    summary?: string;
+    questions?: readonly string[];
+  }): Promise<HeraldEvent> {
+    const { status, body } = await this.request("POST", "/steward-report/review", input);
+    if (status !== 201) {
+      throw new HeraldClientError(bodyError(body, `herald POST /steward-report/review failed (${status})`));
+    }
+    return storedEvent(body, "slice.steward.review", "/steward-report/review");
+  }
+
+  /**
+   * Record the pull request a Steward opened (`POST /steward-report/published`).
+   * `needsSteering` says the pull request carries the steering label. Herald
+   * refuses the report for a `steering` verdict unless the pull request is a
+   * draft with that label, for a superseded `attemptId`, and for a head branch
+   * that is not the slice's own.
+   */
+  async stewardPublished(input: {
+    profile: string;
+    sliceId: string;
+    attemptId?: string;
+    prNumber: number;
+    url: string;
+    headSha: string;
+    headBranch: string;
+    baseBranch?: string;
+    draft?: boolean;
+    needsSteering?: boolean;
+  }): Promise<HeraldEvent> {
+    const { status, body } = await this.request("POST", "/steward-report/published", input);
+    if (status !== 201) {
+      throw new HeraldClientError(bodyError(body, `herald POST /steward-report/published failed (${status})`));
+    }
+    return storedEvent(body, "slice.steward.published", "/steward-report/published");
   }
 
   /**

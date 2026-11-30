@@ -123,6 +123,26 @@ describe("classify", () => {
     ).toBe("awaiting_input");
   });
 
+  it("a NEED: line outranks a PR url: an opened PR that still needs a human is waiting", () => {
+    const text = "Opened https://github.com/acme/widgets/pull/12 as a draft.\nNEED: pull request https://github.com/acme/widgets/pull/12 is open without the march:needs-steering label — apply it";
+    expect(classify({ text, usedAskUserQuestion: false }, "Stop")).toMatchObject({ status: "awaiting_input", classified: true });
+    // NEED: quoted mid-sentence is prose, not the escalation line.
+    const done = "The skill says to print NEED: on failure; nothing failed.\nPR: https://github.com/acme/widgets/pull/12";
+    expect(classify({ text: done, usedAskUserQuestion: false }, "Stop")).toMatchObject({ status: "reported" });
+  });
+
+  it("a review turn that ends on its verdict line → working, whatever the prose says", () => {
+    for (const verdict of ["passed", "unavailable", "failed", "steering"]) {
+      const text = `Reviewed the staged change. I am now waiting for the publish request; should I be asked, I will publish.\nREVIEW: ${verdict}`;
+      expect(classify({ text, usedAskUserQuestion: false }, "Stop")).toEqual({
+        status: "working", summary: `review ${verdict}`, classified: true,
+      });
+    }
+    // Only the final line counts, and only a real verdict.
+    expect(classify({ text: "REVIEW: passed\nShould I publish now?", usedAskUserQuestion: false }, "Stop").status).toBe("awaiting_input");
+    expect(classify({ text: "Waiting for input.\nREVIEW: maybe", usedAskUserQuestion: false }, "Stop").status).toBe("awaiting_input");
+  });
+
   it("a trailing question → awaiting_input", () => {
     expect(
       classify({ text: "I finished the diff.\nShould I force-push?", usedAskUserQuestion: false }, "Stop").status,

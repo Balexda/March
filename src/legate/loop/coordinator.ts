@@ -111,6 +111,12 @@ function buildTickResult(state: LoopState, r: CoordinatorOutput["results"], spaw
     review_fix: countAction(r.babysit, "review-fix"),
     ci_fix: countAction(r.babysit, "ci-fix"),
     comment_fix: countAction(r.babysit, "comment-fix"),
+    // The Steward's publication: the publish prompt sent after an approving
+    // review verdict, the prompt that could not be delivered, and the hold on a
+    // `failed` verdict.
+    steward_publish: countAction(r.babysit, "steward-publish"),
+    steward_publish_failed: countAction(r.babysit, "steward-publish-failed"),
+    steward_review_failed: countAction(r.babysit, "steward-review-failed"),
   };
   // The TRUE dispatch-ready count: the record-paced set the dispatcher actually
   // launches (`dispatchableReady`), distinct from the node-level `queue.dispatchable`
@@ -168,7 +174,7 @@ function buildTickResult(state: LoopState, r: CoordinatorOutput["results"], spaw
     babysitActionCount: r.babysit.actions.length - stewardNudgeCount - stewardStrandedCount,
     stewardNudgeCount,
     stewardStrandedCount,
-    processorRequestCount: (r.requeue?.requests.length ?? 0) + (r.mergeNow?.requests.length ?? 0) + r.cleanup.requests.length + r.babysit.requests.length + r.dispatch.requests.length,
+    processorRequestCount: (r.requeue?.requests.length ?? 0) + (r.mergeNow?.requests.length ?? 0) + r.cleanup.requests.length + r.relaunch.requests.length + r.babysit.requests.length + r.dispatch.requests.length,
     dispatchActionCount: r.dispatch.actions.length,
     dispatchFailureCount: r.dispatch.failures.length,
     ...(spawnBudget

@@ -6,6 +6,7 @@ import Fastify, {
 import { createHeraldLogger } from "../../observability/logger.js";
 import { getActiveOtel } from "../../observability/otel.js";
 import {
+  primeStewardResults,
   recordHeraldObserve,
   recordHeraldObserveError,
   startHeraldHeartbeat,
@@ -237,6 +238,8 @@ export async function startServer(
       // its own try/catch so one bad repo (gh outage, missing path) can't stall
       // the others or abort the interval.
       const profiles = profileStore.list();
+      // Zero baselines for the Steward-result series, before any report can land.
+      primeStewardResults(profiles.map((rec) => rec.profile));
       const { appendedTotal, maxDurationMs, eventsByType } = await observeProfiles(app, store, profiles, tessera, recordSync);
       status.lastObserveAtMs = Date.now();
       status.lastObserveDurationMs = maxDurationMs;

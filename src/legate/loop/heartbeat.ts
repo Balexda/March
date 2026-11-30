@@ -127,11 +127,15 @@ export function runHeartbeat(out: CoordinatorOutput, deps: HeartbeatDeps): any {
     log("[" + ts + "] castra-recover failed " + (failure.sessionId || "") + ": " + failure.detail);
   }
   for (const a of out.results.relaunch.actions) {
-    event(meta.processor_events_path, { ...base, kind: "steward_relaunch", action: a.action, slice_id: a.sliceId, session_id: a.sessionId, detail: a.detail });
+    event(meta.processor_events_path, { ...base, kind: "steward_relaunch", action: a.action, slice_id: a.sliceId, session_id: a.sessionId, ...(a.phase ? { phase: a.phase } : {}), detail: a.detail });
     log("[" + ts + "] " + a.action + " " + a.sliceId + ": " + a.detail);
   }
   for (const a of out.results.babysit.actions) {
-    const e = { ...base, kind: "babysit_action", action: a.action, slice_id: a.sliceId, session_id: a.sessionId, pr_number: a.pr?.number ?? null, pr_url: a.pr?.url ?? null, detail: a.detail };
+    const e = {
+      ...base, kind: "babysit_action", action: a.action, slice_id: a.sliceId, session_id: a.sessionId, pr_number: a.pr?.number ?? null, pr_url: a.pr?.url ?? null, detail: a.detail,
+      // The Steward's review verdict behind a publish prompt or a failed-review hold.
+      ...(typeof a.verdict === "string" && { verdict: a.verdict }),
+    };
     event(meta.processor_events_path, e);
     log(formatBabysitActionLine(e));
   }
