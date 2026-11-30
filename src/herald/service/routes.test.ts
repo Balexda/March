@@ -661,6 +661,24 @@ describe.skipIf(!sqliteAvailable)("herald routes", () => {
       expect((await post("/steward-report/published", { ...published, url: "https://github.com/other/widgets/pull/12" })).statusCode).toBe(201);
     });
 
+    it("checks the slice as it is after the repository lookup, not as it was before", async () => {
+      // A recovery replaces the dispatch while the lookup is pending.
+      let during: (() => void) | undefined;
+      const { post, store } = await appWithSlice(async () => { during?.(); return "acme/widgets"; });
+      during = () => store.append({ type: "slice.recovery.dispatched", source: "legate", profile: "march", sliceId: "s1" } as any);
+      const res = await post("/steward-report/published", published);
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error).toContain("This Steward's dispatch was superseded");
+      expect(store.readAfter(0, 50).some((e) => e.type === "slice.steward.published")).toBe(false);
+      expect(store.projectionFor("march").slices.s1.stewardPublished).toBeUndefined();
+
+      // The slice recovered by an operator during the lookup is refused the same way.
+      during = () => store.append({ type: "slice.recovery.requested", source: "legate", profile: "march", sliceId: "s1", rung: 3 } as any);
+      const recovered = await post("/steward-report/published", published);
+      expect(recovered.statusCode).toBe(409);
+      expect(recovered.json().error).toBe("The slice was recovered. This result no longer applies to it.");
+    });
+
     it("asks for the hold again after a second steering verdict", async () => {
       const { post, store } = await appWithSlice();
       await post("/steward-report/review", steering);

@@ -1068,9 +1068,11 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
           // Retried next tick. The failure is recorded once per review, so an
           // outage shows as one errored span and one request, not one per tick.
           if (slice.steward_publish_send_failed_for !== d.reviewAt) {
-            slice.steward_publish_send_failed_for = d.reviewAt;
             const detail = "could not send the publish prompt: " + (err?.message || String(err));
             await fireRequest({ ts, slice, requestKey: "steward-publish-send-failed:" + d.sliceId + ":" + d.reviewAt, sliceId: d.sliceId, sessionId: d.sessionId, reason: "processor failed to send the publish prompt", detail });
+            // Marked only once the request is recorded, so a failed append is
+            // raised again by the next failed send (same key).
+            slice.steward_publish_send_failed_for = d.reviewAt;
             res.actions.push({ action: "steward-publish-failed", sliceId: d.sliceId, sessionId: d.sessionId, verdict: d.verdict, detail });
             res.mutated = true;
           }
@@ -1423,19 +1425,22 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         // Recorded once per head: the span (legate.babysit, march.action =
         // pr-steering-hold) and the needs_steering blocker gauge show the hold.
         const unconfirmed = d.pr.steering_unconfirmed === true;
-        mark(slice, "pr-steering-hold", d.key, unconfirmed
-          ? `holding PR #${d.pr.number}: the review verdict is steering and the hold is not confirmed on the pull request`
-          : `holding PR #${d.pr.number}: ${NEEDS_STEERING_LABEL} is set — a human must answer its steering question before it merges`, ts);
         if (unconfirmed) {
           // The Steward's turn is over (babysit only gets here for a parked
           // worker) and the pull request is still not a labelled draft on record.
           // Nothing releases this hold by itself, so tell the operator once.
+          // Raised before the hold key is recorded: if recording the request
+          // throws, the key stays unset and the next tick raises it again. The
+          // hold does not depend on the key; the merge gate reads the verdict.
           await fireRequest({
             ts, slice, requestKey: "steering-hold-unconfirmed:" + d.sliceId + ":" + d.pr.number, sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr,
             reason: "steering_hold_unconfirmed",
             detail: `The Steward's review verdict for this slice is steering, but PR #${d.pr.number} is not on record as held: Herald has no published result showing it as a draft with the ${NEEDS_STEERING_LABEL} label. The loop will not merge it. Ask the Steward to make it a draft, add the label and run 'march steward report published'; or, once the decision is applied, to report a new review verdict with 'march steward report review'.`,
           });
         }
+        mark(slice, "pr-steering-hold", d.key, unconfirmed
+          ? `holding PR #${d.pr.number}: the review verdict is steering and the hold is not confirmed on the pull request`
+          : `holding PR #${d.pr.number}: ${NEEDS_STEERING_LABEL} is set — a human must answer its steering question before it merges`, ts);
         res.actions.push({
           action: "pr-steering-hold", sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr,
           detail: unconfirmed

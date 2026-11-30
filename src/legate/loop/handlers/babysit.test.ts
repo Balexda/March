@@ -1159,6 +1159,22 @@ describe("Steward publication (review verdict → publish prompt → reported PR
     expect(kindsOf(assess(state))).toEqual(["steward-publish"]);
   });
 
+  it("raises the send-failure request again when recording it failed", async () => {
+    const state = parked({}, { stewardReview: review("passed") });
+    const d = deps({ sendMessage: vi.fn(async () => { throw new Error("castra down"); }) });
+    vi.mocked(d.requestJudgement).mockRejectedValueOnce(new Error("append failed"));
+    await expect(tick(state, d)).rejects.toThrow("append failed");
+    expect(state.slices.s.steward_publish_send_failed_for).toBeUndefined();
+
+    // The next failed send raises the request, and only then is it marked.
+    const next = await tick(state, d);
+    expect(next.res.actions).toEqual([expect.objectContaining({ action: "steward-publish-failed" })]);
+    expect(next.res.requests).toHaveLength(1);
+    expect(state.slices.s.steward_publish_send_failed_for).toBe(REVIEW_AT);
+    await tick(state, d);
+    expect(d.requestJudgement).toHaveBeenCalledTimes(2);
+  });
+
   it("retries a failed send next tick and records the failure once", async () => {
     const state = parked({}, { stewardReview: review("passed") });
     let down = true;
@@ -1480,6 +1496,22 @@ describe("Steward publication (review verdict → publish prompt → reported PR
       expect((d.requestJudgement as any).mock.calls[0][0]).toMatchObject({ reason: "steering_hold_unconfirmed", requestKey: "steering-hold-unconfirmed:s:5" });
       expect((d.requestJudgement as any).mock.calls[0][0].detail).toContain("march steward report published");
       // Held, and not repeated, on the next tick.
+      expect(kindsOf(assess(state))).toEqual(["pr-snapshot"]);
+    });
+
+    it("raises the unconfirmed-hold request again when recording it failed", async () => {
+      const state = open(clearPr({ needs_steering: true, steering_unconfirmed: true }));
+      const d = deps();
+      vi.mocked(d.requestJudgement).mockRejectedValueOnce(new Error("append failed"));
+      await expect(tick(state, d)).rejects.toThrow("append failed");
+      // The hold key is not recorded, so the decision comes back; the merge is held either way.
+      expect(state.slices.s.last_processor_action).not.toBe("pr-steering-hold");
+
+      const next = await tick(state, d);
+      expect(kindsOf(next.decisions)).toEqual(["pr-snapshot", "pr-steering-hold"]);
+      expect(d.requestJudgement).toHaveBeenCalledTimes(2);
+      expect(next.res.requests).toHaveLength(1);
+      // Recorded: held, and not raised a third time.
       expect(kindsOf(assess(state))).toEqual(["pr-snapshot"]);
     });
 

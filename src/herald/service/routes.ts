@@ -818,10 +818,10 @@ export async function registerRoutes(
 
   app.post("/steward-report/published", async (request, reply) => {
     const body = (request.body ?? {}) as Record<string, unknown>;
-    const target = stewardResultTarget(body, "published");
-    if ("error" in target) {
-      reply.code(target.status);
-      return { error: target.error };
+    const placed = stewardResultTarget(body, "published");
+    if ("error" in placed) {
+      reply.code(placed.status);
+      return { error: placed.error };
     }
     const parsed = parseStewardPublished(body);
     if ("error" in parsed) {
@@ -838,6 +838,16 @@ export async function registerRoutes(
     const spanAttributes = {
       "march.pr_number": pull.prNumber, "march.commit_sha": pull.headSha, "march.branch": pull.headBranch,
     };
+    // The one await of this handler, taken before any check against the slice.
+    // The fold can move while it is pending (a recovery can replace the
+    // dispatch), so the slice is read again afterwards and every check below,
+    // through to the append, runs on that reading without yielding.
+    const repository = await profileRepository(placed.profile);
+    const target = stewardResultTarget(body, "published");
+    if ("error" in target) {
+      reply.code(target.status);
+      return { error: target.error };
+    }
     const refuse = (refusal: string, error: string, attributes: Record<string, string> = {}) => {
       recordStewardResult({ profile: target.profile, kind: "published", outcome: "refused" });
       startHeraldSpan({
@@ -856,7 +866,6 @@ export async function registerRoutes(
     // other repository names a different pull request. Unchecked when the
     // profile's repository cannot be resolved; the parser has already held the
     // address to `https://github.com/<owner>/<repo>/pull/<number>`.
-    const repository = await profileRepository(target.profile);
     const reported = pull.url.slice("https://github.com/".length).split("/").slice(0, 2).join("/");
     if (repository && !sameGitHubRepo(repository, reported)) {
       return refuse("foreign_repository", foreignRepository(pull.url, repository, target.profile));

@@ -105,6 +105,8 @@ observation uses), compared without regard to case. A pull request is its
 owner, repository and number, and discovery reads the reported number in the
 profile's repository only. The check is skipped when that repository cannot
 be resolved (an unregistered profile, or a checkout with no GitHub `origin`).
+The lookup is the route's only wait. The slice is read again after it, so a
+recovery that lands during the lookup refuses the result like any other.
 
 `POST /steward-report/published` also returns 409, and appends nothing, when
 `headBranch` is not one of the slice's own branches: the fold's `branch` for
