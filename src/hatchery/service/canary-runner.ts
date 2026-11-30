@@ -14,7 +14,8 @@ import type { CanaryWorkerRequest } from "./types.js";
 /**
  * Hatchery's canary scheduler: runs {@link runCanarySpawn} per backend, on
  * demand (`POST /canary`), on a timer, and after `march upgrade` (which asks
- * for one). Never two at once: a request while one runs joins it. A canary is
+ * for one). Never two at once: a request while one runs joins it when that run
+ * covers every backend asked for, and otherwise runs right after it. A canary is
  * not a job: it is not in the job store, the spawn window, the dispatch metrics
  * or the active-spawns gauge, and it holds no Steward session, so it never
  * takes a spawn slot from real work or hides a real failure streak.
@@ -95,6 +96,8 @@ export class CanaryRunner {
   private readonly bootedAt: number;
   private running: { run: CanaryRun; done: Promise<CanaryRun> } | undefined;
   private lastRun: CanaryRun | undefined;
+  /** When the last run that covered the timer's backends started: the timer counts from here. */
+  private lastScheduledAt: number | undefined;
   private readonly latest = new Map<string, CanaryResult>();
   private readonly lastSuccess = new Map<string, number>();
   private timer?: ReturnType<typeof setInterval>;
@@ -108,30 +111,47 @@ export class CanaryRunner {
     this.timeoutSeconds = options.timeoutSeconds ?? secondsFromEnv(this.env, CANARY_TIMEOUT_ENV, CANARY_DEFAULT_TIMEOUT_MS / 1000);
     registerHatcheryCanarySource(() => ({
       lastSuccess: Object.fromEntries(this.lastSuccess),
+      expected: this.timerBackends(),
+      countingSince: this.bootedAt,
       intervalSeconds: this.intervalSeconds,
     }));
   }
 
   /**
-   * Start a canary run, or join the one already running. `backends` defaults to
-   * every backend with a credential, else the dispatch backend (whose canary
-   * then reports the missing credential).
+   * Start a canary run, or join the one already running when it covers every
+   * backend asked for. A request for a backend the running run does not cover
+   * runs right after it (still never two at once), so its result is for the
+   * backends it asked for. `backends` defaults to every backend with a
+   * credential, else the dispatch backend (whose canary then reports the
+   * missing credential).
    */
   start(trigger: CanaryTrigger, backends?: readonly string[]): { run: CanaryRun; done: Promise<CanaryRun>; joined: boolean } {
-    if (this.running) return { ...this.running, joined: true };
-    const names = backends && backends.length > 0 ? [...backends] : canaryBackends(this.env);
+    const defaults = this.timerBackends();
+    const requested = backends && backends.length > 0 ? [...backends] : defaults;
+    const current = this.running;
+    if (current && requested.every((b) => current.run.backends.includes(b))) return { ...current, joined: true };
     const run: CanaryRun = {
       id: randomUUID(),
       trigger,
-      backends: names.length > 0 ? names : [LEGATE_DISPATCH_BACKEND],
+      backends: requested,
       startedAt: new Date(this.now()).toISOString(),
       results: [],
     };
-    const done = this.execute(run);
+    // A demand run for some backends must not postpone the timer's run of the others.
+    if (trigger === "timer" || defaults.every((b) => requested.includes(b))) this.lastScheduledAt = this.now();
+    const done = current
+      ? current.done.catch(() => undefined).then(() => this.execute(run))
+      : this.execute(run);
     // Callers may not await it (the timer, `POST /canary`).
     done.catch(() => undefined);
     this.running = { run, done };
     return { run, done, joined: false };
+  }
+
+  /** The backends a run without a backend list (the timer's) covers. */
+  private timerBackends(): string[] {
+    const credentialed = canaryBackends(this.env);
+    return credentialed.length > 0 ? credentialed : [LEGATE_DISPATCH_BACKEND];
   }
 
   private async execute(run: CanaryRun): Promise<CanaryRun> {
@@ -147,7 +167,7 @@ export class CanaryRunner {
     } finally {
       run.finishedAt = new Date(this.now()).toISOString();
       this.lastRun = run;
-      this.running = undefined;
+      if (this.running?.run === run) this.running = undefined;
     }
     return run;
   }
@@ -156,8 +176,8 @@ export class CanaryRunner {
   due(): boolean {
     if (this.intervalSeconds <= 0 || this.running) return false;
     const at = this.now();
-    if (!this.lastRun) return at - this.bootedAt >= CANARY_STARTUP_DELAY_MS;
-    return at - Date.parse(this.lastRun.startedAt) >= this.intervalSeconds * 1000;
+    if (this.lastScheduledAt === undefined) return at - this.bootedAt >= CANARY_STARTUP_DELAY_MS;
+    return at - this.lastScheduledAt >= this.intervalSeconds * 1000;
   }
 
   /** Start the timer (no-op when the interval is 0). Unref'd: it never keeps the process alive. */

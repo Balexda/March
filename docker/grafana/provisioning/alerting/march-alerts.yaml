@@ -680,7 +680,7 @@ groups:
               expr: >-
                 (
                   max by (backend) (time() - march_hatchery_canary_last_success_timestamp_seconds)
-                  or on() (max(march_hatchery_uptime_seconds) and on() absent(march_hatchery_canary_last_success_timestamp_seconds))
+                  or on(backend) max by (backend) (time() - march_hatchery_canary_expected_since_timestamp_seconds)
                 )
                 > bool on() group_left() (2 * max(march_hatchery_canary_interval_seconds))
                 and on() (max(march_hatchery_canary_interval_seconds) > 0)

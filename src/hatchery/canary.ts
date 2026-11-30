@@ -84,10 +84,21 @@ export function canaryTask(nonce: string): string {
   ].join("\n");
 }
 
-/** True when the patch adds the canary line to the canary file. */
+/**
+ * True when the patch adds the canary line inside the canary file's own hunks:
+ * a file section whose destination is exactly {@link CANARY_FILE}. The line
+ * added to any other file (`CANARY.md.bak`, a new file) does not count.
+ */
 export function patchCarriesCanaryLine(patch: string, nonce: string): boolean {
-  const line = canaryLine(nonce);
-  return patch.includes(`b/${CANARY_FILE}`) && patch.split("\n").some((l) => l === `+${line}`);
+  const added = `+${canaryLine(nonce)}`;
+  const sections = patch.split(/^(?=diff --git )/m).filter((section) => section.startsWith("diff --git "));
+  return sections.some((section) => {
+    const lines = section.split("\n");
+    if (lines[0] !== `diff --git a/${CANARY_FILE} b/${CANARY_FILE}`) return false;
+    const hunkStart = lines.findIndex((l) => l.startsWith("@@ "));
+    if (hunkStart < 0 || !lines.slice(0, hunkStart).includes(`+++ b/${CANARY_FILE}`)) return false;
+    return lines.slice(hunkStart).some((l) => l === added);
+  });
 }
 
 /**

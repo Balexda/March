@@ -50,6 +50,11 @@ describe("canary classification", () => {
     expect(canaryTask("ab12")).toContain(canaryLine("ab12"));
     expect(patchCarriesCanaryLine(patch(canaryLine("ab12")), "ab12")).toBe(true);
     expect(patchCarriesCanaryLine(patch(canaryLine("other")), "ab12")).toBe(false);
+    // The line in another file, even one whose name starts with the canary file's, does not count.
+    const elsewhere = (file: string) => patch(canaryLine("ab12")).replaceAll(`a/${CANARY_FILE}`, `a/${file}`).replaceAll(`b/${CANARY_FILE}`, `b/${file}`);
+    expect(patchCarriesCanaryLine(elsewhere(`${CANARY_FILE}.bak`), "ab12")).toBe(false);
+    expect(patchCarriesCanaryLine(`${elsewhere("notes.md")}${patch("unrelated")}`, "ab12")).toBe(false);
+    expect(patchCarriesCanaryLine(`${elsewhere("notes.md")}${patch(canaryLine("ab12"))}`, "ab12")).toBe(true);
   });
 
   it("checks the patch file as a spawn does, then the line", () => {

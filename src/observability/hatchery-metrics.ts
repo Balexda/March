@@ -109,6 +109,18 @@ function hatcheryInstruments(meter: Meter): HatcheryInstruments {
           result.observe(at / 1000, { backend });
         }
       });
+    // The fallback the stale alert uses for a backend that has never passed:
+    // without it, one backend's passes would hide another that never passes.
+    meter
+      .createObservableGauge("march.hatchery.canary.expected_since_timestamp_seconds", {
+        description: "Unix time the canary started counting for each backend the timer runs (Hatchery's start)",
+      })
+      .addCallback((result) => {
+        const sample = sampleCanary();
+        for (const backend of sample?.expected ?? []) {
+          result.observe(sample!.countingSince / 1000, { backend });
+        }
+      });
     meter
       .createObservableGauge("march.hatchery.canary.interval_seconds", {
         description: "Configured canary interval (0 = the timer is off)",
@@ -233,9 +245,15 @@ export function registerHatcheryParkedSource(source: () => ParkedInventory | und
   hatcheryInstruments(otel.getMeter());
 }
 
-/** What the canary gauges observe: the last success per backend (epoch ms) and the timer interval. */
+/**
+ * What the canary gauges observe: the last success per backend (epoch ms), the
+ * backends the timer runs, when counting started for them (epoch ms) and the
+ * timer interval.
+ */
 export interface HatcheryCanarySample {
   readonly lastSuccess: Readonly<Record<string, number>>;
+  readonly expected: readonly string[];
+  readonly countingSince: number;
   readonly intervalSeconds: number;
 }
 

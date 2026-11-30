@@ -1,42 +1,65 @@
 /**
  * @l0 @deterministic @ci
+ *
+ * Every `/readyz` body here is produced by the service's own pure
+ * `deriveReadiness`, the function the route returns, fed a canary runner status
+ * whose results carry the canary's own fixed reasons. A change to the payload or
+ * the reason wording reaches these tests.
  */
 import { describe, expect, it } from "vitest";
 import { checkHatcheryReadiness } from "./hatchery-readiness.js";
 import type { DoctorContext, HatcheryReadyzAnswer } from "../context.js";
+import {
+  deriveReadiness,
+  SpawnWindow,
+  type BackendReadiness,
+  type CanaryReadinessInput,
+} from "../../hatchery/service/readiness.js";
+import { canaryReason } from "../../hatchery/canary.js";
+import type { LaunchFailureClass } from "../../hatchery/launch-failure.js";
 
-const backend = (dispatch: boolean) => ({
-  ready: true, dispatch, image: { name: "img", present: true }, toolchain_images: {},
+const HOUR = 3_600_000;
+const NOW = Date.parse("2026-11-29T12:00:00Z");
+const iso = (ms: number) => new Date(ms).toISOString();
+
+const ready: BackendReadiness = {
+  ready: true, dispatch: true, image: { name: "img", present: true }, toolchain_images: {},
   credential: { present: true, missing: [] }, problems: [],
+};
+
+const result = (cls: LaunchFailureClass | null, at: number) => ({
+  ok: cls === null, class: cls, reason: canaryReason(cls), finishedAt: iso(at),
 });
 
-const body = (canaryBackends: Record<string, unknown>, over: Record<string, unknown> = {}) => ({
-  ready: true, state: "ok", docker: true, daemon: { ok: true, server_version: "28.0.0", error: null },
-  castra: true, github: { ok: true, source: "tessera", reason: null },
-  spawns: { consecutive_failures: 0 }, dispatch_backend: "codex",
-  backends: { codex: backend(true), "claude-code": backend(false) },
-  canary: { enabled: true, interval_seconds: 21600, running: false, backends: canaryBackends },
-  reasons: [], ...over,
-});
-
-const result = (ok: boolean, cls: string | null) => ({
-  ok, class: cls, reason: ok ? "passed" : "A credential is missing or was rejected (Tessera, or the agent's login).",
-  finished_at: "2026-11-29T12:00:00.000Z", last_success_at: null,
-});
+/** The route's body for a canary runner status, as JSON on the wire. */
+function body(canary: Partial<CanaryReadinessInput>): unknown {
+  const status: CanaryReadinessInput = {
+    enabled: true, interval_seconds: 6 * 3600, running: null, latest: {}, last_success_at: {},
+    booted_at: iso(NOW - HOUR), ...canary,
+  };
+  return JSON.parse(JSON.stringify(deriveReadiness({
+    daemon: { ok: true, server_version: "28.0.0", error: null },
+    castra: true,
+    github: { ok: true, source: "tessera", reason: null },
+    spawns: new SpawnWindow().snapshot(),
+    dispatchBackend: "codex",
+    backends: { codex: ready, "claude-code": { ...ready, dispatch: false } },
+    canary: status,
+    now: NOW,
+  })));
+}
 
 const run = async (b: unknown) =>
   (await checkHatcheryReadiness({ profiles: [], hatchery: { readyz: async () => ({ answered: true, status: 200, body: b }) as HatcheryReadyzAnswer } } as unknown as DoctorContext)).findings;
 
 describe("doctor: hatchery-readiness reads the canary", () => {
   it("a passing canary adds nothing", async () => {
-    const findings = await run(body({ codex: result(true, null) }));
+    const findings = await run(body({ latest: { codex: result(null, NOW - HOUR) }, last_success_at: { codex: iso(NOW - HOUR) } }));
     expect(findings).toEqual([expect.objectContaining({ severity: "pass" })]);
   });
 
   it("a failed dispatch-backend canary fails the check, with the fix for its class", async () => {
-    const findings = await run(body({ codex: result(false, "auth") }, {
-      state: "degraded", reasons: ["the codex canary failed (auth): A credential is missing or was rejected (Tessera, or the agent's login)."],
-    }));
+    const findings = await run(body({ latest: { codex: result("auth", NOW - HOUR) } }));
     expect(findings).toEqual([expect.objectContaining({
       title: "canary codex", severity: "fail",
       detail: expect.stringContaining("the codex canary spawn failed (auth)"),
@@ -45,12 +68,17 @@ describe("doctor: hatchery-readiness reads the canary", () => {
   });
 
   it("another backend's failed canary is a warning", async () => {
-    const findings = await run(body({ codex: result(true, null), "claude-code": result(false, "docker_error") }));
+    const findings = await run(body({
+      latest: { codex: result(null, NOW - HOUR), "claude-code": result("docker_error", NOW - HOUR) },
+      last_success_at: { codex: iso(NOW - HOUR) },
+    }));
     expect(findings.map((f) => [f.title, f.severity])).toEqual([["Hatchery", "pass"], ["canary claude-code", "warn"]]);
   });
 
   it("a stale canary is a warning named from the readiness reason", async () => {
-    const findings = await run(body({}, { state: "degraded", reasons: ["the codex canary has not passed in 13h"] }));
+    const findings = await run(body({
+      latest: { codex: result(null, NOW - 13 * HOUR) }, last_success_at: { codex: iso(NOW - 13 * HOUR) },
+    }));
     expect(findings).toEqual([
       expect.objectContaining({ title: "Hatchery", severity: "pass" }),
       expect.objectContaining({ title: "canary", severity: "warn", detail: "the codex canary has not passed in 13h", remedy: "march hatchery canary" }),
