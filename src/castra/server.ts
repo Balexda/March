@@ -1,3 +1,4 @@
+import { buildInfo } from "../shared/build-info.js";
 import { randomUUID } from "node:crypto";
 import { bearerMatches } from "../shared/bearer.js";
 import Fastify, {
@@ -304,7 +305,7 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
   // --- health / status (open) ---------------------------------------------
   // Pure liveness: Docker's healthcheck uses it, so it never depends on
   // agent-deck or on session state.
-  app.get("/healthz", async () => ({ status: "ok" }));
+  app.get("/healthz", async () => ({ status: "ok", build: buildInfo("castra") }));
 
   // Readiness: can Castra deliver prompts right now? Built from in-memory state
   // only, so the probe itself never waits on agent-deck. 503 only when "down".

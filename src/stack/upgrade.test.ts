@@ -4,7 +4,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { CASTRA_TOKEN_ENV } from "../castra/config.js";
 import { MARCH_SERVICES } from "./services.js";
-import { stackUpgrade } from "./upgrade.js";
+import { formatUpgradeWait, stackUpgrade, upgradeSucceeded } from "./upgrade.js";
+import type { ServiceStatus, StackStatus } from "./status.js";
 import type { ResolvedToken } from "./up.js";
 
 const locateAll = (b: string) => `/repo/docker/${b}`;
@@ -147,5 +148,83 @@ describe("stackUpgrade — failure handling", () => {
     });
     expect(result.services.every((s) => s.outcome === "failed")).toBe(true);
     expect(result.services[1].detail).toContain("could not locate");
+  });
+});
+
+
+describe("stackUpgrade — waits for the stack to be ready", () => {
+  const svc = (service: string, over: Partial<ServiceStatus> = {}): ServiceStatus => ({
+    service, port: 1, container: "running", reachable: "ok", token: "n/a", healthy: true, issues: [], ...over,
+  });
+  /** A fake clock the injected sleep advances, so the bound is exercised without real time. */
+  function clock() {
+    let t = 0;
+    return { now: () => t, sleep: async (ms: number) => { t += ms; } };
+  }
+  const recreate = { run: () => {}, locate: locateAll, resolveToken: () => stubToken };
+
+  it("fails the upgrade when a service never becomes ready, after the bound", async () => {
+    const c = clock();
+    let reads = 0;
+    const status = async (): Promise<StackStatus> => {
+      reads++;
+      const services = MARCH_SERVICES.map((s) => s.name === "hatchery"
+        ? svc("hatchery", { healthy: false, readiness: "down", issues: ["not ready: dispatch backend codex cannot start: spawn image march-spawn-codex:latest is not built"] })
+        : svc(s.name, { build: { version: "0.3.7", commit: "a".repeat(40), built_at: null } }));
+      return { services, healthy: false };
+    };
+    const result = await stackUpgrade({ ...recreate, wait: { timeoutMs: 10_000, intervalMs: 2_000, status, ...c } });
+
+    expect(result.services.every((s) => s.outcome === "upgraded")).toBe(true);
+    expect(upgradeSucceeded(result)).toBe(false);
+    expect(result.wait!.waitedMs).toBe(10_000);
+    expect(reads).toBe(6); // t = 0, 2, 4, 6, 8, 10 s
+    const hatchery = result.wait!.services.find((s) => s.service === "hatchery")!;
+    expect(hatchery).toMatchObject({ ready: false, readiness: "down" });
+    const text = formatUpgradeWait(result.wait!).join("\n");
+    expect(text).toContain("✗ hatchery: not ready after 10s");
+    expect(text).toContain("spawn image march-spawn-codex:latest is not built");
+    expect(text).toContain("✓ legate: ready (v0.3.7, aaaaaaaa)");
+    expect(text).toContain("Stack: NOT READY (1 of");
+  });
+
+  it("succeeds as soon as every recreated service is ready, reporting degraded ones", async () => {
+    const c = clock();
+    let reads = 0;
+    const status = async (): Promise<StackStatus> => {
+      reads++;
+      // Hatchery is still starting on the first read, then ready but degraded.
+      const services = MARCH_SERVICES.map((s) => s.name !== "hatchery" ? svc(s.name)
+        : reads === 1 ? svc("hatchery", { healthy: false, reachable: "unreachable", issues: ["not reachable on port 8080"] })
+        : svc("hatchery", { readiness: "degraded", issues: ["degraded: the last 2 spawns failed (worker_exit)"] }));
+      return { services, healthy: true };
+    };
+    const result = await stackUpgrade({ ...recreate, wait: { timeoutMs: 60_000, status, ...c } });
+    expect(upgradeSucceeded(result)).toBe(true);
+    expect(reads).toBe(2);
+    expect(formatUpgradeWait(result.wait!).join("\n")).toContain("! hatchery: ready, degraded");
+  });
+
+  it("waits only for the services it recreated, and a 0 bound checks once", async () => {
+    const c = clock();
+    const status = vi.fn(async (): Promise<StackStatus> => ({
+      services: [svc("hatchery"), svc("legate", { healthy: false, issues: ["container is stopped"] })], healthy: false,
+    }));
+    const result = await stackUpgrade({
+      ...recreate, service: "hatchery", wait: { timeoutMs: 0, status, ...c },
+    });
+    expect(status).toHaveBeenCalledTimes(1);
+    expect(result.wait!.services.map((s) => s.service)).toEqual(["hatchery"]);
+    expect(upgradeSucceeded(result)).toBe(true);
+  });
+
+  it("does not wait for a service whose recreate failed; the failure alone fails the upgrade", async () => {
+    const c = clock();
+    const status = vi.fn(async (): Promise<StackStatus> => ({ services: [], healthy: false }));
+    const result = await stackUpgrade({
+      ...recreate, service: "hatchery", run: () => { throw new Error("no such image"); }, wait: { status, ...c },
+    });
+    expect(result.wait!.services).toEqual([]);
+    expect(upgradeSucceeded(result)).toBe(false);
   });
 });

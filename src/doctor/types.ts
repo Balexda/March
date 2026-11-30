@@ -19,7 +19,8 @@ export type CheckId =
   | "dispatch-health"
   | "worktree-hygiene"
   | "sync-health"
-  | "tmux-ownership";
+  | "tmux-ownership"
+  | "hatchery-readiness";
 
 /** A single diagnosed fact. */
 export interface Finding {

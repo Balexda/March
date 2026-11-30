@@ -1,7 +1,8 @@
 import type { FastifyInstance } from "fastify";
-import { getBackend, listBackends } from "../../spawn/backends.js";
+import { getBackend, LEGATE_DISPATCH_BACKEND, listBackends } from "../../spawn/backends.js";
 import { isToolchainSelection, TOOLCHAIN_SELECTIONS } from "../../spawn/toolchain.js";
-import { isFinderAvailable, isOnPath } from "../../shared/deps.js";
+import { DockerDaemonProbe, type DockerProbeResult } from "../../shared/docker-daemon.js";
+import { buildInfo } from "../../shared/build-info.js";
 import { createCastraClientFromEnv } from "../../castra/client.js";
 import {
   outcomeFromStatus,
@@ -9,18 +10,25 @@ import {
   registerHatcheryParkedSource,
   registerHatcheryReadinessSource,
 } from "../../observability/hatchery-metrics.js";
-import { deriveReadiness, GitHubCredentialChecker, type GitHubCredentialCheck } from "./readiness.js";
+import {
+  backendReadiness,
+  deriveReadiness,
+  GitHubCredentialChecker,
+  type BackendReadiness,
+  type GitHubCredentialCheck,
+} from "./readiness.js";
 import type { JobStore } from "./jobs.js";
 import { createParkedInventoryCache, PARKED_WORKTREE_STATES, type ParkedInventoryCache } from "../parked.js";
 import type { SpawnRequest } from "./types.js";
 
 /** Injectable readiness probes (tests); defaults are the real local checks. */
 export interface ReadinessProbes {
-  readonly docker?: () => boolean;
+  /** Docker daemon + local image list (defaults to a cached {@link DockerDaemonProbe} over `docker version` + `docker image ls`). */
+  readonly docker?: () => Promise<DockerProbeResult>;
   readonly castra?: () => Promise<boolean>;
   /** GitHub-credential check (defaults to a {@link GitHubCredentialChecker} over process.env). */
   readonly github?: () => Promise<GitHubCredentialCheck>;
-  /** Env + fetch the default checker uses (tests). */
+  /** Env the default checkers use (tests): Tessera config, the docker client env, and each backend's credentials. */
   readonly env?: NodeJS.ProcessEnv;
   readonly fetchImpl?: typeof fetch;
 }
@@ -120,9 +128,12 @@ export async function registerRoutes(
 ): Promise<void> {
   const { store } = opts;
   // docker is still driven locally (sibling spawn containers on the host
-  // socket); interactive sessions now go through Castra over HTTP, so its
-  // reachability — not a local agent-deck binary — gates readiness.
-  const probeDocker = opts.readiness?.docker ?? (() => isFinderAvailable() && isOnPath("docker"));
+  // socket), so readiness asks the daemon and lists the spawn images;
+  // interactive sessions go through Castra over HTTP, so its reachability —
+  // not a local agent-deck binary — gates readiness.
+  const dockerProbe = new DockerDaemonProbe({ env: opts.readiness?.env, listImages: true });
+  const probeDocker = opts.readiness?.docker ?? (() => dockerProbe.check());
+  const backendEnv = opts.readiness?.env ?? process.env;
   const probeCastra = opts.readiness?.castra ?? (() => createCastraClientFromEnv().reachable());
   const checker = new GitHubCredentialChecker({ env: opts.readiness?.env, fetchImpl: opts.readiness?.fetchImpl });
   const probeGithub = opts.readiness?.github ?? (() => checker.check());
@@ -131,8 +142,16 @@ export async function registerRoutes(
   let lastDocker: boolean | undefined;
   let lastCastra: boolean | undefined;
   let lastGithub: boolean | undefined;
+  let lastBackends: Readonly<Record<string, BackendReadiness>> | undefined;
   registerHatcheryReadinessSource(() => ({
     checks: { docker: lastDocker, castra: lastCastra, github: lastGithub },
+    backends: lastBackends
+      ? Object.fromEntries(Object.entries(lastBackends).map(([name, b]) => [name, {
+          // An image the daemon could not be asked about is not observed.
+          ...(b.image.present !== null && { spawnImage: b.image.present }),
+          agentCredential: b.credential.present,
+        }]))
+      : undefined,
     consecutiveFailures: store.spawnWindow.consecutiveFailures,
   }));
 
@@ -150,24 +169,32 @@ export async function registerRoutes(
 
   // Pure liveness: the docker healthcheck uses it, so it must never depend on a
   // downstream (a credential outage must not restart-loop the container).
-  app.get("/healthz", async () => ({ status: "ok" }));
+  app.get("/healthz", async () => ({ status: "ok", build: buildInfo("hatchery") }));
 
   // Readiness: can Hatchery actually spawn? 200 unless `state` is "down".
   app.get("/readyz", async (_request, reply) => {
-    const docker = probeDocker();
-    // Castra and Tessera are independent network probes — run them together.
-    const [castra, github] = await Promise.all([
+    // The daemon, Castra and Tessera are independent probes, each with its own
+    // short timeout — run them together.
+    const [docker, castra, github] = await Promise.all([
+      probeDocker().catch((): DockerProbeResult => ({ daemon: { ok: false, server_version: null, error: "error" }, images: null })),
       probeCastra().catch(() => false),
       probeGithub().catch((): GitHubCredentialCheck => ({ ok: false, source: "tessera", reason: "tessera:unreachable" })),
     ]);
-    lastDocker = docker;
+    const backends = Object.fromEntries(listBackends().map((name) => [
+      name,
+      backendReadiness(getBackend(name)!, { images: docker.images, dispatch: name === LEGATE_DISPATCH_BACKEND, env: backendEnv }),
+    ]));
+    lastDocker = docker.daemon.ok;
     lastCastra = castra;
     lastGithub = github.ok;
+    lastBackends = backends;
     const body = deriveReadiness({
-      docker,
+      daemon: docker.daemon,
       castra,
       github,
       spawns: store.spawnWindow.snapshot(),
+      dispatchBackend: LEGATE_DISPATCH_BACKEND,
+      backends,
     });
     reply.code(body.state === "down" ? 503 : 200);
     return body;

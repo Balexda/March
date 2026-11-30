@@ -96,6 +96,29 @@ describe("probeServices", () => {
     expect(services.hatchery?.remedy).toBe("Every recent spawn failed (worker_exit); see `march logs hatchery`.");
   });
 
+  it("hatchery down on a missing dispatch-backend image → the remedy names the image to build", async () => {
+    const problem = "spawn image march-spawn-codex:latest is not built: build it from a March checkout with `npm run build:spawn-codex-image`";
+    const body = {
+      ...okHatchery, ready: false, state: "down", dispatch_backend: "codex",
+      backends: { codex: { ready: false, dispatch: true, problems: [problem] }, "claude-code": { ready: false, problems: ["agent credential missing (ANTHROPIC_API_KEY): set it"] } },
+      reasons: [`dispatch backend codex cannot start: ${problem}`],
+    };
+    const services = await run({ "hatchery/readyz": answered(503, body) });
+    expect(services.hatchery).toMatchObject({ state: "down", remedy: `Hatchery cannot start codex spawns: ${problem}.` });
+  });
+
+  it("hatchery down on an unanswering Docker daemon → the daemon remedy, not a missing binary", async () => {
+    const body = { ...okHatchery, ready: false, state: "down", docker: false, reasons: ["the Docker daemon is not reachable"] };
+    const services = await run({ "hatchery/readyz": answered(503, body) });
+    expect(services.hatchery?.remedy).toContain("Hatchery cannot reach the Docker daemon");
+  });
+
+  it("brood down on an unanswering Docker daemon → its readyz reasons", async () => {
+    const body = { ready: false, state: "down", docker: false, git: true, castra: true, reasons: ["the Docker daemon is not reachable (…), so spawn containers cannot be removed"] };
+    const services = await run({ "brood/readyz": answered(503, body) });
+    expect(services.brood).toMatchObject({ state: "down", reasons: body.reasons });
+  });
+
   it("castra with a stalled event loop is down, and sessions refusing input degrade it, each with a remedy", async () => {
     const stalled = await run({ "castra/readyz": answered(503, {
       ready: false, state: "down", reasons: ["event loop lag p99 3400ms over the last minute"],

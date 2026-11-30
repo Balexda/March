@@ -34,7 +34,7 @@ export interface MarchService {
    * HTTP path reporting READINESS, probed after a healthy {@link healthPath}
    * (liveness alone stayed green through the 2026-11-22 spawn-credential
    * outage). Either a readyz body `{ state: "ok"|"degraded"|"down", reasons }`
-   * (hatchery) or Tessera's `/status` (`providers[]`: down unless the
+   * (hatchery, brood) or Tessera's `/status` (`providers[]`: down unless the
    * `github-app` provider is `ok`).
    */
   readonly readinessPath?: string;
@@ -116,6 +116,8 @@ export const MARCH_SERVICES: readonly MarchService[] = [
     image: "march-brood:latest",
     port: 9748,
     healthPath: "/healthz",
+    // Brood removes containers and worktrees: down when the Docker daemon or git is missing.
+    readinessPath: "/readyz",
     dependsOn: ["castra"],
   },
   {

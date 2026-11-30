@@ -46,6 +46,8 @@ export interface ServiceStatus {
   readonly readiness?: "ok" | "degraded" | "down";
   /** Present only for services with a locally-built image. */
   readonly imagePresent?: boolean;
+  /** The build stamp the service's health endpoint reported, when it has one. */
+  readonly build?: ServiceBuild;
   /** True when this service is up, reachable, and correctly token-wired. */
   readonly healthy: boolean;
   /**
@@ -54,6 +56,22 @@ export interface ServiceStatus {
    * status is built.
    */
   issues: string[];
+}
+
+/** The parts of a service's `/healthz` build stamp `status`/`upgrade` print. */
+export interface ServiceBuild {
+  readonly version: string | null;
+  readonly commit: string | null;
+  readonly built_at: string | null;
+}
+
+/** Read a `build` stamp off a health body; undefined when it has none. */
+export function buildFromBody(body: unknown): ServiceBuild | undefined {
+  const build = body && typeof body === "object" ? (body as { build?: unknown }).build : undefined;
+  if (!build || typeof build !== "object") return undefined;
+  const b = build as Record<string, unknown>;
+  const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+  return { version: str(b.version), commit: str(b.commit), built_at: str(b.built_at) };
 }
 
 export interface StackStatus {
@@ -317,6 +335,8 @@ async function statusForService(
     }
   }
 
+  const build = reachable === "ok" ? buildFromBody(health.body) : undefined;
+
   const healthy =
     readiness !== "down" &&
     container === "running" &&
@@ -333,6 +353,7 @@ async function statusForService(
     token,
     ...(readiness !== undefined ? { readiness } : {}),
     ...(imagePresent !== undefined ? { imagePresent } : {}),
+    ...(build ? { build } : {}),
     healthy,
     issues,
   };
