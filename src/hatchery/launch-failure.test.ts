@@ -16,6 +16,7 @@ import {
   redactSecrets,
 } from "./launch-failure.js";
 import { dispatchReasonCode } from "./dispatch-reason.js";
+import { readAgentRecording } from "../testing/agent-recordings.js";
 
 // A declined spawn's captured stdout (the tessera us3-s1 shape): the agent's
 // events, then the scaffold's no-commit line.
@@ -49,6 +50,17 @@ describe("agent_declined detection", () => {
 
   it("the agent's LAST message is the evidence", () => {
     expect(lastAgentMessage(DECLINED_LOG)).toMatch(/^Slice 1 is blocked\. .*SD-001 and SD-006/s);
+  });
+
+  it("reads the last message from recorded codex output", () => {
+    expect(lastAgentMessage(readAgentRecording("codexCommit"))).toBe(
+      "Added `greeting.js` and `mathutil.js`, marked both `tasks.md` rows complete, and committed the changes:\n\n`7cffc2d Add greeting and math utilities`\n\nWorking tree is clean.",
+    );
+    expect(lastAgentMessage(readAgentRecording("codexAuthRefreshTokenUsed"))).toMatch(/^Your access token could not be refreshed/);
+  });
+
+  it("reads claude-code's --output-format json result (recorded)", () => {
+    expect(lastAgentMessage(readAgentRecording("claudeNotLoggedIn"))).toBe("Not logged in · Please run /login");
   });
 
   it("bounds and redacts the message", () => {

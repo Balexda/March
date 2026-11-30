@@ -405,12 +405,9 @@ exit 0
   function expectDeclined(stack: Stack, job: JobRecord, backend: string): void {
     expect(job.status).toBe("failed");
     expect(job.error?.failure).toMatchObject({ class: "agent_declined", retry: "until_input_changes" });
-    // The agent's own last message is the evidence, for the backend whose
-    // output the classifier parses. claude's `--output-format json` result is
-    // not recognised by `lastAgentMessage` (reported as a finding).
-    if (backend === "codex") {
-      expect(job.error?.failure?.evidence?.agentMessage).toBe(DECLINE_MESSAGE);
-    }
+    // The agent's own last message is the evidence, for both backends: codex's
+    // last `agent_message`, claude's `--output-format json` `result`.
+    expect(job.error?.failure?.evidence?.agentMessage).toBe(DECLINE_MESSAGE);
     // Known wrong name, kept as-is here: the decline's integration reason and
     // message still say extraction_rejected / "did not yield an eligible patch".
     expect(failureReason(job)).toBe("extraction_rejected");
