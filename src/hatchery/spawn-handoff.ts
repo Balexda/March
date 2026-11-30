@@ -634,13 +634,14 @@ export function buildSpawnCommitPrompt(operatorPrompt: string): string {
   ].join("\n");
 }
 
-class PatchRejection extends Error {
+export class PatchRejection extends Error {
   constructor(readonly reason: PatchFailureReason, options?: ErrorOptions) {
     super(`Worker patch rejected (${reason})`, options);
   }
 }
 
-function validateWorkerPatch(
+/** The worker's patch file, checked against its result's metadata and the checkout it applies to. Throws {@link PatchRejection}. */
+export function validateWorkerPatch(
   file: Awaited<ReturnType<typeof readSpawnWorkerPatch>>,
   metadata: NonNullable<WorkerResult["patch"]>,
   worktree: string,

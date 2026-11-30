@@ -55,6 +55,7 @@ let requestDuration: Histogram | undefined;
 let activeSpawns: UpDownCounter | undefined;
 let heartbeatCounter: Counter | undefined;
 let dispatchesCounter: Counter | undefined;
+let canaryCounter: Counter | undefined;
 
 interface HatcheryInstruments {
   requests: Counter;
@@ -62,6 +63,7 @@ interface HatcheryInstruments {
   active: UpDownCounter;
   heartbeat: Counter;
   dispatches: Counter;
+  canary: Counter;
 }
 
 function hatcheryInstruments(meter: Meter): HatcheryInstruments {
@@ -89,6 +91,32 @@ function hatcheryInstruments(meter: Meter): HatcheryInstruments {
         "Count of spawn dispatch jobs by outcome (the async job's success/failure, not the 202 HTTP response)",
       unit: "1",
     });
+    // The canary is not a dispatch: it has its own counter so it never moves
+    // the dispatch metrics or hides a real failure streak.
+    canaryCounter = meter.createCounter("march.hatchery.canary.runs", {
+      description: "Canary spawns by backend, outcome (success|failure) and failure_class (none on success)",
+      unit: "1",
+    });
+    // No `unit`, so the Prometheus name stays exactly
+    // `march_hatchery_canary_last_success_timestamp_seconds`.
+    meter
+      .createObservableGauge("march.hatchery.canary.last_success_timestamp_seconds", {
+        description: "Unix time of the last passing canary spawn, per backend (absent until one passes)",
+      })
+      .addCallback((result) => {
+        const sample = sampleCanary();
+        for (const [backend, at] of Object.entries(sample?.lastSuccess ?? {})) {
+          result.observe(at / 1000, { backend });
+        }
+      });
+    meter
+      .createObservableGauge("march.hatchery.canary.interval_seconds", {
+        description: "Configured canary interval (0 = the timer is off)",
+      })
+      .addCallback((result) => {
+        const sample = sampleCanary();
+        if (sample) result.observe(sample.intervalSeconds);
+      });
     // Uptime as an observable gauge — registered once per meter alongside the
     // other instruments so a fresh provider re-attaches the callback.
     meter
@@ -148,6 +176,7 @@ function hatcheryInstruments(meter: Meter): HatcheryInstruments {
     active: activeSpawns!,
     heartbeat: heartbeatCounter!,
     dispatches: dispatchesCounter!,
+    canary: canaryCounter!,
   };
 }
 
@@ -202,6 +231,41 @@ export function registerHatcheryParkedSource(source: () => ParkedInventory | und
   const otel = getActiveOtel();
   if (!otel.enabled) return;
   hatcheryInstruments(otel.getMeter());
+}
+
+/** What the canary gauges observe: the last success per backend (epoch ms) and the timer interval. */
+export interface HatcheryCanarySample {
+  readonly lastSuccess: Readonly<Record<string, number>>;
+  readonly intervalSeconds: number;
+}
+
+let canarySource: (() => HatcheryCanarySample) | undefined;
+
+function sampleCanary(): HatcheryCanarySample | undefined {
+  try {
+    return canarySource?.();
+  } catch {
+    return undefined; // telemetry must never throw into the SDK collect loop
+  }
+}
+
+/** Register the callback the canary gauges read at collect time. No-op when telemetry is off. */
+export function registerHatcheryCanarySource(source: () => HatcheryCanarySample): void {
+  canarySource = source;
+  const otel = getActiveOtel();
+  if (!otel.enabled) return;
+  hatcheryInstruments(otel.getMeter());
+}
+
+/** Count one finished canary. Labels are bounded: two backends, two outcomes, the failure-class vocabulary. */
+export function recordHatcheryCanary(input: { readonly backend: string; readonly failureClass: string | null }): void {
+  const otel = getActiveOtel();
+  if (!otel.enabled) return;
+  hatcheryInstruments(otel.getMeter()).canary.add(1, {
+    backend: input.backend,
+    outcome: input.failureClass === null ? "success" : "failure",
+    failure_class: input.failureClass ?? "none",
+  });
 }
 
 /** Record one HTTP request: count + duration tagged by route/method/outcome. No-op when disabled. */

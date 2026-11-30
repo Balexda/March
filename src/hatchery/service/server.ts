@@ -9,6 +9,7 @@ import { registerSpawnWithBrood } from "./brood-registration.js";
 import { JobStore, type JobStoreOptions } from "./jobs.js";
 import { registerRoutes, type ReadinessProbes } from "./routes.js";
 import { createParkedInventoryCache, type ParkedInventoryCache } from "../parked.js";
+import { CanaryRunner } from "./canary-runner.js";
 
 export interface BuildServerOptions {
   /** Provide a pre-built store (e.g. with a fake executor) for tests. */
@@ -19,12 +20,15 @@ export interface BuildServerOptions {
   readonly readiness?: ReadinessProbes;
   /** Override the parked-spawn inventory (tests). */
   readonly parked?: ParkedInventoryCache;
+  /** Override the canary runner (tests). */
+  readonly canary?: CanaryRunner;
 }
 
 export interface HatcheryServer {
   readonly app: FastifyInstance;
   readonly store: JobStore;
   readonly parked: ParkedInventoryCache;
+  readonly canary: CanaryRunner;
 }
 
 /** Build the Fastify app + job store. Testable in-process via `app.inject()`. */
@@ -43,8 +47,9 @@ export async function buildServer(
     });
   const app = Fastify({ loggerInstance: logger });
   const parked = options.parked ?? createParkedInventoryCache();
-  await registerRoutes(app, { store, readiness: options.readiness, parked });
-  return { app, store, parked };
+  const canary = options.canary ?? new CanaryRunner();
+  await registerRoutes(app, { store, readiness: options.readiness, parked, canary });
+  return { app, store, parked, canary };
 }
 
 /** How often the service re-reads the parked-spawn inventory for the gauge. */
@@ -65,8 +70,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<voi
     options.port ?? Number(process.env.MARCH_HATCHERY_PORT?.trim() || "8080");
   const host = options.host ?? "0.0.0.0";
 
-  const { app, store, parked } = await buildServer();
+  const { app, store, parked, canary } = await buildServer();
   store.startReaper();
+  // Off when MARCH_HATCHERY_CANARY_INTERVAL_SECONDS=0.
+  canary.startTimer();
   const stopHeartbeat = startHeartbeat();
   // Keep the parked gauge current without a request: read once at boot, then
   // every few minutes (git status per kept worktree, a few at a time).
@@ -84,6 +91,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<voi
     app.log.info({ signal }, "hatchery service shutting down");
     stopHeartbeat();
     clearInterval(parkedTimer);
+    canary.stopTimer();
     store.stopReaper();
     try {
       await app.close();

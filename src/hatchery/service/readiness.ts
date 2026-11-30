@@ -65,6 +65,85 @@ export interface BackendReadiness {
   readonly problems: readonly string[];
 }
 
+/** One backend's canary, as `/readyz` reports it. */
+export interface CanaryBackendReadiness {
+  readonly ok: boolean;
+  readonly class: string | null;
+  readonly reason: string;
+  readonly finished_at: string;
+  readonly last_success_at: string | null;
+}
+
+/** The canary part of `/readyz`. */
+export interface CanaryReadiness {
+  readonly enabled: boolean;
+  readonly interval_seconds: number;
+  readonly running: boolean;
+  readonly backends: Readonly<Record<string, CanaryBackendReadiness>>;
+}
+
+/** What {@link deriveCanaryReadiness} reads: the canary runner's status. */
+export interface CanaryReadinessInput {
+  readonly enabled: boolean;
+  readonly interval_seconds: number;
+  readonly running: unknown;
+  readonly latest: Readonly<Record<string, { readonly ok: boolean; readonly class: string | null; readonly reason: string; readonly finishedAt: string }>>;
+  readonly last_success_at: Readonly<Record<string, string>>;
+  readonly booted_at: string;
+}
+
+/** A canary is stale once its last pass is older than this many intervals. */
+export const CANARY_STALE_INTERVALS = 2;
+
+function hours(ms: number): string {
+  const h = ms / 3_600_000;
+  return h >= 1 ? `${Math.round(h)}h` : `${Math.max(1, Math.round(ms / 60_000))}m`;
+}
+
+/**
+ * The canary's effect on readiness. Only the dispatch backend's canary counts,
+ * and it can make Hatchery `degraded`, never `down`: a failed canary, or none
+ * passing for {@link CANARY_STALE_INTERVALS} intervals. It is never `down`
+ * because a canary that is itself wrong (a flaky turn, a rate limit on its one
+ * call) would then stop every dispatch; the real outcomes already make Hatchery
+ * `down` through the spawn window, and the daemon, image and credential checks
+ * make it `down` before any spawn runs. Pure.
+ */
+export function deriveCanaryReadiness(
+  input: CanaryReadinessInput,
+  opts: { readonly dispatchBackend: string; readonly now: number },
+): { readonly canary: CanaryReadiness; readonly degraded: boolean; readonly reasons: string[] } {
+  const backends: Record<string, CanaryBackendReadiness> = {};
+  for (const [name, r] of Object.entries(input.latest)) {
+    backends[name] = {
+      ok: r.ok, class: r.class, reason: r.reason, finished_at: r.finishedAt,
+      last_success_at: input.last_success_at[name] ?? null,
+    };
+  }
+  const canary: CanaryReadiness = {
+    enabled: input.enabled,
+    interval_seconds: input.interval_seconds,
+    running: !!input.running,
+    backends,
+  };
+  const reasons: string[] = [];
+  const b = opts.dispatchBackend;
+  const latest = input.latest[b];
+  if (latest && !latest.ok) {
+    reasons.push(`the ${b} canary failed (${latest.class ?? "other"}): ${latest.reason}`);
+  } else if (input.enabled && input.interval_seconds > 0) {
+    const staleMs = CANARY_STALE_INTERVALS * input.interval_seconds * 1000;
+    const success = input.last_success_at[b] ? Date.parse(input.last_success_at[b]!) : undefined;
+    const since = success ?? Date.parse(input.booted_at);
+    if (opts.now - since > staleMs) {
+      reasons.push(success === undefined
+        ? `no ${b} canary has passed since Hatchery started ${hours(opts.now - since)} ago`
+        : `the ${b} canary has not passed in ${hours(opts.now - since)}`);
+    }
+  }
+  return { canary, degraded: reasons.length > 0, reasons };
+}
+
 export interface HatcheryReadiness {
   readonly ready: boolean;
   readonly state: ReadinessState;
@@ -77,6 +156,8 @@ export interface HatcheryReadiness {
   /** The backend the legate dispatches. */
   readonly dispatch_backend: string;
   readonly backends: Readonly<Record<string, BackendReadiness>>;
+  /** The canary spawn's latest results; absent when no canary runner is wired. */
+  readonly canary?: CanaryReadiness;
   readonly reasons: string[];
 }
 
@@ -322,6 +403,8 @@ export function deriveReadiness(input: {
   spawns: SpawnWindowSnapshot;
   dispatchBackend: string;
   backends: Readonly<Record<string, BackendReadiness>>;
+  canary?: CanaryReadinessInput;
+  now?: number;
 }): HatcheryReadiness {
   const { daemon, castra, github, spawns, dispatchBackend, backends } = input;
   const reasons: string[] = [];
@@ -363,6 +446,13 @@ export function deriveReadiness(input: {
     degraded = true;
     reasons.push(`the last ${n} spawns failed (${spawns.last_error ?? "other"})`);
   }
+  let canary: CanaryReadiness | undefined;
+  if (input.canary) {
+    const derived = deriveCanaryReadiness(input.canary, { dispatchBackend, now: input.now ?? Date.now() });
+    canary = derived.canary;
+    if (derived.degraded) degraded = true;
+    reasons.push(...derived.reasons);
+  }
   const state: ReadinessState = down ? "down" : degraded ? "degraded" : "ok";
   return {
     ready: state !== "down",
@@ -374,6 +464,7 @@ export function deriveReadiness(input: {
     spawns,
     dispatch_backend: dispatchBackend,
     backends,
+    ...(canary && { canary }),
     reasons,
   };
 }
