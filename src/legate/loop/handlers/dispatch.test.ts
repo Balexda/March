@@ -6,6 +6,7 @@ import { apply, assess, type DispatchDeps } from "./dispatch.js";
 import { failureOfJob } from "./dispatch-ops.js";
 import type { HandlerContext, LoopState } from "../state/types.js";
 import { dispatchSliceId } from "../pure/dispatch-id.js";
+import { actionableLayer0Items } from "../pure/smithy-graph.js";
 import { createSpawnBudget, DISPATCH_RECOVERY_LIMIT, liveSpawnCount, recoveryAttemptKey, type SpawnBudget } from "../pure/slice.js";
 
 it("preserves the typed worker-result failure and its automatic retry policy", () => {
@@ -244,6 +245,55 @@ describe("dispatch apply (#592 per-item decisions)", () => {
     });
     const res = await apply(assess(state), { ...ctx(), spawnBudget: createSpawnBudget(2, 0) }, state, deps());
     expect(res.dispatchDecisions?.map((r) => r.decision)).toEqual(["dispatch", "dispatch", "spawn_cap", "archived_closed"]);
+  });
+
+  it("serves each row's graph node and reason, the skipped layer-0 nodes, and what layer 1 waits on (queue waitsOn)", async () => {
+    const tasks = "specs/x/01-a.tasks.md";
+    const status = {
+      records: [
+        { path: tasks, parent_path: "specs/x/x.spec.md", parent_row_id: "US1", next_action: { command: "smithy.forge", arguments: [tasks, "1"] } },
+      ],
+      graph: {
+        nodes: {
+          [`${tasks}#S1`]: { record_path: tasks, status: "not-started", row: { id: "S1", depends_on: [] } },
+          [`${tasks}#S2`]: { record_path: tasks, status: "in-progress", row: { id: "S2", depends_on: [] } },
+          [`${tasks}#S3`]: { record_path: tasks, status: "not-started", row: { id: "S3", depends_on: ["S1", "S2"] } },
+        },
+        layers: [
+          { layer: 0, node_ids: [`${tasks}#S1`, `${tasks}#S2`] },
+          { layer: 1, node_ids: [`${tasks}#S3`] },
+        ],
+      },
+    };
+    const ready = actionableLayer0Items(status);
+    const s2 = { path: tasks, parent_path: "specs/x/x.spec.md", parent_row_id: "US1", next_action: { command: "smithy.forge", arguments: [tasks, "2"] } };
+    const state = loopState({
+      raw: {
+        slices: {},
+        archived_slices: {
+          [dispatchSliceId(ready[0])]: { command: "smithy.forge", arguments: [tasks, "1"], artifact_path: tasks, terminal_state: "CLOSED", pr_number: 7 },
+          [dispatchSliceId(s2)]: { branch: "smithy/forge/s2", terminal_state: "MERGED", pr_number: 8 },
+        },
+        repo: { path: "/repo" },
+      },
+      smithy: { ok: true, status, ready, queue: { dispatchable: 0, blocked: 1, total: 0 } },
+    });
+    const res = await apply(assess(state), { ...ctx(), meta: { profile: "march" } as any }, state, deps());
+    expect(res.dispatchDecisions?.map((r) => [r.node, r.decision, r.stalled])).toEqual([
+      [`${tasks}#S1`, "archived_closed", true],
+      [`${tasks}#S2`, "stalled_partial_merge", true],
+    ]);
+    expect(res.dispatchDecisions?.[0]?.reason).toContain("--profile march");
+    expect(res.queueBlocked).toEqual([
+      expect.objectContaining({
+        node: `${tasks}#S3`,
+        stalled: true,
+        waitsOn: [
+          expect.objectContaining({ node: `${tasks}#S1`, decision: "archived_closed", prNumber: 7 }),
+          expect.objectContaining({ node: `${tasks}#S2`, decision: "stalled_partial_merge", prNumber: 8 }),
+        ],
+      }),
+    ]);
   });
 
   it("records no rows when smithy could not be read", async () => {

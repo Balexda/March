@@ -628,6 +628,11 @@ export function recoverableEscalations(
  *    AIMD rate reads `recovery_backoff` instead.
  *  - `archived_merged` / `archived_closed` / `archived_other`: an archived slice
  *    with the same id, action key or branch holds it back.
+ *  - `stalled_partial_merge` / `not_actionable`: a layer-0 node dispatch skips,
+ *    served on `/queue` so the stalled frontier is visible (never produced by
+ *    {@link classifyReady}; see `waits-on.ts`). Smithy marks the slice in
+ *    progress after a PR merged part of it, or the node is a container with no
+ *    child artifact and no `next_action`.
  */
 export const DISPATCH_DECISIONS = [
   "dispatch",
@@ -642,6 +647,8 @@ export const DISPATCH_DECISIONS = [
   "archived_merged",
   "archived_closed",
   "archived_other",
+  "stalled_partial_merge",
+  "not_actionable",
 ] as const;
 export type DispatchDecisionKind = (typeof DISPATCH_DECISIONS)[number];
 

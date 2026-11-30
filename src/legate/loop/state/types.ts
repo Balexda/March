@@ -7,7 +7,8 @@ import type { JudgementInput } from "../judgement.js";
 import type { TransitionEvent } from "../clients/herald.js";
 import type { MergePolicy } from "../../../herald/profiles/merge-policy.js";
 import type { RepoSyncStatus, RequeueExpectDiscard, SliceState } from "../../../herald/events.js";
-import type { DispatchDecisionRow, SpawnBudget } from "../pure/slice.js";
+import type { SpawnBudget } from "../pure/slice.js";
+import type { BlockedRow, FrontierRow } from "../pure/waits-on.js";
 
 /**
  * Two-stage loop contracts.
@@ -193,9 +194,12 @@ export interface HandlerResult {
   hardDownFailures?: number;
   /**
    * Per-item dispatch decisions for this tick's ready items (#592). Set only by
-   * the dispatch handler; absent when smithy could not be read.
+   * the dispatch handler; absent when smithy could not be read. Annotated with
+   * the graph node and reason, followed by the layer-0 nodes dispatch skips.
    */
-  dispatchDecisions?: DispatchDecisionRow[];
+  dispatchDecisions?: FrontierRow[];
+  /** The layer-1 nodes and the frontier rows each waits on (`/queue` `blocked`). */
+  queueBlocked?: BlockedRow[];
 }
 
 export function emptyHandlerResult(): HandlerResult {
@@ -280,7 +284,9 @@ export interface TickResult {
   spawnsDeferred?: number;
   /** Why each ready plan item did or did not dispatch this tick (#592), or null
    *  when smithy could not be read. Served by `GET /queue`; kept in memory only. */
-  dispatchDecisions?: DispatchDecisionRow[] | null;
+  dispatchDecisions?: FrontierRow[] | null;
+  /** The layer-1 rows and what each waits on, or null when smithy was unreadable. */
+  queueBlocked?: BlockedRow[] | null;
   /** {@link dispatchDecisions} counted by decision, every bounded decision present
    *  (zeros included) so the gauge drops to 0; absent when smithy was unreadable. */
   dispatchDecisionCounts?: Record<string, number>;
