@@ -469,13 +469,17 @@ describe.skipIf(!sqliteAvailable)("teardownSession", () => {
     store.close();
   });
 
-  it("archives validated registry evidence before removal and keeps worktree files out", async () => {
+  it("archives registry evidence and container logs while leaving Hatchery and worktree files out", async () => {
     const home = makeHome();
     const store = new SessionStore({ dbPath: ":memory:" });
     const { spawnId } = seedSpawnGroup(store);
     const worktreePath = path.join(home, "worktree");
     fs.mkdirSync(worktreePath);
     fs.writeFileSync(path.join(worktreePath, "unrelated.txt"), "worktree evidence");
+    const hatcheryDir = path.join(home, ".march", "logs", "hatchery-spawns", spawnId);
+    fs.mkdirSync(hatcheryDir, { recursive: true });
+    const workerEvidence = path.join(hatcheryDir, "worker-result.json");
+    fs.writeFileSync(workerEvidence, "Hatchery evidence excluded from the archive");
     const patchText = "\0".repeat(MAX_PATCH_TEXT_BYTES / 8);
     const sha256 = createHash("sha256").update(patchText).digest("hex");
     const extractionResult: ExtractionResult = {
@@ -501,6 +505,8 @@ describe.skipIf(!sqliteAvailable)("teardownSession", () => {
     try {
       expect((await teardownSession(store, spawnId, {}, rec.deps)).status).toBe("torndown");
       expect(remove).toHaveBeenCalledOnce();
+      expect(rec.calls.filter((call) => call.startsWith("logs:"))).toEqual(["logs:container-aaa"]);
+      expect(fs.readFileSync(workerEvidence, "utf8")).toBe("Hatchery evidence excluded from the archive");
     } finally {
       store.close();
     }

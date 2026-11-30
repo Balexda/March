@@ -296,9 +296,24 @@ A legacy manifest is one written before #752, without `failureClass`, `repoPath`
   `result_malformed`, `result_unsupported_version`, `result_oversized`,
   `result_not_regular_file`, or `result_inconsistent`. These are dispatch
   metric reasons. The spawn span records the validated outcome and, on failure,
-  the failure class, retry policy, and stage. A Steward deadline that passes
-  before the result is classified counts as the wait timeout: the ending is
-  `timeout`, whatever the result says.
+  the failure class, retry policy, and stage. If the Steward deadline passes
+  before the result is classified, the ending is `timeout` regardless of the
+  result.
+- After a successful container wait, Hatchery saves one retrieval record in
+  `~/.march/logs/hatchery-spawns/<spawnId>/worker-result.json` beside
+  `spawn-output.log`. The record precedes outcome classification and cleanup.
+  It contains the Hatchery-owned `spawnId`, ISO UTC `retrievedAt` timestamp,
+  numeric `containerExitCode`, and retrieval `status`. The `retrieved` status
+  carries the validated `result`. Each other status carries a fixed, bounded
+  `diagnostic`. The statuses are `absent`, `malformed`, `unsupported_version`,
+  `oversized`, `not_regular_file`, `inconsistent`, and `runtime_error`.
+  The diagnostic excludes raw invalid payloads and runtime output. A container
+  wait timeout produces no retrieval record. A save failure follows the spawn
+  record persistence failure path and errors the `spawn.result.persist` span.
+  The stopped-container copy leaves the original available in parked containers.
+  Brood continues to archive its existing inputs, including registry extraction
+  data. See [March's vision](../../vision.md) and
+  [operating philosophy](../../operating-philosophy.md#3-failures-are-clean-exits-not-hangs).
 - A validated `no_changes` yields `agent_declined` (`until_input_changes`)
   with the bounded last agent message and host snapshot evidence.
   `uncommitted_changes` and `agent_failed` yield `worker_exit` (`auto`).

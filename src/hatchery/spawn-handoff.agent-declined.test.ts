@@ -65,7 +65,8 @@ vi.mock("../spawn/snapshot-build.js", async (importOriginal) => {
 
 // `../spawn/container-launch.js` is deliberately NOT mocked.
 import { launchFailureOf, NO_COMMIT_LINE } from "./launch-failure.js";
-import { runHatcherySpawn } from "./spawn-handoff.js";
+import { SPAWN_CONFIG } from "./spawn-config.js";
+import { hatcherySpawnLogDir, runHatcherySpawn } from "./spawn-handoff.js";
 
 const DECLINE_MESSAGE = "Slice 1 is blocked on SD-001 and SD-006. The tree is clean and no commit was made.";
 const codexEvent = (event: unknown) => `printf '%s\\n' '${JSON.stringify(event)}'`;
@@ -120,10 +121,31 @@ function spawnForge(repoPath = "/repo") {
   });
 }
 
+function spawnEvidenceDir(): string {
+  const root = hatcherySpawnLogDir("", home);
+  const ids = fs.readdirSync(root);
+  expect(ids).toHaveLength(1);
+  return hatcherySpawnLogDir(ids[0]!, home);
+}
+
 function spawnOutputLog(): string {
-  const logsDir = path.join(home, ".march", "logs", "hatchery-spawns");
-  const [spawnId] = fs.readdirSync(logsDir);
-  return fs.readFileSync(path.join(logsDir, spawnId, "spawn-output.log"), "utf-8");
+  return fs.readFileSync(path.join(spawnEvidenceDir(), "spawn-output.log"), "utf-8");
+}
+
+function expectResultEvidence(status: string, containerExitCode: number): void {
+  const dir = spawnEvidenceDir();
+  expect(fs.readdirSync(dir).filter((name) => name.startsWith("worker-result.json"))).toEqual(["worker-result.json"]);
+  const evidence = JSON.parse(fs.readFileSync(path.join(dir, "worker-result.json"), "utf8"));
+  expect(evidence).toEqual({
+    spawnId: path.basename(dir),
+    status,
+    containerExitCode,
+    retrievedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/),
+    ...(status === "retrieved" ? {
+      result: JSON.parse(fs.readFileSync(path.join(docker!.root, WORKER_RESULT_DIR, "result.json"), "utf8")),
+    } : { diagnostic: expect.stringMatching(/^.{1,128}$/) }),
+  });
+  if (status !== "retrieved") expect(evidence.diagnostic).not.toContain("private runtime output");
 }
 
 /** Every span the real tracer starts from now on. */
@@ -190,6 +212,7 @@ describe.skipIf(!canRunSpawnScaffold).each([
     // text the JSON-line parsers and the evidence extractor read.
     expect(spawnOutputLog().split("\n")).toContain(NO_COMMIT_LINE);
     expect(spawnOutputLog()).not.toContain("codex: session closed");
+    expectResultEvidence("retrieved", 3);
     if (telemetry) {
       const root = created.find((span) => span.name === "hatchery.spawn")!;
       expect(root.attributes).toMatchObject({
@@ -216,6 +239,7 @@ describe.skipIf(!canRunSpawnScaffold).each([
 
     expect(err.message).toMatch(/exited 3 \(worker_exit\); manager prompt was not sent/);
     expect(launchFailureOf(err)).toEqual({ class: "worker_exit", retry: "auto", reason: "worker_exit" });
+    expectResultEvidence("retrieved", 3);
     if (telemetry) {
       const root = created.find((span) => span.name === "hatchery.spawn")!;
       expect(root.attributes).toMatchObject({ "march.failure_class": "worker_exit", "march.retry_policy": "auto" });
@@ -239,6 +263,7 @@ describe.skipIf(!canRunSpawnScaffold).each([
     expect(err.message).toMatch(/exited 4 \(worker_exit\); manager prompt was not sent/);
     expect(launchFailureOf(err)).toEqual({ class: "worker_exit", retry: "auto", reason: "worker_exit" });
     expect(spawnOutputLog()).not.toContain(NO_COMMIT_LINE);
+    expectResultEvidence("retrieved", 4);
   });
 
   it("keeps the agent's own failure class when a failed turn also leaves the tree clean", async () => {
@@ -254,6 +279,7 @@ describe.skipIf(!canRunSpawnScaffold).each([
     const err = await spawnFailure();
 
     expect(launchFailureOf(err)).toEqual({ class: "auth", retry: "auto", reason: "auth" });
+    expectResultEvidence("retrieved", 3);
   });
 
   it.each([
@@ -269,6 +295,7 @@ describe.skipIf(!canRunSpawnScaffold).each([
       class: failure, retry: "auto", reason: outcome ? "worker_exit" : "result_absent",
     });
     expect(spawnOutputLog()).not.toContain(PATCH_SENTINEL);
+    expectResultEvidence(outcome ? "retrieved" : "absent", outcome ? 143 : 137);
     if (outcome) {
       expect(JSON.parse(fs.readFileSync(resultPath, "utf8"))).toMatchObject({ outcome, stoppedBySignal: true, agentExitCode: 0 });
     } else {
@@ -306,6 +333,7 @@ describe.skipIf(!canRunSpawnScaffold).each([
       : "echo change > change.txt; git add change.txt; git commit -qm change", afterStop);
     const created = spans();
     expect(launchFailureOf(await spawnFailure())).toMatchObject({ class: "extraction_rejected", retry: "auto", reason });
+    expectResultEvidence("retrieved", 0);
     const [spawnId] = fs.readdirSync(path.join(home, ".march", "logs", "hatchery-spawns"));
     expect(readSpawnRecordExtractionResult(spawnId, home)).toMatchObject({
       status: "failed", failureReason: reason,
@@ -335,6 +363,7 @@ describe.skipIf(!canRunSpawnScaffold).each([
     const result = await spawnForge(repo);
 
     expect(result.exitCode).toBe(3);
+    expectResultEvidence("retrieved", 3);
     expect(result.application.status).toBe("applied");
     expect(fs.readFileSync(path.join(steward.path, "change.txt"), "utf8")).toBe("change\n");
     expect(fs.readlinkSync(path.join(steward.path, "dir/link"))).toBe("../change.txt");
@@ -354,7 +383,7 @@ describe.skipIf(!canRunSpawnScaffold).each([
   const resultFile = `${resultDir}/result.json`;
   it.each([
     ["absent", `rm ${resultFile}`],
-    ["malformed", `printf '{' > ${resultFile}`],
+    ["malformed", `printf '{private invalid payload' > ${resultFile}`],
     ["malformed", `sed -i 's/^./{"extra":[[[[[]]]]],/' ${resultFile}`],
     ["unsupported_version", `sed -i 's/"schemaVersion":1/"schemaVersion":2/' ${resultFile}`],
     ["oversized", `truncate -s 65537 ${resultFile}`],
@@ -368,14 +397,59 @@ describe.skipIf(!canRunSpawnScaffold).each([
     expect(launchFailureOf(await spawnFailure())).toEqual({
       class: "result_missing", retry: "auto", reason: `result_${status}`,
     });
+    expectResultEvidence(status!, 3);
+    expect(fs.readFileSync(path.join(spawnEvidenceDir(), "worker-result.json"), "utf8"))
+      .not.toContain("private invalid payload");
   });
 
   it.each([
     { command: DECLINING_AGENT, failure: "docker_error" },
     { command: ["cat > /dev/null", "cat <<'RECORDED'", RECORDED_EXPIRED_LOGIN, "RECORDED"].join("\n"), failure: "auth" },
   ])("reports $failure when the runtime archive command fails", async ({ command, failure }) => {
-    useAgent(command, `printf '#!/bin/sh\\nexit 5\\n' > "$root/bin/tar"; chmod +x "$root/bin/tar"`);
+    useAgent(command, `printf '#!/bin/sh\\necho private runtime output >&2\\nexit 5\\n' > "$root/bin/tar"; chmod +x "$root/bin/tar"`);
     expect(launchFailureOf(await spawnFailure())).toEqual({ class: failure, retry: "auto", reason: failure });
+    expectResultEvidence("runtime_error", 3);
+  });
+
+  it("reports an evidence write error as a traced persistence failure", async () => {
+    useAgent(DECLINING_AGENT);
+    const created = spans();
+    const rename = fs.renameSync.bind(fs);
+    vi.spyOn(fs, "renameSync").mockImplementation((source, target) => {
+      if (String(target).endsWith("/worker-result.json")) throw new Error("evidence write denied");
+      rename(source, target);
+    });
+
+    expect(launchFailureOf(await spawnFailure())).toEqual({
+      class: "persistence", retry: "auto", reason: "persistence",
+    });
+    expect(fs.readdirSync(spawnEvidenceDir())).toEqual([]);
+    if (telemetry) {
+      expect(created.find((span) => span.name === "spawn.result.persist")?.status.code).toBe(2);
+      expect(created.find((span) => span.name === "hatchery.spawn")?.attributes["march.failure_class"])
+        .toBe("persistence");
+    }
+  });
+
+  it("keeps the retrieval record when the stopped container transcript cannot be read", async () => {
+    useAgent(DECLINING_AGENT, 'rm "$root/stdout"');
+    expect(launchFailureOf(await spawnFailure())).toMatchObject({ class: "docker_error" });
+    expectResultEvidence("retrieved", 3);
+  });
+
+  it("writes no result evidence when the container wait times out", async () => {
+    useAgent(DECLINING_AGENT);
+    const cli = path.join(docker!.root, "bin", "docker");
+    const script = fs.readFileSync(cli, "utf8");
+    fs.writeFileSync(cli, script.replace("  wait)\n", "  wait)\n    exec sleep 30\n"));
+    const { timeoutSeconds } = SPAWN_CONFIG;
+    Object.defineProperty(SPAWN_CONFIG, "timeoutSeconds", { value: 0.1 });
+    try {
+      expect(launchFailureOf(await spawnFailure())).toMatchObject({ class: "timeout" });
+      expect(fs.existsSync(hatcherySpawnLogDir("", home))).toBe(false);
+    } finally {
+      Object.defineProperty(SPAWN_CONFIG, "timeoutSeconds", { value: timeoutSeconds });
+    }
   });
 
   it("copies a stopped-container patch at the exact size limit", async () => {
