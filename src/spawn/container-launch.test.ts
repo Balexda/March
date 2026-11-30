@@ -660,6 +660,19 @@ describe("container-launch", () => {
       dockerLogs("", "Error: No such container: container-id\n", new Error("exit 1"));
       expect(() => readSpawnContainerLogs("container-id", { stderrPath: file })).toThrow(/No such container: container-id/);
     });
+
+    it("puts only the end of a large saved stderr in the LaunchError", () => {
+      const file = path.join(dir, "spawn-stderr.log");
+      dockerLogs("", "a".repeat(100_000) + "Error: daemon gone\n", new Error("exit 1"));
+      let message = "";
+      try {
+        readSpawnContainerLogs("container-id", { stderrPath: file });
+      } catch (err) {
+        message = (err as Error).message;
+      }
+      expect(message).toMatch(/Error: daemon gone$/);
+      expect(message.length).toBeLessThan(4_200);
+    });
   });
 
   describe("removeSpawnContainer", () => {

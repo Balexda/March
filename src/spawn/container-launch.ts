@@ -641,9 +641,20 @@ function closeQuietly(fd: number): void {
   }
 }
 
+/** The last `STDERR_TAIL_CHARS` of a file, reading only its end (the file is not bounded yet). */
 function readFileTail(file: string): string {
   try {
-    return fs.readFileSync(file, "utf-8").slice(-STDERR_TAIL_CHARS);
+    const size = fs.statSync(file).size;
+    // A UTF-16 code unit is at most 3 UTF-8 bytes, so 4 bytes per char covers the tail.
+    const length = Math.min(size, STDERR_TAIL_CHARS * 4);
+    const buf = Buffer.alloc(length);
+    const fd = fs.openSync(file, "r");
+    try {
+      const read = fs.readSync(fd, buf, 0, length, size - length);
+      return buf.toString("utf-8", 0, read).slice(-STDERR_TAIL_CHARS);
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
     return "";
   }
