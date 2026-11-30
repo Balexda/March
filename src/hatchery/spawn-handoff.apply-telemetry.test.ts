@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { recordedPatchResult } from "../testing/recorded-worker-result.js";
+import { recordedNoChangesResult, recordedPatchResult } from "../testing/recorded-worker-result.js";
 import type { Span } from "@opentelemetry/sdk-trace-base";
 import type { SpawnBackend } from "../spawn/backends.js";
 import { getActiveOtel, initOtel } from "../observability/otel.js";
@@ -115,7 +115,7 @@ vi.mock("../spawn/container-launch.js", () => {
 });
 
 import { runHatcherySpawn } from "./spawn-handoff.js";
-import { removeSpawnContainer } from "../spawn/container-launch.js";
+import { readSpawnWorkerResult, removeSpawnContainer } from "../spawn/container-launch.js";
 import { BuildError, buildSpawnImage, removeSpawnImage } from "../spawn/snapshot-build.js";
 
 const backend: SpawnBackend = {
@@ -779,6 +779,26 @@ it.each([
     // The legate retries a failed handoff as the Castra failure it is.
     expect(jobFailure(failure)).toEqual({ class: "castra_error", retry: "auto", reason: "handoff_failed" });
   } else expect(sendPrompt).not.toHaveBeenCalled();
+});
+
+it("records a decline read after the Steward deadline as a timeout, so reason and class agree", async () => {
+  const brood = integrationFixture();
+  // The worker declined in time, but the deadline passes during the result copy.
+  vi.mocked(readSpawnWorkerResult).mockImplementationOnce(async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse(brood.request.stewardDeadline) + 1);
+    return recordedNoChangesResult();
+  });
+  const failure = await runTracked(brood.request).catch((error: unknown) => error);
+  expect(failure).toMatchObject({ outcome: { failureReason: "timeout", status: "failed" } });
+  expect(jobFailure(failure)).toEqual({ class: "timeout", retry: "auto", reason: "timeout" });
+  expect(sendPrompt).not.toHaveBeenCalled();
+});
+
+it("keeps an on-time decline as agent_declined", async () => {
+  const brood = integrationFixture();
+  vi.mocked(readSpawnWorkerResult).mockImplementationOnce(async () => recordedNoChangesResult());
+  const failure = await runTracked(brood.request).catch((error: unknown) => error);
+  expect(jobFailure(failure)).toMatchObject({ class: "agent_declined", retry: "until_input_changes" });
 });
 
 it("fails before extraction when the Brood lookup cannot be confirmed", async () => {

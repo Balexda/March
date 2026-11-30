@@ -284,7 +284,8 @@ A legacy manifest is one written before #752, without `failureClass`, `repoPath`
 - After a successful wait, Hatchery reads the stopped container's
   `/march/.march-worker-result/result.json` before cleanup or parking. The
   copy needs no container network, leaves the source intact, accepts regular
-  files only, and follows no links. Retrieval has up to 15 seconds, a 64 KiB
+  files only, and follows no links. Retrieval has up to 15 seconds (less when
+  a Legate-tracked attempt's Steward deadline is nearer), a 64 KiB
   payload limit checked before reading the body, and a JSON nesting limit of 4.
   The [Spawn contract](../spawn/contract.md) describes the versioned payload and
   exit status. Bounded retrieval follows [March's vision](../../vision.md) and
@@ -295,7 +296,9 @@ A legacy manifest is one written before #752, without `failureClass`, `repoPath`
   `result_malformed`, `result_unsupported_version`, `result_oversized`,
   `result_not_regular_file`, or `result_inconsistent`. These are dispatch
   metric reasons. The spawn span records the validated outcome and, on failure,
-  the failure class, retry policy, and stage.
+  the failure class, retry policy, and stage. A Steward deadline that passes
+  before the result is classified counts as the wait timeout: the ending is
+  `timeout`, whatever the result says.
 - A validated `no_changes` yields `agent_declined` (`until_input_changes`)
   with the bounded last agent message and host snapshot evidence.
   `uncommitted_changes` and `agent_failed` yield `worker_exit` (`auto`).

@@ -77,6 +77,14 @@ const DECLINING_AGENT = [
   "echo 'codex: session closed' >&2",
 ].join("\n");
 
+// A real codex run whose login had expired (spawn 20260603-39888a, from the
+// march.debug skill's recorded Hatchery logs; also replayed by
+// src/legate/loop/launch-failure-classes.integration.test.ts).
+const RECORDED_EXPIRED_LOGIN = fs.readFileSync(path.resolve(
+  import.meta.dirname,
+  "../templates/skills/march.debug/scripts/fixtures/hatchery-logs/hatchery-spawns/20260603-39888a/spawn-output.log",
+), "utf-8").trimEnd();
+
 let docker: FakeDocker | undefined;
 let home: string;
 
@@ -342,7 +350,7 @@ describe.skipIf(!canRunSpawnScaffold).each([
 
   it.each([
     { command: DECLINING_AGENT, failure: "docker_error" },
-    { command: codexEvent({ type: "turn.failed", error: { message: "refresh token was already used" } }), failure: "auth" },
+    { command: ["cat > /dev/null", "cat <<'RECORDED'", RECORDED_EXPIRED_LOGIN, "RECORDED"].join("\n"), failure: "auth" },
   ])("reports $failure when the runtime archive command fails", async ({ command, failure }) => {
     useAgent(command, `printf '#!/bin/sh\\nexit 5\\n' > "$root/bin/tar"; chmod +x "$root/bin/tar"`);
     expect(launchFailureOf(await spawnFailure())).toEqual({ class: failure, retry: "auto", reason: failure });

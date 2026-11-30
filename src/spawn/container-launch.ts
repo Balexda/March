@@ -9,7 +9,13 @@ import {
 } from "./backends.js";
 import { SPAWN_CONFIG } from "../hatchery/spawn-config.js";
 import { spawnImageTag } from "./snapshot-build.js";
-import { parseWorkerResult, WORKER_RESULT_DIR, WORKER_RESULT_MAX_BYTES, type ResultRetrieval } from "./worker-result.js";
+import {
+  parseWorkerResult,
+  WORKER_RESULT_DIR,
+  WORKER_RESULT_MAX_BYTES,
+  WORKER_RESULT_TIMEOUT_MS,
+  type ResultRetrieval,
+} from "./worker-result.js";
 import {
   IN_SPAWN_EMITTER_PATH,
   inSpawnEmitterScript,
@@ -746,9 +752,15 @@ function readSpawnArchiveEntry(
   });
 }
 
-/** Copy and validate the result from a stopped container without following links. */
-export async function readSpawnWorkerResult(containerId: string): Promise<ResultRetrieval> {
-  const deadline = performance.now() + 15_000;
+/**
+ * Copy and validate the result from a stopped container without following
+ * links. `timeoutMs` can only shorten the 15-second retrieval deadline.
+ */
+export async function readSpawnWorkerResult(
+  containerId: string,
+  timeoutMs = WORKER_RESULT_TIMEOUT_MS,
+): Promise<ResultRetrieval> {
+  const deadline = performance.now() + Math.min(timeoutMs, WORKER_RESULT_TIMEOUT_MS);
   const copy = (source: string, readFile = false) =>
     readSpawnArchiveEntry(containerId, source, Math.max(1, deadline - performance.now()), readFile);
 

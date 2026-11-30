@@ -109,7 +109,7 @@ import {
   type LaunchFailureClass,
 } from "./launch-failure.js";
 import { agentDeclinedFailure, collisionFailure, headCommit } from "./launch-failure-evidence.js";
-import { RESULT_FAILURE_REASONS, type WorkerResult } from "../spawn/worker-result.js";
+import { RESULT_FAILURE_REASONS, WORKER_RESULT_TIMEOUT_MS, type WorkerResult } from "../spawn/worker-result.js";
 import { INVALID_BASE_BRANCH, inlineCode, isGitBranchName, shellArgument } from "./git-branch-name.js";
 import { dispatchReasonCode } from "./dispatch-reason.js";
 import { attemptDeadlineSignal, stewardDeadlineExpired, stewardTimeRemaining, withStewardDeadline } from "./integration-deadline.js";
@@ -2296,15 +2296,25 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
     exitCode = waitResult.exitCode;
     // Agent CLI events outrank retrieval errors and the worker's own result.
     agentFailureReason = classifyAgentFailure(logs);
-    const workerResult = await dispatch.spanAsync("spawn.result", () => readSpawnWorkerResult(containerId!))
+    // The read is capped by the Steward deadline. A result that arrives after
+    // it is a timeout, like the wait it follows, so the recorded reason and the
+    // job's class name the same failure.
+    const workerResult = await dispatch.spanAsync("spawn.result", async () =>
+      readSpawnWorkerResult(containerId!, attempt ? stewardTimeRemaining(WORKER_RESULT_TIMEOUT_MS) : undefined))
       .catch(() => ({ status: "runtime_error" } as const));
+    const deadlinePassed = attempt !== undefined && stewardDeadlineExpired();
     const result = workerResult.status === "retrieved" ? workerResult.result : undefined;
     if (result) dispatch.setAttributes({ "march.spawn_outcome": result.outcome });
 
-    let failure: LaunchFailure | undefined;
     if (agentFailureReason !== "none") {
       recordAgentFailure({ backend: input.backend.name, profile, reason: agentFailureReason });
       dispatch.setAttributes({ "march.agent_failure_reason": agentFailureReason });
+    }
+
+    let failure: LaunchFailure | undefined;
+    if (deadlinePassed) {
+      failure = launchFailureFromReason("timeout");
+    } else if (agentFailureReason !== "none") {
       failure = launchFailureFromReason(classForAgentFailure(agentFailureReason));
     } else if (workerResult.status === "runtime_error") {
       failure = launchFailureFromReason("docker_error");

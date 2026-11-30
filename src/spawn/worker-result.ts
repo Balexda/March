@@ -1,5 +1,7 @@
 export const WORKER_RESULT_DIR = "/march/.march-worker-result";
 export const WORKER_RESULT_MAX_BYTES = 64 * 1024;
+/** The retrieval deadline for every copy of one worker result. */
+export const WORKER_RESULT_TIMEOUT_MS = 15_000;
 
 const OUTCOMES = ["patch_produced", "no_changes", "uncommitted_changes", "agent_failed"] as const;
 
