@@ -655,23 +655,19 @@ describe("container-launch", () => {
       );
     });
 
-    it("keeps docker's own error in the LaunchError when the read fails", () => {
+    it("names the saved file, and never quotes it, when the read fails", () => {
       const file = path.join(dir, "spawn-stderr.log");
-      dockerLogs("", "Error: No such container: container-id\n", new Error("exit 1"));
-      expect(() => readSpawnContainerLogs("container-id", { stderrPath: file })).toThrow(/No such container: container-id/);
-    });
-
-    it("puts only the end of a large saved stderr in the LaunchError", () => {
-      const file = path.join(dir, "spawn-stderr.log");
-      dockerLogs("", "a".repeat(100_000) + "Error: daemon gone\n", new Error("exit 1"));
+      dockerLogs("", "agent: secret-ish diagnostic\nError: No such container: container-id\n", new Error("Command failed: docker logs container-id"));
       let message = "";
       try {
         readSpawnContainerLogs("container-id", { stderrPath: file });
       } catch (err) {
         message = (err as Error).message;
       }
-      expect(message).toMatch(/Error: daemon gone$/);
-      expect(message.length).toBeLessThan(4_200);
+      expect(message).toBe(
+        `docker logs failed for "container-id": Command failed: docker logs container-id; its stderr is saved in ${file}`,
+      );
+      expect(fs.readFileSync(file, "utf-8")).toContain("No such container");
     });
   });
 

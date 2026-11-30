@@ -609,8 +609,15 @@ export function readSpawnContainerLogs(
     });
     return Buffer.isBuffer(stdout) ? stdout.toString("utf-8") : stdout;
   } catch (err) {
-    const stderr = stderrFd === undefined ? (err as { stderr?: unknown }).stderr : readFileTail(opts.stderrPath!);
-    const tail = stderrTail(stderr);
+    if (stderrFd !== undefined) {
+      // The saved file mixes the container's own stderr with docker's error,
+      // and this message reaches spans and job records: name the file, never
+      // quote it.
+      throw new LaunchError(
+        `docker logs failed for "${containerId}": ${(err as Error).message}; its stderr is saved in ${opts.stderrPath}`,
+      );
+    }
+    const tail = stderrTail((err as { stderr?: unknown }).stderr);
     throw new LaunchError(
       tail.length > 0
         ? `docker logs failed for "${containerId}":\n${tail}`
@@ -638,25 +645,6 @@ function closeQuietly(fd: number): void {
     fs.closeSync(fd);
   } catch {
     // Already closed; nothing to recover.
-  }
-}
-
-/** The last `STDERR_TAIL_CHARS` of a file, reading only its end (the file is not bounded yet). */
-function readFileTail(file: string): string {
-  try {
-    const size = fs.statSync(file).size;
-    // A UTF-16 code unit is at most 3 UTF-8 bytes, so 4 bytes per char covers the tail.
-    const length = Math.min(size, STDERR_TAIL_CHARS * 4);
-    const buf = Buffer.alloc(length);
-    const fd = fs.openSync(file, "r");
-    try {
-      const read = fs.readSync(fd, buf, 0, length, size - length);
-      return buf.toString("utf-8", 0, read).slice(-STDERR_TAIL_CHARS);
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return "";
   }
 }
 
