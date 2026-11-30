@@ -967,13 +967,13 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 54
+        "y": 62
       },
       "panels": []
     },
     {
       "type": "stat",
-      "id": 13,
+      "id": 15,
       "title": "Readiness checks",
       "datasource": {
         "type": "prometheus",
@@ -984,7 +984,7 @@
         "h": 8,
         "w": 10,
         "x": 0,
-        "y": 55
+        "y": 63
       },
       "targets": [
         {
@@ -994,7 +994,9 @@
             "uid": "prometheus"
           },
           "expr": "min by (check, backend) (march_hatchery_ready)",
-          "legendFormat": "{{check}} {{backend}}"
+          "legendFormat": "{{check}} {{backend}}",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
@@ -1048,7 +1050,7 @@
     },
     {
       "type": "timeseries",
-      "id": 14,
+      "id": 16,
       "title": "Readiness checks over time",
       "datasource": {
         "type": "prometheus",
@@ -1059,7 +1061,7 @@
         "h": 8,
         "w": 14,
         "x": 10,
-        "y": 55
+        "y": 63
       },
       "targets": [
         {
