@@ -609,13 +609,13 @@ export function readSpawnContainerLogs(
     });
     return Buffer.isBuffer(stdout) ? stdout.toString("utf-8") : stdout;
   } catch (err) {
-    if (stderrFd !== undefined) {
-      // The saved file mixes the container's own stderr with docker's error,
-      // and this message reaches spans and job records: name the file, never
-      // quote it.
-      throw new LaunchError(
-        `docker logs failed for "${containerId}": ${(err as Error).message}; its stderr is saved in ${opts.stderrPath}`,
-      );
+    if (opts.stderrPath) {
+      // A caller that keeps stderr apart never gets it back in this message,
+      // which reaches spans and job records: the stderr (the container's own,
+      // then docker's error) is named by its file when it was saved, and is
+      // otherwise dropped.
+      const where = stderrFd !== undefined ? `; its stderr is saved in ${opts.stderrPath}` : "";
+      throw new LaunchError(`docker logs failed for "${containerId}": ${(err as Error).message}${where}`);
     }
     const tail = stderrTail((err as { stderr?: unknown }).stderr);
     throw new LaunchError(
@@ -634,7 +634,7 @@ export function readSpawnContainerLogs(
 function openStderrFile(file: string): number | undefined {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    return fs.openSync(file, "w");
+    return fs.openSync(file, "w", 0o600); // diagnostic text: owner-only
   } catch {
     return undefined; // the stderr copy is optional; the stdout read is not
   }

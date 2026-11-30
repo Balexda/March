@@ -669,6 +669,24 @@ describe("container-launch", () => {
       );
       expect(fs.readFileSync(file, "utf-8")).toContain("No such container");
     });
+
+    it("does not quote stderr in the LaunchError when the file could not be opened either", () => {
+      const blocker = path.join(dir, "not-a-dir");
+      fs.writeFileSync(blocker, "");
+      childProcessMock.execFileSync.mockImplementationOnce(() => {
+        throw Object.assign(new Error("Command failed: docker logs container-id"), { stderr: Buffer.from("agent: diagnostic\n") });
+      });
+      expect(() => readSpawnContainerLogs("container-id", { stderrPath: path.join(blocker, "spawn-stderr.log") })).toThrow(
+        /^docker logs failed for "container-id": Command failed: docker logs container-id$/,
+      );
+    });
+
+    it("saves the file owner-only", () => {
+      const file = path.join(dir, "spawn-stderr.log");
+      dockerLogs("", "warning\n");
+      readSpawnContainerLogs("container-id", { stderrPath: file });
+      expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    });
   });
 
   describe("removeSpawnContainer", () => {
