@@ -13,7 +13,7 @@
 # Herald and the running container picks it up on its next tick (no restart).
 #
 # HOST-SPECIFIC CONFIG (override via env or a .env file next to this compose):
-#   MARCH_HOST_HOME   host HOME, bind-mounted at the IDENTICAL path so EVERY
+#   MARCH_HOST_HOME   host HOME (default: $HOME), bind-mounted at the IDENTICAL path so EVERY
 #                     profile's repo + WorkTrees, ~/.march/legate (per-profile
 #                     action logs + the single Herald cursor) and the gh/git/ssh
 #                     credentials resolve to the same absolute paths inside the
@@ -83,7 +83,7 @@ services:
       - MARCH_LEGATE_OPERATOR_TOKEN=${MARCH_LEGATE_OPERATOR_TOKEN:-}
       # os.homedir() resolves from HOME -> ~/.march/legate (per-profile logs + the
       # single Herald cursor) and the repo/worktree paths land on the mounted HOME.
-      - HOME=${MARCH_HOST_HOME:-/home/jmbattista}
+      - HOME=${MARCH_HOST_HOME:-${HOME}}
       # Service endpoints over the shared `march` network (defaults match the
       # deterministic ports the other compose files publish).
       - MARCH_HERALD_URL=${MARCH_HERALD_URL:-http://herald:8818}
@@ -97,12 +97,12 @@ services:
       # writes the key file below. No ambient GH_TOKEN/GITHUB_TOKEN is forwarded
       # and there is no token fallback.
       - MARCH_TESSERA_URL=${MARCH_TESSERA_URL:-http://tessera:${MARCH_TESSERA_PORT:-9477}}
-      - MARCH_TESSERA_CLIENT_KEY_FILE=${MARCH_TESSERA_LEGATE_CLIENT_KEY_FILE:-${MARCH_HOST_HOME:-/home/jmbattista}/.march/tessera/keys/legate.key}
+      - MARCH_TESSERA_CLIENT_KEY_FILE=${MARCH_TESSERA_LEGATE_CLIENT_KEY_FILE:-${MARCH_HOST_HOME:-${HOME}}/.march/tessera/keys/legate.key}
     volumes:
       # Whole HOME at the identical path: every profile's repos + WorkTrees,
       # ~/.march/legate (per-profile action logs + the Herald cursor), and
       # ~/.config/gh, .gitconfig, .ssh for gh/git. No docker socket.
-      - ${MARCH_HOST_HOME:-/home/jmbattista}:${MARCH_HOST_HOME:-/home/jmbattista}
+      - ${MARCH_HOST_HOME:-${HOME}}:${MARCH_HOST_HOME:-${HOME}}
       # Durable service log file (also shipped to otel-lgtm via OTLP logs).
       - march-legate-logs:/march/logs
     healthcheck:
