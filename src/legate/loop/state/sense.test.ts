@@ -301,6 +301,103 @@ describe("senseFromHerald (Stage 1, Herald-backed)", () => {
   });
 });
 
+describe("Steward results from the fold", () => {
+  const prevRaw = () => ({ repo: { path: "/repo" }, slices: {}, archived_slices: {} });
+  const review: NonNullable<SliceState["stewardReview"]> = {
+    verdict: "steering", summary: "gates on a choice", questions: ["Which store?"], at: "2026-05-20T00:00:10Z",
+  };
+  const published = {
+    prNumber: 77, url: "https://github.com/octo/march/pull/77", headSha: "a".repeat(40),
+    headBranch: "feature/b-impl", at: "2026-05-20T00:00:20Z",
+  };
+
+  it("senseFromHerald carries the review verdict and the reported pull request per slice", async () => {
+    const sys = foldedState({ slices: {
+      reviewed: slice({ sliceId: "reviewed", stage: "implementing", stewardReview: review }),
+      opened: slice({ sliceId: "opened", stage: "implementing", stewardReview: review, stewardPublished: published }),
+      bare: slice({ sliceId: "bare", stage: "implementing" }),
+    } });
+    const state = await senseFromHerald(deps(), { consume: async () => sys }, prevRaw());
+    expect(state.perSlice.reviewed).toEqual({ stewardReview: review });
+    expect(state.perSlice.opened).toEqual({ stewardReview: review, stewardPublished: published });
+    expect(state.perSlice.bare).toBeUndefined();
+  });
+
+  it("senseObserved hands discovery the reported pull request", async () => {
+    const discoverPr = vi.fn(async () => ({ number: 77, state: "OPEN" }));
+    const prev = foldedState({ slices: {
+      impl: slice({ sliceId: "impl", stage: "implementing", sessionId: "s1", branch: "b-impl", stewardPublished: published }),
+      plain: slice({ sliceId: "plain", stage: "implementing", sessionId: "s2", branch: "b-plain" }),
+    } });
+    const state = await senseObserved(
+      deps({
+        listSessions: async () => [
+          { id: "s1", group: "legate-workers", status: "idle" },
+          { id: "s2", group: "legate-workers", status: "idle" },
+        ],
+        queryPr: async () => ({ skipped: true }),
+        discoverPr,
+      }),
+      prev,
+    );
+    expect(discoverPr).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "impl", branch: "b-impl", steward_published: published }), expect.anything(), "/repo", "s1",
+    );
+    expect(discoverPr).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "plain", steward_published: undefined }), expect.anything(), "/repo", "s2",
+    );
+    expect(state.perSlice.impl!.pr).toMatchObject({ number: 77 });
+  });
+
+  it("holds an observed pull request on a steering verdict until the hold is confirmed", async () => {
+    const pr = { number: 77, state: "OPEN", needs_steering: false };
+    const sensed = async (over: Partial<SliceState>) => {
+      const sys = foldedState({ slices: { s: slice({ sliceId: "s", stage: "pr-open", pr, ...over }) } });
+      return (await senseFromHerald(deps(), { consume: async () => sys }, prevRaw())).perSlice.s!.pr;
+    };
+    // Steering verdict, no published result: the verdict holds it.
+    expect(await sensed({ stewardReview: review })).toEqual({ ...pr, needs_steering: true, steering_unconfirmed: true });
+    // Reported, but not as a labelled draft: still the verdict.
+    expect(await sensed({ stewardReview: review, stewardPublished: published })).toMatchObject({ needs_steering: true, steering_unconfirmed: true });
+    // Herald recorded the hold as applied: from here the label decides, so removing it releases the merge.
+    expect(await sensed({ stewardReview: review, stewardPublished: { ...published, steeringHeld: true } })).toEqual(pr);
+    // A newer verdict that is not steering ends the hold too.
+    expect(await sensed({ stewardReview: { verdict: "passed", at: "2026-05-20T00:09:00Z" } })).toEqual(pr);
+    // The label already holds it: nothing to add.
+    const labelled = { ...pr, needs_steering: true };
+    const sys = foldedState({ slices: { s: slice({ sliceId: "s", stage: "pr-open", pr: labelled, stewardReview: review }) } });
+    expect((await senseFromHerald(deps(), { consume: async () => sys }, prevRaw())).perSlice.s!.pr).toEqual(labelled);
+  });
+
+  it("a cold start restores when the slice entered implementing, for the stranded watchdog", () => {
+    const rebuilt = (over: Partial<SliceState>) => rebuildWorkingState(foldedState({ slices: {
+      s: slice({ sliceId: "s", sessionId: "w", ...over }),
+    } }), meta).slices.s;
+    expect(rebuilt({ stage: "implementing", implementingAt: "2026-05-20T00:00:05Z" }).implementing_started_at).toBe("2026-05-20T00:00:05Z");
+    // Only while the slice is still implementing.
+    expect(rebuilt({ stage: "pr-open", implementingAt: "2026-05-20T00:00:05Z" }).implementing_started_at).toBeUndefined();
+    expect(rebuilt({ stage: "implementing" }).implementing_started_at).toBeUndefined();
+  });
+
+  it("a cold start keeps a failed-review hold from raising its request again", () => {
+    const failed = { verdict: "failed", summary: "tests fail", at: "2026-05-20T00:00:10Z" } as const;
+    const held = (stewardReview: SliceState["stewardReview"]) => rebuildWorkingState(foldedState({ slices: {
+      s: slice({ sliceId: "s", stage: "escalated", escalatedReason: "steward_review_failed", sessionId: "w", stewardReview }),
+    } }), meta).slices.s;
+
+    expect(held(failed)).toMatchObject({
+      stage: "escalated", escalated_reason: "steward_review_failed", steward_review_escalated_for: failed.at,
+    });
+    // A newer verdict that is not `failed` leaves the marker unset, so babysit releases the hold.
+    expect(held({ verdict: "passed", at: "2026-05-20T00:05:00Z" }).steward_review_escalated_for).toBeUndefined();
+    // Another escalation reason never gets the marker.
+    const other = rebuildWorkingState(foldedState({ slices: {
+      s: slice({ sliceId: "s", stage: "escalated", escalatedReason: "steward_stuck", stewardReview: failed }),
+    } }), meta).slices.s;
+    expect(other.steward_review_escalated_for).toBeUndefined();
+  });
+});
+
 describe("rebuildWorkingState", () => {
   it("restores the comment-fix head baseline so steward-stuck escalation still fires after a restart", () => {
     const sys = reduce(emptySystemState(), {

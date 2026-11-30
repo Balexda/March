@@ -43,8 +43,8 @@ an unusual URL spelling or an `ssh_config` host alias resolved with `ssh -G`.
 It passes other hosts to the operator's `GIT_SSH_COMMAND`, `GIT_SSH` or
 `ssh`; a repository `core.sshCommand` is not used. The `ext::` transport is
 disabled.
-Hatchery uses the same repository-scoped Steward entitlement for the verified
-push and deterministic GitHub PR publication.
+The Steward commits, pushes and opens the pull request through these shims.
+No other component publishes on its behalf.
 
 ### Role Boundary
 
@@ -71,30 +71,137 @@ The target worktree, target branch, spawn id, and slice id remain correlated for
 ### Castra Client Surface
 
 `src/hatchery/spawn-handoff.ts` drives the Steward handoff through the Castra
-client in `src/castra/client.ts`. To create a PR, Hatchery sends the Steward the
-verified commit, pushed branch and a fresh review receipt ID. The Steward
-reviews the commit and reports `REVIEW <receipt ID> <passed|unavailable|failed>`
-on a separate line. The receipt carries verification status. For a planning
-verb (`cut`, `render`, `mark`, `strike`, `ignite`) the Steward also checks
-whether the change gates a slice on an unresolved decision. Ordinary spec debt
-does not count. If it does, the Steward prints one `STEERING:` line per
-question (the question, its options and trade-offs, and the slices it blocks),
-reports `REVIEW <receipt ID> steering` and ends with a `NEED:` line. Hatchery
-opens the PR as a draft with the `march:needs-steering` label. Once the human
-answers, the Steward applies the decision to the spec or task file, pushes,
-removes the label and marks the PR ready (`gh pr ready`), which re-arms the
-merge. Hatchery
-publishes from validated handoff facts after an approving receipt and returns
-the typed GitHub outcome to the caller.
+client in `src/castra/client.ts`. Hatchery applies the validated patch to the
+Steward's checkout, sends one prompt that asks for the review, and its part
+ends there. The review and the publication are described under
+[Review and publication](#review-and-publication).
 
 | Consumer verb | Client method | Consumer | Steward use |
 |---------------|---------------|----------|-------------|
 | `launch` | `launchSession` | `spawn-handoff.ts` | Starts the Castra-hosted manager session for the target worktree, branch, profile/session metadata, and slice/spawn correlation. |
 | `send` | `sendPrompt` | `spawn-handoff.ts` | Sends the Steward role prompt context to the launched session using the integration deadline. |
-| `output` | `sessionOutput` | `spawn-handoff.ts`, `observe/sense-io.ts` | Reads bounded session output for the current review receipt or observation. |
+| `output` | `sessionOutput` | `observe/sense-io.ts` | Reads bounded session output for observation. No result is read from it: the Steward reports results with `march steward report`. |
 | `remove` | `removeSession` | `spawn-handoff.ts` | Removes the hosted interactive session for teardown or on integration timeout. The timeout path preserves its checkout. |
 
 This contract does not duplicate Castra's server routes or response bodies. Castra owns those `/v1/sessions*` wire shapes; Steward only depends on the client methods above being the consumer surface for the launch handoff and bounded output observation.
+
+### Review and publication
+
+The Steward publishes its own work in two turns. Each turn runs a skill from
+the `march-steward` plugin and ends by reporting a typed result to Herald, so
+no component reads a result out of the Steward's prose.
+
+| Turn | Asked by | Skill | The Steward does | It reports |
+|------|----------|-------|------------------|------------|
+| Review | Hatchery, at the handoff | `march-steward:steward-review` | Reviews the staged change against the request and the slice's acceptance criteria, runs verification, and corrects what it can in the checkout. It does not commit, push or open a pull request. | `march steward report review --verdict <passed\|unavailable\|failed\|steering>` |
+| Publish | Legate, after it reads an approving verdict | `march-steward:steward-pr` | Commits the reviewed change, pushes the branch, and opens the pull request with the title and description the skill defines. | `march steward report published` |
+
+The verdicts are `passed` (right, and verification succeeded), `unavailable`
+(right, but verification could not run), `failed` (it needs a correction the
+Steward could not make) and `steering` (right, but it gates a slice on a
+decision only a human can make). Legate asks for publication after `passed`,
+`unavailable` and `steering`, and escalates the slice after `failed`. See the
+[Legate contract](../legate/contract.md).
+
+A dispatch the Legate does not track is a standalone handoff: one with no
+slice id, or one that names a slice but carries no attempt id from the Legate
+(an operator's `march hatchery spawn --slice-id`). A slice id alone does not
+mean a Legate will ask for publication later, so Hatchery decides from the
+attempt id, which only the Legate's dispatch supplies. No Legate follows a
+standalone handoff, so the `march steward report` commands are not used
+there. Hatchery sends one prompt that names both skills: the Steward reviews
+the staged change, then commits, pushes and opens the pull request in the same
+turn, and runs neither `march steward report` command. It ends with
+`PR: <url>` on the final line, or with a `NEED:` line when the review fails or
+a step cannot be completed; a failed review commits and pushes nothing. A
+steering verdict still opens the pull request as a draft with the
+`march:needs-steering` label and a `## Steering required` section. Nothing is
+recorded in Herald for a standalone handoff.
+
+The steering check applies to the planning verbs (`cut`, `render`, `mark`,
+`strike`, `ignite`). Ordinary spec debt does not count. A `steering` verdict
+carries one question per decision: the decision, its options with their
+trade-offs, and the slices it blocks. The Steward opens that pull request as a
+draft, lists the questions under `## Steering required`, and applies the
+`march:needs-steering` label.
+
+The hold does not depend on the Steward getting those steps right. From the
+moment a `steering` verdict is recorded, Legate will not merge the slice's
+pull request. `march steward report published` is refused for that slice
+unless the pull request is a draft that carries the label; an accepted report
+records the hold as applied (`steeringHeld`), and from then on the label
+decides. That confirmation covers one pull request and one verdict: a report
+for a different pull request must show a labelled draft itself, and a new
+review verdict clears the confirmation, so a second `steering` verdict holds
+the merge again until the Steward reports the labelled draft. A Steward that
+opens the pull request ready, skips the label or
+never reports leaves it held on the verdict, and Legate tells the operator
+once that the hold is missing from the pull request.
+
+Once the human answers, the Steward applies the decision to the spec or task
+file, pushes, removes the label, marks the pull request ready (`gh pr ready`)
+and reports a new verdict (`march steward report review --verdict passed`).
+Removing the label re-arms the merge of a confirmed hold; the new verdict
+releases one that was never confirmed.
+
+The `steward-pr` skill owns the pull request format: a title of
+`<verb>: <concise goal>` and a description with a Summary that carries the plan
+parentage, the Steward's corrections to the spawned draft when it made any,
+spec debt and uncertainty, and a one-line validation summary.
+
+### `march steward report`
+
+A Steward skill runs this command in its checkout to send a typed result to
+Herald. The slice, the profile, Herald's address and the dispatch attempt id
+come from the session record Castra wrote at launch
+(`<steward root>/sessions/`), found from the checkout's root, so the Steward
+passes none of them. A record that belongs to a parent directory is never
+used.
+
+Every result is bound to the dispatch attempt that produced it. When the
+record's attempt id is not the slice's current one, the slice was dispatched
+again and this Steward was superseded: Herald refuses the result (HTTP 409),
+records nothing, and tells the Steward to stop work and end with a plain
+statement, not a `NEED:` line. A record written before attempt ids were
+recorded sends none, and its results are accepted. While a recovery is
+replacing the slice's dispatch, Herald refuses every result the same way,
+with or without an attempt id, until the new dispatch is recorded.
+
+| Command | Sends | Herald route |
+|---------|-------|--------------|
+| `march steward report review --verdict <verdict> [--summary <text>] [--question <text>]...` | The verdict, an optional summary (required for `failed`, at most 2000 characters) and the steering questions (required for `steering`; at most 10, of at most 600 characters each). | `POST /steward-report/review` |
+| `march steward report published [--pr <number\|url>]` | The pull request's number, address, head commit, head and base branch, draft state, and whether it carries the `march:needs-steering` label. The command reads them from GitHub with `gh pr view`, for the current branch unless `--pr` names one. | `POST /steward-report/published` |
+
+`published` sends nothing unless the pull request is open, its head is the
+checkout's `HEAD` and its head branch is the checkout's current branch, so a
+report cannot name work that is not pushed or a pull request this checkout did
+not open. With a `--pr` address it also refuses a repository other than the
+checkout's origin. Herald checks the branch again against the slice's own,
+and the address against the profile's repository (HTTP 409 for any other).
+When the
+slice's recorded verdict is `steering` and the pull request is not a labelled
+draft, Herald refuses the result (HTTP 409); the command prints Herald's
+instruction (convert to draft, add the label, run it again) and exits 1.
+
+Each turn also ends on a fixed final line, which the self-report hook reads to
+tell a finished turn from a Steward parked on a human: `REVIEW: <verdict>`
+after a review (reported as `working`), `PR: <url>` after a publication
+(`reported`), and a line that begins with `NEED:` for an escalation
+(`awaiting_input`, which outranks a pull request address in the same reply).
+The verdict Legate acts on is the one the command recorded, never the line. A
+recorded verdict also outranks the hook's reading of the reply that reported
+it: until Legate has sent the publish prompt for that verdict, an
+`awaiting_input` report does not escalate the slice, so a review reply that
+omits the final line or says it is "waiting for" the next step still gets the
+publish prompt.
+
+The command exits 0 and prints one `Recorded …` line when Herald has the
+result. It exits 2 for a usage error and 1 when there is no session record,
+the pull request cannot be read, or Herald refuses or cannot be reached; the
+reason is on standard error. The skills tell the Steward to end with a `NEED:`
+line when the result cannot be recorded, which the self-report hook raises as
+`awaiting_input`. The command needs the host's `march` to be at least as new as
+the stack that provisioned the skills.
 
 ### Cross-Contract Ownership Boundaries
 
@@ -149,7 +256,7 @@ These failures follow the low-touch execution model in `docs/vision.md` and the 
 
 A PR-ready Steward outcome means the target branch, target worktree, and index contain the accepted patch and downstream integration may proceed. It is a branch-state report, not proof that a pull request has been created or merged.
 
-PR creation, pushing, merging, and PR-tool invocation are owned by the manager session's delivery instructions or by a later integration boundary. This documentation slice introduces no PR command, runtime behavior, freshness checker, AUTOGEN extraction, CI enforcement, push, merge, or pull-request creation requirement.
+The Steward's review verdict and the pull request it opened are separate, typed outcomes, reported through `march steward report` (see [Review and publication](#review-and-publication)). Merging is Legate's decision.
 
 Failed outcomes include patch-apply failure, dirty or missing worktree state, target branch mismatch, out-of-worktree application attempts, and incoherent index/worktree state. Each failure is terminal or evented with a bounded diagnostic that callers and tests can assert without reading an unbounded session transcript.
 

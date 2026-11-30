@@ -102,9 +102,11 @@ export interface LoopTickActivity {
   /** Steward relaunch attempts that failed (`relaunch-failed`). */
   readonly relaunchFailures: number;
   readonly babysitActions: number;
-  /** Babysit fix dispatches this tick keyed by kind (conflict_fix / review_fix /
-   *  ci_fix / comment_fix) — emitted onto loop.actions{action} for per-kind rates.
-   *  Optional so older callers/tests can omit it. */
+  /** Babysit dispatches this tick keyed by kind (conflict_fix / review_fix /
+   *  ci_fix / comment_fix, and the Steward publication's steward_publish /
+   *  steward_publish_failed / steward_review_failed) — emitted onto
+   *  loop.actions{action} for per-kind rates. Optional so older callers/tests can
+   *  omit it. */
   readonly babysitActionsByKind?: Readonly<Record<string, number>>;
   /** Stranded-steward nudges sent this tick (the watchdog re-prodding a steward). */
   readonly stewardNudges: number;
@@ -225,8 +227,9 @@ function ensureInstruments(meter: Meter): void {
   });
   // One counter for every non-dispatch loop action, split by the bounded
   // `action` label (cleanup, ghost_cleanup, relaunch, babysit, steward_nudge,
-  // steward_stranded, and the cleanup_failed/ghost_cleanup_failed/relaunch_failed
-  // failure twins). Keep `action` low-cardinality — it backs the "Loop actions by
+  // steward_stranded, the per-kind babysit dispatches incl. steward_publish /
+  // steward_publish_failed / steward_review_failed, and the
+  // cleanup_failed/ghost_cleanup_failed/relaunch_failed failure twins). Keep `action` low-cardinality — it backs the "Loop actions by
   // kind" / "Loop failures" panels and is a metric label.
   loopActions = meter.createCounter("march.legate.loop.actions", {
     description: "Count of loop lifecycle actions by kind",
@@ -607,9 +610,10 @@ export function recordLoopHeartbeat(activity: LoopTickActivity): void {
     loopActions!.add(activity.relaunchFailures, { ...attrs, action: "relaunch_failed" });
   if (activity.babysitActions)
     loopActions!.add(activity.babysitActions, { ...attrs, action: "babysit" });
-  // Per-kind babysit fix dispatches (conflict_fix / review_fix / ci_fix /
-  // comment_fix) — distinct `action` labels alongside the "babysit" umbrella so a
-  // dashboard can rate() each fix type. The kind is already metric-form (underscore).
+  // Per-kind babysit dispatches (conflict_fix / review_fix / ci_fix / comment_fix
+  // / steward_publish / steward_publish_failed / steward_review_failed) — distinct
+  // `action` labels alongside the "babysit" umbrella so a dashboard can rate()
+  // each one. The kind is already metric-form (underscore).
   if (activity.babysitActionsByKind) {
     for (const [kind, count] of Object.entries(activity.babysitActionsByKind)) {
       if (count) loopActions!.add(count, { ...attrs, action: kind });

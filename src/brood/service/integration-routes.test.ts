@@ -137,4 +137,28 @@ describe.skipIf(!sqliteAvailable)("terminal integration registry", () => {
       store.close();
     }
   });
+
+  it("stores a handoff success that names only the Steward's branch", () => {
+    const store = new SessionStore({ dbPath: ":memory:" });
+    const registry = store.integration;
+    const binding = { attemptId: "handoff", spawnId, stewardDeadline: new Date(Date.now() + 60_000).toISOString() };
+    const handoff: PrIntegrationResult = {
+      spawnId, completedAt, status: "succeeded", branch: "feature/smithy/forge/hello",
+      stewardSessionId: "sess-1", worktreePath: "/repo/worktree",
+      application: { spawnId, status: "applied", touchedPaths: ["src/hello.ts"], appliedAt: completedAt },
+    };
+    try {
+      store.register({ id: spawnId, kind: "spawn" });
+      registry.registerIntegrationAttempt(binding);
+      expect(registry.writeIntegrationOutcome(binding.attemptId, handoff)).toEqual(handoff);
+      expect(registry.readIntegrationAttempt(binding.attemptId).outcome).toEqual(handoff);
+      // A success with nothing to find the work by is refused, not stored.
+      registry.registerIntegrationAttempt({ ...binding, attemptId: "unlocated" });
+      const { branch: _branch, ...unlocated } = handoff;
+      expect(() => registry.writeIntegrationOutcome("unlocated", unlocated as PrIntegrationResult)).toThrow();
+      expect(registry.readIntegrationAttempt("unlocated").outcome).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
 });

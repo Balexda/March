@@ -91,7 +91,7 @@ Launch request body:
 | `group` | identifier string | No | Agent-deck group. Defaults to Castra's default manager group when absent. |
 | `model` | non-empty string | No | Agent model. Adapter defaults apply when absent. |
 | `createBranch` | boolean | No | When false, attach to an existing worktree/branch; absent or true creates a branch. |
-| `metadata` | string-to-string map | No | Queryable Castra-owned metadata returned on later session records. At most 16 entries, with keys up to 64 characters and values up to 256 characters. |
+| `metadata` | string-to-string map | No | Queryable Castra-owned metadata returned on later session records. At most 16 entries, with keys up to 64 characters and values up to 256 characters. Two keys also feed the Steward's report record, which Castra writes for the launched worktree when `sliceId` is present: `sliceId`, and `attemptId` (the dispatch attempt, written only when it matches `[A-Za-z0-9_-]{1,128}`). `march steward report` sends that attempt id with each typed result so Herald can refuse one from a superseded attempt. |
 
 Castra runs `agent-deck launch --json` and takes the session from the
 reported `session_id`. With an agent-deck that reports no id, Castra

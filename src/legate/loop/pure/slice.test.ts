@@ -355,6 +355,7 @@ describe("slice pure helpers", () => {
         real_spawn_error: 0,
         steward_stuck: 0,
         steward_awaiting_input: 0,
+        steward_review_failed: 0,
         other: 0,
       },
       prBlocker: {
@@ -365,6 +366,13 @@ describe("slice pure helpers", () => {
         needs_steering: 0,
       },
     });
+  });
+
+  it("counts a failed Steward review under its own escalation reason, and never as auto-recoverable", () => {
+    const held = { stage: "escalated", escalated_reason: "steward_review_failed" };
+    expect(summarizeSlicesByStage({ s: held }).escalatedByReason.steward_review_failed).toBe(1);
+    expect(summarizeSlicesByStage({ s: held }).escalatedByReason.other).toBe(0);
+    expect(escalatedRecoverable(held)).toBe(false);
   });
 
   void ITEM_BRANCH;

@@ -18,7 +18,7 @@ Smithy-general files were copied from there by hand; deploying them through
 | Copilot code review | `.github/copilot-instructions.md`; every `.github/instructions/*.instructions.md` whose `applyTo` matches a changed file; `.github/skills/*/SKILL.md` on demand; `AGENTS.md` and `CLAUDE.md` |
 | Copilot coding agent | The same, minus files marked `excludeAgent: "coding-agent"`; plus `coding-agent.instructions.md` |
 | Codex code review | The `## Code Review Rules` section of `AGENTS.md` |
-| CodeRabbit | `AGENTS.md`, `CLAUDE.md`, and `.github/copilot-instructions.md` by its default patterns; every instruction file and skill that `.coderabbit.yaml` maps to a changed file |
+| CodeRabbit | `AGENTS.md`, `CLAUDE.md`, and `.github/copilot-instructions.md` by its default patterns; every instruction file and skill that `.coderabbit.yaml` maps to a changed file; for the title and description, `reviews.pre_merge_checks` in `.coderabbit.yaml` |
 
 Copilot reads these from the pull request's own branch. A change to an
 instruction file is therefore reviewed under the changed version, which makes
@@ -34,7 +34,8 @@ a rule easy to try and means a pull request can alter its own reviewer.
 General-layer files name nothing that exists only in March, so they stay
 byte-identical to SmithyCLI's copies. `scripts/reviewer-instructions.test.mjs`
 enforces that, along with the shape each reviewer requires, a
-4,000-character budget per instruction file, and the CodeRabbit path map.
+4,000-character budget per instruction file, the CodeRabbit path map, and the
+CodeRabbit title and description checks.
 
 | File | Applies to | Layer |
 |------|------------|-------|
@@ -114,6 +115,7 @@ reason. Each rule traces to these pull requests.
 | Herald forces the legate source and owns sequencing | #415, #177 |
 | `src/cli.ts` is only the wrapper | #143 |
 | Unrelated commits do not belong in a slice | #433 |
+| A placeholder title or a metadata-only description is a finding | #746, #747, #749, #750, #751 |
 
 The snapshot rule has no March evidence; it carries over from SmithyCLI and
 the `Smithy upgrade` workflow, which produces those pull requests.
@@ -121,8 +123,8 @@ the `Smithy upgrade` workflow, which produces those pull requests.
 ## CodeRabbit
 
 CodeRabbit calls files like these *code guidelines*. `.coderabbit.yaml` holds
-no rule text. Under `knowledge_base.code_guidelines.filePatterns` it lists
-each rule file with the paths that file governs:
+no code-review rule text. Under `knowledge_base.code_guidelines.filePatterns`
+it lists each rule file with the paths that file governs:
 
 ```yaml
 - files: ".github/instructions/runtime-source.instructions.md"
@@ -147,6 +149,33 @@ each rule file with the paths that file governs:
 
 The entries for `smithy.*` and `smithy-*` files are the same in every
 repository that uses Smithy.
+
+### Title and description
+
+Code guidelines are applied to changed files. CodeRabbit judges a pull
+request's title and description in a separate step, its *pre-merge checks*,
+and takes the criteria for that step only from `reviews.pre_merge_checks`. So
+that block is the one place `.coderabbit.yaml` holds rule text. `AGENTS.md`
+states the same rule for Copilot and Codex.
+
+| Check | Key | Fails |
+|-------|-----|-------|
+| Title | `pre_merge_checks.title` | A title that is only an id, a branch name, a file name, or a generic label |
+| Description | `pre_merge_checks.custom_checks`, "Description states the change" | An empty description, or one that only lists machine metadata |
+
+Both are `mode: error`. The reason is what happened to five merged pull
+requests titled `Review spawn <id>` (#746, #747, #749, #750, #751): the
+checks ran with no title `requirements` and in the default `warning` mode, so
+CodeRabbit reported the title as "Inconclusive" and the description as a
+warning inside a collapsed section of its walkthrough, and approved each pull
+request. A warning does not hold an approval. The schema says an error
+requires resolution before merging and can block the pull request when the
+request-changes workflow is on in the CodeRabbit app.
+
+The test fails when the block is missing, when either check is not
+`mode: error`, and when the title check has no `requirements`. The built-in
+description check is left to the app's settings: its criteria are CodeRabbit's
+own and it stays a warning.
 
 ### Requesting a review
 
@@ -188,7 +217,10 @@ Sources, checked on 2026-11-16: CodeRabbit's
 [configuration inheritance](https://docs.coderabbit.ai/configuration/configuration-inheritance),
 [automatic review controls](https://docs.coderabbit.ai/configuration/auto-review),
 [review commands](https://docs.coderabbit.ai/reference/review-commands), and
-[plans](https://docs.coderabbit.ai/management/plans).
+[plans](https://docs.coderabbit.ai/management/plans). The pre-merge check
+keys, modes, and limits were checked against the
+[configuration schema](https://coderabbit.ai/integrations/schema.v2.json) on
+2026-11-28.
 
 ## Copilot approvals
 
@@ -226,6 +258,10 @@ it count changes how every pull request merges, so decide that separately.
   been observed on a pull request. On the first reviewed pull request, run
   `@coderabbitai configuration` and check that the review summary lists the
   mapped files.
+- The title and description checks in `error` mode have not been observed on
+  a pull request. Check on the first one that fails that CodeRabbit withholds
+  its approval, and that a well-titled pull request written by a person still
+  passes.
 - CodeRabbit posts its summary as a pull request conversation comment. The
   Legate loop treats an unanswered conversation comment as feedback to fix,
   whoever wrote it.

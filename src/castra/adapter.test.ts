@@ -569,6 +569,39 @@ describe("castra adapter — operations", () => {
     }
   });
 
+  it("writes the launch's attempt id into the steward-report sidecar", async () => {
+    let listCalls = 0;
+    childProcessMock.execFileSync.mockImplementation((_cmd: string, args: string[]) => {
+      if (args.includes("list")) {
+        listCalls++;
+        return listCalls === 1
+          ? "[]"
+          : JSON.stringify([session({ sessionId: "sess-new", group: "g" })]);
+      }
+      return "";
+    });
+    process.env.MARCH_HERALD_URL = "http://herald.example:1234";
+    try {
+      await makeAdapter().launch({
+        profile: "march",
+        repoPath: "/repo",
+        branch: "march/spawn/x",
+        title: "Steward",
+        group: "g",
+        metadata: { sliceId: "slice-7", spawnId: "sp-1", attemptId: "attempt-42" },
+      });
+      const payload = JSON.parse(fs.readFileSync(stewardSessionFilePath("/repo/feature-march-spawn-x"), "utf-8"));
+      expect(payload).toEqual({
+        profile: "march",
+        sliceId: "slice-7",
+        attemptId: "attempt-42",
+        heraldUrl: "http://herald.example:1234",
+      });
+    } finally {
+      delete process.env.MARCH_HERALD_URL;
+    }
+  });
+
   it("skips the steward-report sidecar when no sliceId is supplied (#371)", async () => {
     let listCalls = 0;
     childProcessMock.execFileSync.mockImplementation((_cmd: string, args: string[]) => {

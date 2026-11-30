@@ -1151,7 +1151,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Slices escalated for steward-stuck / judgement reasons \u2014 needs the legate agent or an operator (march_legate_escalated reason != hatchery_dispatch_failed).",
+      "description": "Slices escalated for steward-stuck / judgement reasons, including a Steward review that failed (steward_review_failed) \u2014 needs the legate agent or an operator (march_legate_escalated reason != hatchery_dispatch_failed).",
       "fieldConfig": {
         "defaults": {
           "color": {
