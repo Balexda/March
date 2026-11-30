@@ -13,8 +13,29 @@ Hatchery exposes an open HTTP API for spawn job submission and lookup. Bodies ar
 |-------|----------|
 | Method and path | `GET /healthz` |
 | Request envelope | No params, query, or body. |
-| Response envelope | `200` with `{ "status": "ok" }`. |
+| Response envelope | `200` with `{ "status": "ok", "build": { … } }`. |
 | Visible status or error behavior | Basic process health only; this route does not report dependency readiness. |
+
+`build` is the build stamp every March service reports on `/healthz` (the
+legate, Herald, Hatchery, Brood, Castra, Tessera and Statio), from the image's
+build arguments:
+
+```json
+{
+  "status": "ok",
+  "build": {
+    "service": "hatchery",
+    "version": "0.3.6",
+    "describe": "v0.3.6-3-gd895b32",
+    "commit": "<40-hex git sha>",
+    "built_at": "2026-11-29T17:00:00Z",
+    "started_at": "2026-11-29T17:18:00Z"
+  }
+}
+```
+
+`describe`, `commit` and `built_at` are `null` when the image was built
+without them (`MARCH_GIT_DESCRIBE`, `MARCH_GIT_SHA`, `MARCH_BUILD_TIME`).
 
 ### `GET /readyz`
 
@@ -28,19 +49,38 @@ Hatchery exposes an open HTTP API for spawn job submission and lookup. Bodies ar
 Readiness answers "can Hatchery spawn right now", not "is the process up". It
 closes the 2026-11-22 outage, where every spawn failed `tessera:unconfigured`
 for five hours while `/healthz` and the old `/readyz` (docker + castra only)
-stayed green.
+stayed green. Readiness checks presence, never validity: an expired agent
+login still reads as present here, and only a real agent call finds it.
 
 ```json
 {
   "ready": true,
   "state": "ok",
   "docker": true,
+  "daemon": { "ok": true, "server_version": "28.0.4", "error": null },
   "castra": true,
   "github": { "ok": true, "source": "tessera", "reason": null },
   "spawns": {
     "recent": 20, "failed": 0, "consecutive_failures": 0,
     "last_error": null, "last_error_at": null,
     "last_success_at": "2026-11-22T12:00:00.000Z"
+  },
+  "dispatch_backend": "codex",
+  "backends": {
+    "codex": {
+      "ready": true, "dispatch": true,
+      "image": { "name": "march-spawn-codex:latest", "present": true },
+      "toolchain_images": { "jvm": { "name": "march-spawn-codex-jvm:latest", "present": false } },
+      "credential": { "present": true, "missing": [] },
+      "problems": []
+    },
+    "claude-code": {
+      "ready": false, "dispatch": false,
+      "image": { "name": "march-spawn-claude:latest", "present": true },
+      "toolchain_images": { "jvm": { "name": "march-spawn-claude-jvm:latest", "present": false } },
+      "credential": { "present": false, "missing": ["ANTHROPIC_API_KEY"] },
+      "problems": ["agent credential missing (ANTHROPIC_API_KEY): set ANTHROPIC_API_KEY in Hatchery's environment, then recreate it (march upgrade --service hatchery)"]
+    }
   },
   "reasons": []
 }
@@ -50,19 +90,27 @@ stayed green.
 |-------|---------|
 | `ready` | `state != "down"`. Kept for older readers. |
 | `state` | `ok` \| `degraded` \| `down`, derived from the checks below. |
-| `docker` | Docker is available to run sibling spawn containers. |
+| `docker` | The Docker daemon answered, so sibling spawn containers can start. Same as `daemon.ok`. |
+| `daemon` | The daemon check: `docker version` with a 1.5 s timeout, cached for 5 s. `server_version` is the daemon's version when it answered. `error` is `null`, `no_binary`, `timeout`, `unreachable` (no daemon behind the socket or `DOCKER_HOST`) or `error`. A `docker` binary on PATH is not enough. |
 | `castra` | Castra is reachable for steward session handoff. |
 | `github.ok` / `github.source` | Whether a spawn can get a GitHub app/read credential. Tessera is the only supported source. `ok` is true only when Tessera is configured (`MARCH_TESSERA_URL` and a client key from `MARCH_TESSERA_CLIENT_KEY_FILE` or `MARCH_TESSERA_CLIENT_KEY`), reachable, its `github-app` provider reports `ok`, and Tessera accepts Hatchery's own key with an app grant of `read` (or `write`) access. Hatchery checks the provider with the unauthenticated `GET /status` and its own key and policy with the authenticated `GET /v1/client`, both in parallel with a 1.5 s timeout. The answer is cached for 5 s (re-checked at once if the key changes), so `/readyz` never hangs and mints nothing. `source` is `tessera` when Tessera is configured, `fallback` when only the ambient-token fallback (`MARCH_TESSERA_GH_TOKEN_FALLBACK=1` with `GH_TOKEN`/`GITHUB_TOKEN`) is set, and otherwise `none`. A `fallback` source is never `ok`. |
 | `github.reason` | `null` when `ok` is true. Otherwise one of: `tessera:unconfigured`, `tessera:unreachable` (no answer, or an answer other than 200), `tessera:provider_<state>` (the `github-app` provider is `unconfigured`, `degraded` or `invalid`), `tessera:unauthorized` (Tessera rejects Hatchery's key), `tessera:policy_denied` (Hatchery's grants hold no app read access), `tessera:invalid_response` (the client check got an unrecognizable answer, for example from a Tessera without `GET /v1/client`), or `using ambient GH_TOKEN instead of Tessera (fallback is not a supported credential path)`. |
 | `spawns` | In-memory rolling window over the last 20 finished jobs: `recent` and `failed` counts, `consecutive_failures` since the last success, and `last_error`, which is a low-cardinality reason code (a Hatchery GitHub code such as `tessera:unconfigured`, one of `worker_exit`, `patch_apply_failed`, `branch_collision`, `castra_error`, `docker_error`, `timeout`, `other`, or the integration `failureReason` of a job that carries an attempt, such as `handoff_failed`). Also `last_error_at` and `last_success_at` (ISO, or `null`). A restart resets the window. |
-| `reasons` | One human sentence per failing check. Empty when `state` is `ok`. |
+| `dispatch_backend` | The backend the legate puts on every dispatch (`LEGATE_DISPATCH_BACKEND` in `src/spawn/backends.ts`, currently `codex`). It is one constant for every profile, not a per-profile setting. |
+| `backends.<name>` | One entry per backend. `image` is the backend's base image and whether it exists in the local image store (one `docker image ls`, run alongside `docker version`); `present` is `null` when the daemon could not be asked. `toolchain_images` lists the toolchain layers (`jvm`) the same way; they are reported and never change `state`, because the toolchain is chosen per spawn from the repository. `credential` is the spawn's own presence check (`missingRequiredEnvVars` and `missingCredentialMounts`): `missing` names the env vars or mounts, never a value or a path. `ready` is image present and credential present. `problems` is one sentence per failing part, with its fix. `dispatch` is true for `dispatch_backend`. |
+| `reasons` | One human sentence per failing check. Empty when `state` is `ok`. Problems of a backend other than `dispatch_backend` are not listed here; they are in that backend's `problems`. |
 
 State rules:
 
 | State | When |
 |-------|------|
-| `down` | `docker` is false, or `castra` is false, or `github.ok` is false (including when Tessera is not running or cannot vend credentials), or `consecutive_failures >= 5`. |
-| `degraded` | Not down, and `consecutive_failures >= 2`. |
+| `down` | `docker` is false (the daemon did not answer), or `castra` is false, or `github.ok` is false (including when Tessera is not running or cannot vend credentials), or the `dispatch_backend`'s image is not built or its credential is missing, or `consecutive_failures >= 5`. |
+| `degraded` | Not down, and `consecutive_failures >= 2`, or the daemon answered but the image list could not be read. |
+
+A backend the legate does not dispatch never changes `state`: a host that runs
+only codex is not `down` because the claude image is missing. Such a backend is
+reachable only from an operator's `march hatchery spawn --backend <name>`, and
+`march doctor` warns about it.
 | `ok` | Otherwise. |
 
 ### `POST /spawns`
@@ -125,7 +173,7 @@ Job record response:
 | `error.agentFailureReason` | string | Validated agent failure category when available. |
 | `error.message` | string | Present when execution fails. |
 | `error.stewardKept` | `true` | Present when the Steward had been prompted before the failure and Hatchery kept its session, checkout and branch (the handoff could not be recorded). `error.message` then ends "The Steward had already been prompted, so its session, checkout and branch were kept." The caller reads Brood's record for the attempt to learn whether the handoff was recorded. |
-| `error.failure` | `LaunchFailure` | Present on every failed job: `{ class, retry, reason, evidence? }` (`src/hatchery/launch-failure.ts`). `class` is a bounded launch-failure class (`castra_error`, `docker_error`, `timeout`, `worker_exit`, `tessera_unreachable`, `rate_limit`, `patch_apply_failed`, `patch_conflict`, `extraction_rejected`, `persistence`, `missing_lifecycle`, `branch_collision`, `agent_declined`, `auth`, `other`; `commit_failed`, `push_failed` and `pr_failed` remain valid for failures recorded while Hatchery published, and nothing produces them now). `reason` is the bounded code behind the class: a failed handoff is class `castra_error` with reason `handoff_failed` when the job carries an integration attempt. `retry` is the policy the legate follows: `auto` (backoff), `adopt` (an open PR owns the branch), `operator` (unpushed work in the way), or `until_input_changes` (the agent declined). `evidence` is bounded and never holds raw subprocess output: the colliding `branch`, its `worktreePath` and `verdict`, up to 10 unpushed `commits` with `commitCount` and `touchedFileCount`, open `prNumbers`, the agent's last message (`agentMessage`, at most 2,000 characters, token-shaped strings redacted), the snapshot `baseCommit`, and each plan `artifacts` entry's blob id at that commit. A failure that also carries an `integrationOutcome` keeps the class its throw site knew, so a diverged collision is not reported only as `extraction_rejected`. |
+| `error.failure` | `LaunchFailure` | Present on every failed job: `{ class, retry, reason, evidence? }` (`src/hatchery/launch-failure.ts`). `class` is a bounded launch-failure class (`castra_error`, `docker_error`, `timeout`, `worker_exit`, `tessera_unreachable`, `rate_limit`, `patch_apply_failed`, `patch_conflict`, `extraction_rejected`, `persistence`, `missing_lifecycle`, `branch_collision`, `agent_declined`, `auth`, `other`; `commit_failed`, `push_failed` and `pr_failed` remain valid for failures recorded while Hatchery published, and nothing produces them now). `reason` is the bounded code behind the class: a failed handoff is class `castra_error` with reason `handoff_failed` when the job carries an integration attempt. `retry` is the policy the legate follows: `auto` (backoff), `adopt` (an open PR owns the branch), `operator` (unpushed work in the way), or `until_input_changes` (the agent declined). `evidence` is bounded and never holds raw subprocess output: the colliding `branch`, its `worktreePath` and `verdict`, up to 10 unpushed `commits` with `commitCount` and `touchedFileCount`, open `prNumbers`, the agent's last message (`agentMessage`, at most 2,000 characters, token-shaped strings redacted), the snapshot `baseCommit`, and each plan `artifacts` entry's blob id at that commit. A failure that also carries an `integrationOutcome` reports the class of what failed: the throw site's class when it attached one, else one derived from the error type and the spawn stage (a Tessera/GitHub read code, `docker_error` for a build or container error, `persistence` for the spawn record, `castra_error` for the Steward launch). A failure before the worker produced a patch has `integrationOutcome.failureReason` `spawn_failed`, and `error.message` is the class's fixed diagnostic (for example "Docker could not build or run the worker container."). Two earlier failures keep their own reason: a deadline expiry (including a `docker wait` timeout) is `timeout`, and a failure to bind the attempt in Brood is `persistence`. `extraction_rejected` means a worker that exited 0 but whose output yielded no eligible patch (no patch line, an empty patch, or a patch the eligibility check refused); the scaffold always prints the patch line after a commit, so in practice that is an empty or refused patch. `rate_limit` is classified from codex output, but no recorded rate-limited output exists to test it against. |
 | `error.application` | object | Present when the Steward apply path fails. Includes `spawnId`, `status: "failed"`, `touchedPaths`, and a bounded `diagnostic` code. `error.application` stays present when the failure also carries an `integrationOutcome`, including across the worker thread boundary. |
 
 Hatchery's part of a dispatch ends at the handoff. It applies the validated
@@ -249,7 +297,7 @@ A legacy manifest is one written before #752, without `failureClass`, `repoPath`
 | Invalid toolchain | `POST /spawns` | `400` with `{ "error": string }` | A provided `toolchain` is not one of Hatchery's allowed selections. |
 | Invalid artifact paths | `POST /spawns` | `400` with `{ "error": string }` | `artifactPaths` is not an array of at most 8 non-empty repo-relative paths (absolute paths and `..` segments are rejected). |
 | Unknown job id | `GET /spawns/:id` | `404` with `{ "error": string }` | No retained job record exists for the requested id. |
-| Readiness down | `GET /readyz` | `503` with the readiness body, `state: "down"`, `ready: false` | Docker or Castra is unavailable, Tessera cannot give Hatchery a GitHub credential, or the last 5 or more spawns failed. `reasons` names each cause. |
+| Readiness down | `GET /readyz` | `503` with the readiness body, `state: "down"`, `ready: false` | The Docker daemon or Castra is unavailable, Tessera cannot give Hatchery a GitHub credential, the dispatch backend's spawn image is not built or its agent credential is missing, or the last 5 or more spawns failed. `reasons` names each cause. |
 
 ### GitHub base pinning and branch collisions
 

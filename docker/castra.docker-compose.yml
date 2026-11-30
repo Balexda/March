@@ -12,7 +12,7 @@
 # or http://castra:${CASTRA_PORT:-9264} from peers on the `march` network.
 #
 # HOST-SPECIFIC CONFIG (override via env or a .env file next to this compose):
-#   MARCH_HOST_HOME   host HOME, bind-mounted at the IDENTICAL path so repos,
+#   MARCH_HOST_HOME   host HOME (default: $HOME), bind-mounted at the IDENTICAL path so repos,
 #                     worktrees, ~/.agent-deck and ~/.march resolve to the same
 #                     absolute paths inside the container (required — agent-deck
 #                     creates worktrees the spawn sandboxes then bind by path).
@@ -73,9 +73,9 @@ services:
       - CASTRA_API_TOKEN=${CASTRA_API_TOKEN:?CASTRA_API_TOKEN must be set; the API binds 0.0.0.0 on the march network}
       # os.homedir() resolves from HOME -> agent-deck/worktree paths land on the
       # mounted host HOME at the identical path.
-      - HOME=${MARCH_HOST_HOME:-/home/jmbattista}
+      - HOME=${MARCH_HOST_HOME:-${HOME}}
       # agent-deck lives under the mounted HOME's ~/.local/bin.
-      - PATH=${MARCH_HOST_HOME:-/home/jmbattista}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      - PATH=${MARCH_HOST_HOME:-${HOME}}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       # No GH_TOKEN/GITHUB_TOKEN: steward-launch scrubs ambient tokens and
       # stewards get GitHub credentials from Tessera (key at
@@ -92,7 +92,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       # Whole HOME at the identical path: repos, worktrees, ~/.agent-deck,
       # ~/.local/bin/agent-deck, ~/.claude, ~/.march.
-      - ${MARCH_HOST_HOME:-/home/jmbattista}:${MARCH_HOST_HOME:-/home/jmbattista}
+      - ${MARCH_HOST_HOME:-${HOME}}:${MARCH_HOST_HOME:-${HOME}}
       # Host tmux server socket so agent-deck can create/drive sessions.
       - /tmp/tmux-${MARCH_HOST_UID:-1000}:/tmp/tmux-${MARCH_HOST_UID:-1000}
     healthcheck:

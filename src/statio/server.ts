@@ -1,3 +1,4 @@
+import { buildInfo } from "../shared/build-info.js";
 import { bearerMatches } from "../shared/bearer.js";
 import Fastify, {
   type FastifyBaseLogger,
@@ -251,7 +252,7 @@ export function buildStatioServer(options: BuildStatioServerOptions = {}): Fasti
       .send(errorBody("not_found", `No route for ${request.method} ${request.url}`));
   });
 
-  app.get("/healthz", async () => ({ status: "ok" }));
+  app.get("/healthz", async () => ({ status: "ok", build: buildInfo("statio") }));
 
   app.get("/status", async (request) => ({
     service: STATIO_SERVICE_NAME,

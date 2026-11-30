@@ -18,10 +18,17 @@ writes to the Steward worktree. The `branch` field keeps the dispatch branch nam
 
 ### Health and readiness
 
-`GET /healthz` takes no inputs and returns 200 with `{ status: "ok" }`.
-`GET /readyz` takes no inputs and returns `{ ready, docker, git, castra }`, all
-booleans. It returns 200 when Docker and Git are available on PATH and 503
-otherwise. The best-effort Castra reachability probe does not gate readiness.
+`GET /healthz` takes no inputs and returns 200 with `{ status: "ok", build }`,
+where `build` is the shared service build stamp (`service`, `version`,
+`describe`, `commit`, `built_at`, `started_at`; see the Hatchery contract).
+`GET /readyz` takes no inputs and returns
+`{ ready, state, docker, daemon, git, castra, reasons }`. `docker` is true when
+the Docker daemon answers (`docker version` with a 1.5 s timeout, cached for
+5 s; the same check as Hatchery's `/readyz`), not when a binary is on PATH;
+`daemon` is `{ ok, server_version, error }`. `git` is true when git is on PATH.
+It returns 200 with `state: "ok"` when both are true, and 503 with
+`state: "down"` and one sentence per failure in `reasons` otherwise. The
+best-effort Castra reachability probe does not gate readiness.
 
 ### Registry
 
@@ -137,11 +144,17 @@ refused. Whatever a success carries must name one branch: the write is refused
 when `branch`, the commit's branch and the pull request's `headBranch` do not
 all agree, including a `branch` and a pull request with no commit. A failure includes `completedAt`, `failureReason`, a redacted
 diagnostic of at most 500 characters, and any available artifact identifiers.
-Stable reasons are `extraction_rejected`, `missing_lifecycle`,
+Stable reasons are `spawn_failed`, `extraction_rejected`, `missing_lifecycle`,
 `patch_conflict`, `handoff_failed` (the patch was applied but the Steward could
 not be asked to review it), `timeout`, and `persistence`. `commit_failed`,
 `push_failed` and `pr_failed` remain valid for stored outcomes; nothing records
-them now.
+them now. `spawn_failed` means the spawn failed before its worker produced a
+patch (Castra, Docker, Tessera, the agent, a leftover branch); Hatchery's job
+record names the launch-failure class, and the diagnostic is that class's fixed
+text. A deadline expiry and a failed attempt binding keep `timeout` and
+`persistence`. `extraction_rejected` is a worker that exited 0 without yielding
+an eligible patch. A Brood older than `spawn_failed` rejects it, so Brood is
+upgraded with or before Hatchery.
 
 `POST /integration-attempts/:attemptId/confirm-failure` returns the attempt
 state after an atomic decision. An existing outcome wins. Otherwise Brood

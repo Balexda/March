@@ -20,6 +20,7 @@ const CHECK_TITLE: Record<CheckId, string> = {
   "worktree-hygiene": "Worktree/branch hygiene",
   "sync-health": "Sync health",
   "tmux-ownership": "tmux server ownership",
+  "hatchery-readiness": "Hatchery readiness",
 };
 
 export function formatReport(report: DoctorReport): string {

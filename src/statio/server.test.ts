@@ -140,7 +140,7 @@ describe("statio server", () => {
 
     const health = await app.inject({ method: "GET", url: "/healthz" });
     expect(health.statusCode).toBe(200);
-    expect(health.json()).toEqual({ status: "ok" });
+    expect(health.json()).toMatchObject({ status: "ok", build: { service: "statio" } });
 
     const status = await app.inject({ method: "GET", url: "/status" });
     expect(status.statusCode).toBe(200);

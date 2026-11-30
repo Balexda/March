@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const TEST_FILE_RE = /\.test\.ts$/;
+const TEST_FILE_RE = /\.test\.(?:mjs|ts)$/;
 const IGNORED_DIRS = new Set([".git", "dist", "node_modules"]);
 
 export const TAXONOMY_AXES = {
@@ -61,9 +61,30 @@ function duplicateTags(tags) {
   return [...duplicates];
 }
 
+// Scopes whose label claims real processes across the boundary. A file at
+// these scopes that replaces `child_process` with a mock is an L0 test wearing
+// an integration label (testing-strategy §3 boundary rules).
+const PROCESS_BOUNDARY_SCOPES = ["@l2", "@l3"];
+const CHILD_PROCESS_MOCK_RE =
+  /\bvi\s*\.\s*(?:do)?[mM]ock\s*\(\s*["'`](?:node:)?child_process["'`]/;
+
+export function mocksChildProcess(source) {
+  return CHILD_PROCESS_MOCK_RE.test(source);
+}
+
 export function validateTestFile(relativePath, source) {
   const block = leadingTagBlock(source);
   const failures = [];
+
+  const boundaryScopes = parsedAxisTags(block, PROCESS_BOUNDARY_SCOPES);
+  if (boundaryScopes.length > 0 && mocksChildProcess(source)) {
+    failures.push({
+      path: relativePath,
+      axis: "scope",
+      reason: "mocked-process-boundary",
+      detail: `${[...new Set(boundaryScopes)].join(", ")} file mocks node:child_process`,
+    });
+  }
 
   for (const [axis, validTags] of Object.entries(TAXONOMY_AXES)) {
     const tags = parsedAxisTags(block, validTags);

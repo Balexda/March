@@ -10,7 +10,7 @@
 #   export MARCH_HERALD_URL=http://localhost:8818
 #
 # HOST-SPECIFIC CONFIG (override via env or a .env file next to this compose):
-#   MARCH_HOST_HOME   host HOME, bind-mounted at the IDENTICAL path so repos,
+#   MARCH_HOST_HOME   host HOME (default: $HOME), bind-mounted at the IDENTICAL path so repos,
 #                     worktrees, ~/.march/herald (the event log) and the gh/git/
 #                     ssh credentials resolve to the same absolute paths inside
 #                     the container.
@@ -75,7 +75,7 @@ services:
       - MARCH_HERALD_LOG_DIR=/march/logs
       # os.homedir() resolves from HOME -> the event log (~/.march/herald) and the
       # repo/worktree paths land on the mounted host HOME at identical paths.
-      - HOME=${MARCH_HOST_HOME:-/home/jmbattista}
+      - HOME=${MARCH_HOST_HOME:-${HOME}}
       # Herald observes the same deployment as the legate; reuse its meta.
       - MARCH_HERALD_META=${MARCH_HERALD_META:-${MARCH_LEGATE_LOOP_META:-}}
       - MARCH_BROOD_URL=${MARCH_BROOD_URL:-http://brood:9748}
@@ -83,7 +83,7 @@ services:
       # Herald requests app/read per profile repository with its OWN client key.
       # No ambient GH_TOKEN/GITHUB_TOKEN is forwarded and there is no fallback.
       - MARCH_TESSERA_URL=${MARCH_TESSERA_URL:-http://tessera:${MARCH_TESSERA_PORT:-9477}}
-      - MARCH_TESSERA_CLIENT_KEY_FILE=${MARCH_HERALD_TESSERA_CLIENT_KEY_FILE:-${MARCH_HOST_HOME:-/home/jmbattista}/.march/tessera/keys/herald.key}
+      - MARCH_TESSERA_CLIENT_KEY_FILE=${MARCH_HERALD_TESSERA_CLIENT_KEY_FILE:-${MARCH_HOST_HOME:-${HOME}}/.march/tessera/keys/herald.key}
       # Break-glass admin endpoint (#265): UNSET by default so POST /admin/events
       # 404s and is invisible. Uncomment + set ONLY while an operator is authoring a
       # corrective event, then comment it out again and recreate the container.
@@ -101,7 +101,7 @@ services:
       # Whole HOME at the identical path: repos, worktrees, ~/.march/herald (the
       # sqlite event log) and ~/.config/gh, .gitconfig, .ssh for gh/git. No
       # docker socket — Herald never touches Docker.
-      - ${MARCH_HOST_HOME:-/home/jmbattista}:${MARCH_HOST_HOME:-/home/jmbattista}
+      - ${MARCH_HOST_HOME:-${HOME}}:${MARCH_HOST_HOME:-${HOME}}
       # Durable service log file (also shipped to otel-lgtm via OTLP logs).
       - march-herald-logs:/march/logs
     healthcheck:

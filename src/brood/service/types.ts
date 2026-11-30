@@ -294,6 +294,10 @@ export const WORKSPACE_RECLAIMING_CODE = "workspace_reclaiming";
  * records them now, and they stay so stored outcomes still parse.
  */
 export const INTEGRATION_FAILURE_REASONS = [
+  // The spawn failed before the worker produced a patch (Castra, Docker,
+  // Tessera, the agent, a leftover branch, …). The launch-failure class on the
+  // Hatchery job names which; the diagnostic is that class's fixed text.
+  "spawn_failed",
   "extraction_rejected",
   "missing_lifecycle",
   "patch_conflict",

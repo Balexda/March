@@ -30,6 +30,15 @@ import { workerExitFailure } from "../../hatchery/launch-failure-evidence.js";
 import { codexBackend } from "../../spawn/backends.js";
 import { canRunSpawnScaffold, captureSpawnRun } from "../../testing/fake-docker.js";
 import { escalationsForWorkingState } from "./http.js";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { classifyLaunchThrow, launchAgentDeckManager } from "../../hatchery/spawn-handoff.js";
+import { integrationDiagnostic } from "../../hatchery/integration-outcome.js";
+import { readHatcheryGitHubDefaultBranch } from "../../hatchery/github-read.js";
+import { CastraClient } from "../../castra/client.js";
+import { classifyAgentFailure } from "../../observability/agent-output.js";
+import { classForAgentFailure, DEFAULT_RETRY_POLICY } from "../../hatchery/launch-failure.js";
 
 const GROUP = "legate-workers";
 const T0 = Date.parse("2026-11-27T00:00:00Z");
@@ -78,6 +87,11 @@ interface World {
   recoverRequests: string[];
   /** Wall time between ticks (default an hour, so any backoff elapses). */
   tickMs: number;
+  /**
+   * While set, every spawn fails with this job error: one the real Hatchery
+   * code produced from a real error (see {@link realLaunchFailure}).
+   */
+  failWith?: { message: string; failure: LaunchFailure };
 }
 
 function makeWorld(over: Partial<World> = {}): World {
@@ -107,6 +121,7 @@ const nowIso = (world: World) => new Date(T0 + world.tick * world.tickMs).toISOS
 /** The fake Hatchery's verdict on one spawn request, against the world NOW. */
 function runSpawn(world: World, request: any): any {
   const fail = (message: string, failure: LaunchFailure) => ({ status: "failed", error: { message, failure } });
+  if (world.failWith) return { status: "failed", error: world.failWith };
   if (world.outage) {
     return fail("Castra session launch failed: castra unreachable", { class: "castra_error", retry: "auto", reason: "castra_error" });
   }
@@ -618,5 +633,120 @@ describe("one remediation per escalation — multi-tick (step 3)", () => {
     expect(slice(world).operator_rearm).toBeUndefined();
     expect(world.emitted).not.toContainEqual({ type: "slice.recovery.requested", sliceId: SLICE, rung: 3 });
     expect(served(world)?.remediation?.action).toBe("retry_now");
+  });
+});
+
+// Launch failures the fake Hatchery reports here are produced by the real code:
+// the real Castra client against a closed port, the real Tessera client with no
+// configuration, the real scaffold replaying a recorded expired codex login. The
+// job error carries the class and the fixed text Hatchery derives from them.
+const RECORDED_EXPIRED_LOGIN = fs.readFileSync(path.resolve(
+  import.meta.dirname,
+  "../../templates/skills/march.debug/scripts/fixtures/hatchery-logs/hatchery-spawns/20260603-39888a/spawn-output.log",
+), "utf-8").trimEnd();
+
+async function closedPort(): Promise<number> {
+  const server = net.createServer();
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const port = (server.address() as net.AddressInfo).port;
+  await new Promise<void>((r) => server.close(() => r()));
+  return port;
+}
+
+/** Classify a real thrown error the way Hatchery's catch does, into the job error it reports. */
+async function realLaunchFailure(stage: "manager_launch" | "pin_base", produce: () => Promise<unknown>) {
+  const err = await produce().then(() => { throw new Error("expected the launch step to fail"); }, (e: unknown) => e);
+  const failure = classifyLaunchThrow(err, stage)!;
+  return { message: integrationDiagnostic("spawn_failed", failure.class), failure };
+}
+
+const TESSERA_KEYS = ["MARCH_TESSERA_URL", "MARCH_TESSERA_CLIENT_KEY", "MARCH_TESSERA_CLIENT_KEY_FILE", "MARCH_TESSERA_GH_TOKEN_FALLBACK"];
+
+async function withoutTessera<T>(work: () => Promise<T>): Promise<T> {
+  const saved = TESSERA_KEYS.map((key) => [key, process.env[key]] as const);
+  for (const key of TESSERA_KEYS) delete process.env[key];
+  try {
+    return await work();
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/**
+ * Fail every spawn with `error` for 4 ticks, then heal. Returns what the
+ * operator was served while it was escalated.
+ */
+async function failThenHeal(error: { message: string; failure: LaunchFailure }) {
+  const world = makeWorld({ failWith: error });
+  const served_: any[] = [];
+  const outs: any[] = [];
+  for (let i = 0; i < 4; i++) {
+    outs.push(await tick(world));
+    if (slice(world)?.stage === "escalated") served_.push({ note: slice(world).last_action_note, remediation: served(world)?.remediation });
+  }
+  const escalations = world.emitted.filter((e) => e.type === "slice.escalated" && e.failure?.class === error.failure.class);
+  const attempts = world.spawns.length;
+  world.failWith = undefined;
+  for (let i = 0; i < 6 && slice(world)?.stage !== "implementing"; i++) await tick(world);
+  return { world, served: served_, outs, escalations, attempts };
+}
+
+describe("launch-failure classes produced by the real Hatchery code — multi-tick", () => {
+  it("castra_error (real Castra client, closed port): retried with backoff, then the dispatch reaches a steward", async () => {
+    const port = await closedPort();
+    const error = await realLaunchFailure("manager_launch", () => launchAgentDeckManager(
+      { repoPath: "/repo", spawnId: "20261129-c0ffee", branch: "smithy/cut/x", title: "t", group: GROUP, profile: "default" },
+      new CastraClient({ baseUrl: `http://127.0.0.1:${port}`, token: "t" }),
+    ));
+    expect(error).toEqual({
+      message: "Castra could not launch the Steward session.",
+      failure: { class: "castra_error", retry: "auto", reason: "castra_error" },
+    });
+    const run = await failThenHeal(error);
+    expect(run.escalations.length).toBeGreaterThanOrEqual(2);
+    expect(run.attempts).toBeGreaterThanOrEqual(2);
+    expect(run.served[0]).toMatchObject({
+      note: "NEED: Hatchery dispatch failed: Castra could not launch the Steward session.",
+      remediation: { action: "none", title: "Retrying automatically", explanation: expect.stringContaining("(castra error)") },
+    });
+    expect(slice(run.world).stage).toBe("implementing");
+  });
+
+  it("auth from Tessera (real client, unconfigured): Fix the credential, retried per slice; the spawn breaker never opens", async () => {
+    const error = await withoutTessera(() => realLaunchFailure("pin_base", () => readHatcheryGitHubDefaultBranch("march-lane/fixture", SLICE)));
+    expect(error).toEqual({
+      message: "A credential is missing or was rejected (Tessera, or the agent's login).",
+      failure: { class: "auth", retry: "auto", reason: "tessera:unconfigured" },
+    });
+    const run = await failThenHeal(error);
+    expect(run.attempts).toBeGreaterThanOrEqual(2);
+    expect(run.served[0]).toMatchObject({
+      note: "NEED: Hatchery dispatch failed: A credential is missing or was rejected (Tessera, or the agent's login).",
+      remediation: { action: "none", title: "Fix the credential", explanation: expect.stringContaining("Tessera has no credential configured") },
+    });
+    // Finding: the breaker counts only agent-output auth. An unconfigured Tessera
+    // fails every spawn, yet nothing stops dispatch stack-wide; each slice backs off.
+    for (const out of run.outs) expect(out.results.dispatch.hardDownFailures).toBeUndefined();
+    expect(slice(run.world).stage).toBe("implementing");
+  });
+
+  it.skipIf(!canRunSpawnScaffold)("auth from the agent (real scaffold, recorded expired codex login): Fix the credential, then the dispatch reaches a steward", async () => {
+    const { logs } = captureSpawnRun({
+      backend: codexBackend,
+      agentScript: ["cat > /dev/null", "cat <<'RECORDED'", RECORDED_EXPIRED_LOGIN, "RECORDED"].join("\n"),
+    });
+    const reason = classifyAgentFailure(logs);
+    expect(reason).toBe("auth");
+    const cls = classForAgentFailure(reason as "auth");
+    const error = { message: integrationDiagnostic("spawn_failed", cls), failure: { class: cls, retry: DEFAULT_RETRY_POLICY[cls], reason: cls } };
+    const run = await failThenHeal(error);
+    expect(run.served[0]).toMatchObject({
+      note: "NEED: Hatchery dispatch failed: A credential is missing or was rejected (Tessera, or the agent's login).",
+      remediation: { action: "none", title: "Fix the credential" },
+    });
+    expect(slice(run.world).stage).toBe("implementing");
   });
 });

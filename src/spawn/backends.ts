@@ -210,6 +210,15 @@ const BACKENDS: Readonly<Record<string, SpawnBackend>> = {
 
 export const defaultBackendName = claudeCodeBackend.name;
 
+/**
+ * The backend the legate puts on every dispatch it sends to Hatchery. It is a
+ * constant, not a per-profile setting, so Hatchery's `/readyz` treats this
+ * backend as the one that must be able to start (no image or credential means
+ * no dispatch can start: `down`). Other backends are reachable only from an
+ * operator's `march hatchery spawn --backend`, and are reported per backend.
+ */
+export const LEGATE_DISPATCH_BACKEND = codexBackend.name;
+
 export function listBackends(): readonly string[] {
   return Object.keys(BACKENDS);
 }

@@ -66,6 +66,7 @@ import { markedCodeRabbitHead } from "../../observe/coderabbit-review.js";
 import { runHeartbeat } from "./heartbeat.js";
 import { broodRegister as broodRegisterCli, broodRetire as broodRetireCli, broodTeardown as broodTeardownCli } from "./clients/brood.js";
 import { LegateHerald, type OperatorAttribution } from "./clients/herald.js";
+import { createOrderedAppender } from "./clients/ordered-append.js";
 // Dispatch ops (ask Hatchery to spawn / poll a job to completion). The legate's
 // effecting dispatch logic, behind the DispatchIoDeps seam built below. #144.
 import type { DispatchIoDeps } from "./handlers/dispatch-io.js";
@@ -1057,10 +1058,12 @@ function requestLegateJudgement(meta: any, input: any) {
 // Append a transition event to Herald for `profile`. Fire-and-forget: a Herald
 // write must never break or slow a tick (Herald is the single sequencer and
 // re-folds idempotently on its side).
+// Fire-and-forget, but in order per profile: Herald sequences what it receives,
+// and the fold depends on the order the loop emitted (#774).
+const orderedTransition = createOrderedAppender((profile, event) => legateHerald().append(profile, event));
+
 function emitTransition(profile: string, event: any) {
-  Promise.resolve()
-    .then(() => legateHerald().append(profile, event))
-    .catch(() => {});
+  void orderedTransition(profile, event);
 }
 
 // Cull the steward a failed spawn orphaned in Castra (see

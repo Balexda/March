@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
 import { TesseraClient, TesseraClientError } from "../../tessera/client.js";
 import { resolveTesseraConfig } from "../../tessera/config.js";
+import { dockerDaemonReason, type DockerDaemonCheck } from "../../shared/docker-daemon.js";
+import {
+  missingCredentialMounts,
+  missingRequiredEnvVars,
+  type SpawnBackend,
+} from "../../spawn/backends.js";
+import { resolveToolchainImage, type ResolvedToolchain } from "../../spawn/toolchain.js";
 
 /**
  * Hatchery READINESS (`GET /readyz`) — "can this service do its job right now",
@@ -9,6 +16,13 @@ import { resolveTesseraConfig } from "../../tessera/config.js";
  * checked docker + castra) stayed green. Readiness now also covers the GitHub
  * app/read credential spawns need (#628 base pinning) and a rolling window of
  * recent spawn outcomes, so a stack that cannot spawn reports `down`.
+ *
+ * Docker is the daemon answering (not a binary on PATH), and each backend
+ * reports whether its spawn image is built and its agent credential is present
+ * (the same presence checks the spawn itself runs). Only the backend the legate
+ * dispatches (`LEGATE_DISPATCH_BACKEND`) can make Hatchery `down`; the
+ * others are reported in `backends` without changing the state. Presence is not
+ * validity: an expired login still reads as present here.
  */
 
 export type ReadinessState = "ok" | "degraded" | "down";
@@ -32,13 +46,37 @@ export interface SpawnWindowSnapshot {
   readonly last_success_at: string | null;
 }
 
+/** Toolchain layers checked per backend, besides the base (`node`) image. */
+export const TOOLCHAIN_VARIANTS: readonly Exclude<ResolvedToolchain, "node">[] = ["jvm"];
+
+export interface BackendReadiness {
+  /** Image built and credential present. */
+  readonly ready: boolean;
+  /** True for the backend the legate dispatches; only that one gates `state`. */
+  readonly dispatch: boolean;
+  /** The backend's base image; `present` is null when the daemon could not be asked. */
+  readonly image: { readonly name: string; readonly present: boolean | null };
+  /** Toolchain layer images (`jvm` → `march-spawn-codex-jvm:latest`). Reported, never gating:
+   *  which toolchain a profile's repo needs is decided per spawn. */
+  readonly toolchain_images: Readonly<Record<string, { readonly name: string; readonly present: boolean | null }>>;
+  /** Presence only: names of the missing env vars / credential mounts, never a value. */
+  readonly credential: { readonly present: boolean; readonly missing: readonly string[] };
+  /** Operator sentences, each with its fix; empty when ready. */
+  readonly problems: readonly string[];
+}
+
 export interface HatcheryReadiness {
   readonly ready: boolean;
   readonly state: ReadinessState;
+  /** The Docker daemon answered. */
   readonly docker: boolean;
+  readonly daemon: DockerDaemonCheck;
   readonly castra: boolean;
   readonly github: GitHubCredentialCheck;
   readonly spawns: SpawnWindowSnapshot;
+  /** The backend the legate dispatches. */
+  readonly dispatch_backend: string;
+  readonly backends: Readonly<Record<string, BackendReadiness>>;
   readonly reasons: string[];
 }
 
@@ -224,20 +262,90 @@ function githubReasonSentence(github: GitHubCredentialCheck): string {
   }
 }
 
+/** The npm script that builds a spawn image (`march-spawn-codex-jvm:latest` → `build:spawn-codex-jvm-image`). */
+export function imageBuildScript(image: string): string {
+  const slash = image.lastIndexOf("/");
+  const colon = image.lastIndexOf(":");
+  const name = image.slice(slash + 1, colon > slash ? colon : undefined).replace(/^march-/, "");
+  return `build:${name}-image`;
+}
+
+/** The fix for a missing agent credential, per backend. */
+export const CREDENTIAL_REMEDY: Readonly<Record<string, string>> = {
+  codex: "run `codex login` on the host so ~/.codex (or $CODEX_HOME) holds a login, then recreate Hatchery (march upgrade --service hatchery)",
+  "claude-code": "set ANTHROPIC_API_KEY in Hatchery's environment, then recreate it (march upgrade --service hatchery)",
+};
+
+/**
+ * One backend's readiness from the local image list (`null` = the daemon could
+ * not be asked) and Hatchery's own env. The credential check is the spawn's own
+ * ({@link missingRequiredEnvVars}, {@link missingCredentialMounts}), so this and
+ * a real spawn cannot disagree about presence.
+ */
+export function backendReadiness(
+  backend: SpawnBackend,
+  opts: { readonly images: ReadonlySet<string> | null; readonly dispatch: boolean; readonly env?: NodeJS.ProcessEnv },
+): BackendReadiness {
+  const env = opts.env ?? process.env;
+  const present = (name: string): boolean | null => (opts.images ? opts.images.has(name) : null);
+  const image = { name: backend.baseImage, present: present(backend.baseImage) };
+  const toolchainImages = Object.fromEntries(TOOLCHAIN_VARIANTS.map((t) => {
+    const name = resolveToolchainImage(backend.baseImage, t);
+    return [t, { name, present: present(name) }];
+  }));
+  const missing = [
+    ...missingRequiredEnvVars(backend, env),
+    ...missingCredentialMounts(backend, env).map((m) => m.name),
+  ];
+  const problems: string[] = [];
+  if (image.present === false) {
+    problems.push(`spawn image ${image.name} is not built: build it from a March checkout with \`npm run ${imageBuildScript(image.name)}\``);
+  }
+  if (missing.length > 0) {
+    problems.push(`agent credential missing (${missing.join(", ")}): ${CREDENTIAL_REMEDY[backend.name] ?? "provide it and recreate Hatchery"}`);
+  }
+  return {
+    ready: image.present === true && missing.length === 0,
+    dispatch: opts.dispatch,
+    image,
+    toolchain_images: toolchainImages,
+    credential: { present: missing.length === 0, missing },
+    problems,
+  };
+}
+
 /** Derive the `/readyz` body from its independent checks. Pure. */
 export function deriveReadiness(input: {
-  docker: boolean;
+  daemon: DockerDaemonCheck;
   castra: boolean;
   github: GitHubCredentialCheck;
   spawns: SpawnWindowSnapshot;
+  dispatchBackend: string;
+  backends: Readonly<Record<string, BackendReadiness>>;
 }): HatcheryReadiness {
-  const { docker, castra, github, spawns } = input;
+  const { daemon, castra, github, spawns, dispatchBackend, backends } = input;
   const reasons: string[] = [];
   let down = false;
   let degraded = false;
-  if (!docker) {
+  if (!daemon.ok) {
     down = true;
-    reasons.push("docker is not available (no docker binary or socket), so spawn containers cannot start");
+    reasons.push(`${dockerDaemonReason(daemon.error)}, so spawn containers cannot start`);
+  }
+  const dispatch = backends[dispatchBackend];
+  if (!dispatch) {
+    down = true;
+    reasons.push(`the dispatch backend "${dispatchBackend}" is not a known backend`);
+  } else if (!dispatch.ready) {
+    // An image the daemon could not be asked about is already covered by the
+    // daemon reason; anything else the backend reports stops every dispatch.
+    for (const problem of dispatch.problems) {
+      down = true;
+      reasons.push(`dispatch backend ${dispatchBackend} cannot start: ${problem}`);
+    }
+    if (daemon.ok && dispatch.image.present === null) {
+      degraded = true;
+      reasons.push(`could not list local images, so the ${dispatchBackend} spawn image is unverified`);
+    }
   }
   if (!castra) {
     down = true;
@@ -256,5 +364,16 @@ export function deriveReadiness(input: {
     reasons.push(`the last ${n} spawns failed (${spawns.last_error ?? "other"})`);
   }
   const state: ReadinessState = down ? "down" : degraded ? "degraded" : "ok";
-  return { ready: state !== "down", state, docker, castra, github, spawns, reasons };
+  return {
+    ready: state !== "down",
+    state,
+    docker: daemon.ok,
+    daemon,
+    castra,
+    github,
+    spawns,
+    dispatch_backend: dispatchBackend,
+    backends,
+    reasons,
+  };
 }

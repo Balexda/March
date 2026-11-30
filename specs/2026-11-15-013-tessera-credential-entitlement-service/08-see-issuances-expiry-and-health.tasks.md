@@ -97,10 +97,7 @@ Follow [March Vision](../../docs/vision.md) and the [Operating Philosophy](../..
 ## Specification Debt
 <!-- audience: reviewer; mode: reference; length: index table + 1-3 sentences per item; diagram: optional; examples: discouraged -->
 
-| ID | Title | Source Category | Impact | Confidence | Origin |
-|----|-------|-----------------|--------|------------|--------|
-| SD-002 | Service client key distribution | Domain & Data Model | High | Medium | spec:SD-002 |
-| SD-008 | Non-issuing key verification | plan-review:Logical gap | High | Low | spec:SD-008 |
+No open items. The parent spec resolved its SD-001 to SD-009 by 2026-11-29; see its Specification Debt section. For this story: SD-002 means doctor never reads plaintext keys from the host, and SD-008 is settled by the authenticated `GET /v1/client` probe from each consumer container.
 
 ## Open Implementation Questions
 <!-- audience: builder; mode: reference; length: one table row per question; diagram: optional; examples: discouraged -->

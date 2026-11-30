@@ -156,10 +156,9 @@ Each slice validates its normal entry point against fakes with no live GitHub tr
 
 | ID | Title | Source Category | Impact | Confidence | Origin |
 |----|-------|-----------------|--------|------------|--------|
-| SD-002 | Service client key distribution | Domain & Data Model | High | Medium | spec:SD-002 |
 | SD-010 | Conductor Actions rerun permission | Integration | High | Low | local |
 
-SD-002 applies to every slice: each migrated service consumes its own Tessera client key. The other open spec debt (SD-001, SD-003–SD-008) belongs to US3, US5, US7 and US8, and SD-009 is resolved upstream. SD-010 is numbered after the spec's SD-001–SD-009 to avoid an ID collision.
+The parent spec resolved its SD-001 to SD-009 by 2026-11-29. Under SD-002 each migrated service consumes its own Tessera client key, which `march up` injects fresh on every run. SD-010 is numbered after the spec's SD-001–SD-009 to avoid an ID collision.
 
 ### SD-010 — Conductor Actions rerun permission
 

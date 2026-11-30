@@ -2,14 +2,18 @@
 <!-- applicability: code-shaped features only -->
 
 Tessera owns every entity below. Nothing here is stored in Herald, Brood, or the
-event log. The only durable state is the secret store and the two operator-owned
-config files; everything else is in memory or a log event.
+event log. The only durable state is the secret store (the `march-tessera-secrets`
+volume), the operator-owned policy file, the client-keys file of digests that
+`march up` rewrites on every run, and the steward session key digests that
+Castra requests; everything else is in memory or a log event.
 
 ```mermaid
 erDiagram
   ClientRegistration ||--o{ PolicyRule : "is granted"
   PolicyRule }o--|| AccessProfile : "caps at"
   EntitlementRequest }o--|| ClientRegistration : "made by"
+  ClientRegistration ||--o{ StewardSessionKey : "castra requests"
+  StewardSessionKey }o--|| PolicyRule : "uses steward rule"
   EntitlementRequest ||--o| Entitlement : "yields"
   Provider ||--o{ Entitlement : "issues"
   Provider ||--|| ProviderStatus : "reports"
@@ -25,8 +29,8 @@ erDiagram
 
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
-| `client` | string | Yes | Stable caller name: `herald`, `brood`, `hatchery`, `legate`, `statio`, `steward`. |
-| `key_sha256` | hex string | Yes | SHA-256 of the client's bearer key. The plaintext key is never stored by Tessera. |
+| `client` | string | Yes | Stable caller name: `herald`, `brood`, `hatchery`, `legate`, `statio`, `castra`. Steward sessions authenticate with Steward Session Keys (entity 12), not with a registration here. |
+| `key_sha256` | hex string | Yes | SHA-256 of the client's bearer key. The plaintext key is never stored by Tessera; `march up` mints fresh keys and rewrites these digests on every run (spec SD-002). |
 
 Validation rules:
 - `client` matches `^[a-z][a-z0-9-]{0,31}$` and is unique in the file.
@@ -40,11 +44,11 @@ Validation rules:
 | `client` | string | Yes | Must name a Client Registration. |
 | `identities` | `("app" \| "user")[]` | Yes | Identities the client may request. |
 | `repos` | string[] | Yes for `app` | Allowlist of `owner/name` entries; `owner/*` allows every repo of one owner. No bare `*`. |
-| `max_access` | `"read" \| "write"` | Yes | Ceiling for the `app` identity (level set pending SD-005). |
+| `max_access` | `"read" \| "write"` | Yes | Ceiling for the `app` identity. |
 
 Validation rules:
 - A client with no rule, or a request outside its rule, is denied (default deny).
-- A rule naming an unknown client is a startup failure.
+- A rule naming an unknown client is a startup failure. `steward` is the one rule name with no Client Registration: it covers every Steward Session Key.
 - `user` may appear in `identities` only for the `legate` client in v1; any other client listing it is a startup failure.
 
 Suggested v1 policy (example):
@@ -57,6 +61,7 @@ Suggested v1 policy (example):
 | `statio` | app | registered profile repos | read |
 | `steward` | app | registered profile repos | write |
 | `legate` | app, user | registered profile repos | write |
+`castra` has no rule, so every token request it makes is denied. Its only right is to request and revoke Steward Session Keys, which is fixed in code, not policy. The `steward` rule applies to every Steward Session Key.
 
 ### 3) Access Profile (fixed, in code)
 
@@ -66,7 +71,7 @@ Suggested v1 policy (example):
 | `write` | everything in `read`, plus `contents:write`, `pull_requests:write`, `issues:write` |
 
 Validation rules:
-- `write` does not include `administration` or `members`. Whether `workflows` is excluded, offered as a separate opt-in level, or included is open as spec SD-005; the v1 default excludes it pending that decision.
+- `write` does not include `administration` or `members`. `write` also excludes `workflows` (spec SD-005): a push touching `.github/workflows/*` fails closed.
 - The profile is the only source of the `permissions` object sent to GitHub; callers cannot name permissions.
 
 ### 4) Entitlement Request (transient)
@@ -75,7 +80,7 @@ Validation rules:
 |-------|------|----------|-------|
 | `identity` | `"app" \| "user"` | Yes | Which credential to issue. |
 | `repo` | `owner/name` | Yes for `app` | Single repository. Ignored for scoping on `user` (the PAT cannot be downscoped) but recorded in the audit record when present. |
-| `access` | `"read" \| "write"` | Yes | Requested level; must not exceed the client's `max_access` (level set pending SD-005). |
+| `access` | `"read" \| "write"` | Yes | Requested level; must not exceed the client's `max_access`. |
 | `refresh` | boolean | No | Evicts the matching cache entry before issuing. Default `false`. |
 | `subject` | string | No | Reserved for the per-spawn ticket seam. Accepted and audited, never used for a decision in v1. |
 
@@ -90,9 +95,9 @@ Validation rules:
 | `token` | string | Yes | Installation token (`app`) or the operator PAT (`user`). |
 | `expires_at` | RFC 3339 string \| null | Yes | `null` only when a `user` token's expiry is not discoverable. |
 | `identity` | string | Yes | Login the token acts as: `<app-slug>[bot]` or the operator login. |
-| `commit_identity` | `{ name, email }` \| null | Yes | `app` only: `<app-slug>[bot]` and `<bot-user-id>+<app-slug>[bot]@users.noreply.github.com`. `null` for `user`. |
-| `access` | `"read" \| "write"` | Yes | Level actually granted. |
-| `repo` | `owner/name` \| null | Yes | Repository the token is scoped to; `null` for `user`. |
+| `commit_identity` | `{ name, email }` \| null | Yes | `app` only. From the GitHub App: `<app-slug>[bot]` and `<bot-user-id>+<app-slug>[bot]@users.noreply.github.com`. While the operator token backs `app` (spec User Story 1 scenario 8): the operator's GitHub profile name, or the login when the name is empty, and the profile's public email, or `<user-id>+<login>@users.noreply.github.com` when there is none, read from GitHub at startup. `null` for `user`. |
+| `access` | `"read" \| "write"` | Yes | Level the policy authorized. It is the token's scope only for a GitHub App token; while the operator token backs `app`, the token carries the PAT's full scope (spec SD-011). |
+| `repo` | `owner/name` \| null | Yes | Repository the policy authorized; the token is restricted to it only when it is a GitHub App token. `null` for `user`. |
 
 ### 6) Provider (in code, configured by env)
 
@@ -145,6 +150,7 @@ Validation rules:
 | `cache` | `"hit" \| "miss" \| "n/a"` | Yes | |
 | `expires_at` | RFC 3339 string \| null | Yes | |
 | `subject` | string \| null | Yes | Echo of the reserved request field. |
+| `session_id` | string \| null | Yes | The steward session whose Steward Session Key authenticated the request; `null` for service clients. |
 
 Validation rules:
 - No field carries a token, a key, a key hash, or a request header.
@@ -157,6 +163,20 @@ Validation rules:
 | `repo` | `owner/name` | Yes | The slice's repository. |
 | `session_id` | string | Yes | Lifetime bound to the session. |
 | `expires_at` | timestamp | Yes | |
+
+### 12) Steward Session Key (`march-tessera-secrets` volume)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `session_id` | string | Yes | The Castra steward session the key belongs to. Unique among live keys. |
+| `key_sha256` | hex string | Yes | Digest only. The plaintext goes once to Castra in the issue response and is never stored by Tessera (spec FR-045). |
+| `issued_at` | timestamp | Yes | |
+
+Validation rules:
+- Only the `castra` client may create or revoke one. Issuing a key for a `session_id` that already has one revokes the old key first (relaunch).
+- Removing or relaunching the session revokes the key. A revoked key is rejected as `unauthorized`.
+- These digests survive Tessera restarts and `march up`, because steward sessions outlive both; `march up` does not rewrite them.
+- A request authenticated by a Steward Session Key is audited with `caller` = `steward` and `session_id` = its session. `subject` still echoes the request field.
 
 ## Relationships
 <!-- audience: builder; mode: reference; length: tables only; diagram: required; examples: recommended; applicability: code-shaped features only -->

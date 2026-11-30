@@ -22,7 +22,7 @@ March's source is organized by product subsystem rather than by generic layers:
 | `src/cli/` | Commander program setup and command dispatch. |
 | `src/bootstrap/` | CLI-installation bootstrap (manifest + deployed base skills) — run as the first-run step of `march init` — plus the `march self update` CLI-version updater. |
 | `src/stack/` | Stack-lifecycle commands (`march up` / `down` / `upgrade`): the shared service list, compose-file locator, command runner, and token resolution. |
-| `src/doctor/` | `march doctor` — the read-only stack-consistency battery (token wiring, session divergence, dispatch health, worktree hygiene, branch-sync lag, tmux server ownership). Talks only to the service HTTP clients + the docker socket; one module per check under `checks/`. |
+| `src/doctor/` | `march doctor` — the read-only stack-consistency battery (token wiring, Tessera wiring, Hatchery readiness, session divergence, dispatch health, worktree hygiene, branch-sync lag, tmux server ownership). Talks only to the service HTTP clients + the docker socket; one module per check under `checks/`. |
 | `src/spawn/` | Spawn execution pipeline: snapshots, image builds, backend entrypoints, and container launch. |
 | `src/hatchery/` | Container/profile policy and the spawn orchestrator (`runHatcherySpawn`). `src/hatchery/service/` is the containerized Fastify service (`march hatchery serve`) plus the thin client `march hatchery spawn` uses. |
 | `src/brood/` | Spawn lifecycle state: worktrees, branches, records, and cleanup ownership. |
@@ -80,10 +80,16 @@ The governed legacy L2 tests are exactly:
 Only those governed files are subject to the Test Layer Migration trigger; a
 file outside this set does not trigger migration under this policy. Their
 starting state is vitest in place: a mocked `node:child_process` boundary and no
-real Docker execution. They are classified `@l2 @deterministic @ci`; the
-matching leading tag blocks are applied in place by the tag-taxonomy feature
-(`specs/2026-05-23-006-tag-taxonomy-and-coverage-lint`). They remain in vitest
-until a material change to a governed file triggers the migration policy.
+real Docker execution. They were first classified `@l2 @deterministic @ci` by
+the tag-taxonomy feature
+(`specs/2026-05-23-006-tag-taxonomy-and-coverage-lint`). They are now tagged
+`@l0 @deterministic @ci`, the scope their content matches: each drives one
+module with the process boundary stubbed, and `npm run test:taxonomy` rejects
+an `@l2` or `@l3` file that mocks `node:child_process`. That retag was a
+tag-block edit, which this policy classes as non-material, so it did not
+trigger a port. They remain governed and in vitest until a material change to
+a governed file triggers the migration policy; the port then produces a
+real-process L2 scenario, not a copy of the mock.
 
 For each PR that edits one of those governed test files, classify the governed
 file diff from the changed test-file hunks only:
@@ -130,10 +136,24 @@ Day-to-day commands:
 - **`npm run test:l0`** — runs the L0 deterministic PR-gate layer: unit and broken-fundamentals coverage tagged `@l0 @deterministic @ci`, excluding quarantine.
 - **`npm run test:l1`** — runs the L1 deterministic PR-gate layer: subsystem coverage tagged `@l1 @deterministic @ci`, excluding quarantine.
 - **`npm run test:l2-cassette`** — runs the L2 cassette-ready deterministic PR-gate layer: cross-subsystem coverage tagged `@l2 @deterministic @ci`, excluding quarantine.
-- **`npm run test:l3-cassette`** — runs the L3 cassette-ready deterministic PR-gate layer: system coverage tagged `@l3 @deterministic @ci`, excluding quarantine.
-- **`npm test`** — runs the full deterministic PR gate by invoking `npm run test:l0`, `npm run test:l1`, `npm run test:l2-cassette`, and `npm run test:l3-cassette` sequentially, stopping at the first failing layer. It is the aggregate gate, not a synonym for one layer.
+- **`npm run test:l3-cassette`** — runs the L3 cassette-ready deterministic PR-gate layer: system coverage tagged `@l3 @deterministic @ci`, excluding quarantine. No test is tagged `@l3` yet, so today it fails with "an empty layer is not a pass". It is out of `npm test` and CI until the first `@l3` test lands (RFC 2026-002 M7); that PR adds it back to both.
+- **`npm test`** — runs the full deterministic PR gate by invoking `npm run test:l0`, `npm run test:l1`, and `npm run test:l2-cassette` sequentially, stopping at the first failing layer. It is the aggregate gate, not a synonym for one layer.
+- **`npm run test:taxonomy`** — checks that every test file has exactly one tag per axis, and that no `@l2` or `@l3` file mocks `node:child_process`. CI runs it in the `l0` job.
 - **`npm run typecheck`** — `tsc --noEmit`.
 - **`npm run lint`** — ESLint over `src/` with the narrow rule set in `eslint.config.mjs`: unawaited promises, `fetch` without a `signal`, blocking child processes outside one-shot CLI paths, disabled TLS verification, and a few always-a-bug core rules. Each rule maps to a defect class reviewers kept finding by hand; none is stylistic. Violations that predate the linter are listed in `eslint-suppressions.json`, so only new ones fail. `npm run lint:prune` shrinks that baseline after you fix one (lint fails on a stale entry until you do). `npm run lint:baseline` rewrites it wholesale and is for rule changes only, never for getting a new violation past the gate.
+
+Every staged run says what it did not run:
+
+- **Files in no layer.** Before running anything, each staged script lists
+  every test file outside `tests/quarantine/` that no layer selects, with the
+  missing tag (a file tagged `@l2` alone, or `@stochastic`, or `@scheduled`),
+  and fails. Quarantine is the only way out of the gate.
+- **Empty layers.** A layer that selects no files fails instead of passing.
+- **Skips.** After the run, each script prints passed, failed and skipped
+  counts and names every file that skipped tests (in CI, also in the job
+  summary). With `MARCH_TEST_FORBID_SKIPPED_FILES=1`, a file that ran no
+  test fails the layer. CI sets it on the Node 22 and 24 legs; on Node 20,
+  files that need `node:sqlite` skip and are listed.
 
 Every layer is free to run and finishes in minutes; CI runs the same staged
 scripts as separate jobs on pull requests and on pushes to `main`. A push to a
@@ -246,6 +266,14 @@ preserved — `--force-recreate` replaces the container but not its named volume
 `otel-lgtm`, `castra`, `hatchery`, `brood`, `herald`, `legate`) to recreate a
 single service. A recreate failure marks that service failed while the rest still
 upgrade.
+
+After recreating, `march upgrade` waits for every recreated service to be
+healthy and ready, the same per-service judgment `march status` makes
+(including Hatchery's and Brood's `/readyz`), up to `--wait-timeout <seconds>`
+(default 120; `0` checks once without waiting). It prints each service as
+ready, ready but degraded, or not ready with its issues, and the build each one
+now reports on `/healthz` (version and commit). It exits non-zero when a
+recreate failed or a service is not ready by the deadline.
 
 `march upgrade` **never builds** and reads no source — it works from a plain
 `npm i -g @balexda/march` and operates on whatever `march-*` images are already
@@ -420,7 +448,7 @@ This repo runs Dependabot on a monthly schedule (plus immediate security advisor
 
 Before publishing a new version:
 
-1. All automated tests pass: `npm test` completes the sequential fail-fast aggregate deterministic PR gate over `npm run test:l0`, `npm run test:l1`, `npm run test:l2-cassette`, and `npm run test:l3-cassette`
+1. All automated tests pass: `npm test` completes the sequential fail-fast aggregate deterministic PR gate over `npm run test:l0`, `npm run test:l1`, and `npm run test:l2-cassette` (`test:l3-cassette` rejoins it with the first `@l3` test)
 2. Agent tests (A1–A5) verified in a Claude Code session
 3. Human tests (H1–H2) verified in an interactive terminal
 4. Trigger the **Release** workflow (`.github/workflows/publish.yml`) with `branch` set to `main` (the default; the tag, version commit and GitHub Release land on whichever branch you name, and step 6 deploys from `main`), both test gate checkboxes checked, and the `bump` input set (`patch`, `minor` or `major`; default `patch`). It creates the version commit, the `v<version>` tag and a **draft** GitHub Release first, then npm publish (opt-in via the `publish_npm` input, default off)

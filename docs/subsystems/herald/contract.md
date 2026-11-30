@@ -64,6 +64,9 @@ durable failure or fences an attempt without an outcome. When the attempt
 matches the current dispatch, the fold stores `integrationFailure`
 and moves the slice to `escalated` with reason `hatchery_dispatch_failed`.
 The failure has a null spawn ID when no spawn was linked or reported.
+`POST /events` validates the outcome with Brood's parser, so its
+`failureReason` is one of Brood's stable reasons, `spawn_failed` included.
+
 A Steward skill reports typed results with `march steward report` (see the
 [Steward contract](../steward/contract.md#march-steward-report)). Herald
 validates each, appends it and folds it onto the slice. Legate acts on the
@@ -97,6 +100,13 @@ with or without an `attemptId`: whoever reports then was launched by the
 dispatch that recovery replaced. The next `slice.dispatched`, a
 `slice.steward.attached` or a `steward.relaunched` clears the mark. The fold ignores such a result on
 replay too.
+
+Recovery only re-dispatches an escalated slice. A `slice.recovery.dispatched`
+that finds the slice no longer escalated, with a job recorded, arrived after the
+`slice.dispatched` it announced, and the fold ignores it (#774): applying it
+would leave `awaitingDispatch` set for good. The Legate also sends each
+profile's transition events one at a time, in the order the loop emits them, so
+Herald sequences them in that order.
 
 `POST /steward-report/published` returns 409, and appends nothing, when the
 pull request's address is not in the profile's repository: the `origin` remote

@@ -88,7 +88,7 @@ configuration variable and, for invalid entries, the row number.
 
 | Route | Behavior |
 | --- | --- |
-| `GET /healthz` | Unauthenticated `200 {"status":"ok"}`, including unconfigured and degraded providers. |
+| `GET /healthz` | Unauthenticated `200 {"status":"ok","build":{…}}`, including unconfigured and degraded providers. `build` is the shared service build stamp (`service: "tessera"`, `version`, `describe`, `commit`, `built_at`, `started_at`; see the Hatchery contract). |
 | `GET /status` | Unauthenticated service/uptime, provider states, soonest expiry and cache entry count. Never credentials or policy. |
 | `POST /v1/github/token` | Authenticated callers with an explicit matching grant can request a token. An App token is scoped to one `owner/name`. |
 | `GET /v1/client` | Authenticated. Returns the caller's own `{ "client": "<id>", "grants": [{ "identity", "access", "repos" }] }`: one entry per granted identity, `access` the grant's maximum, `repos` the lowercased `owner/name` or `owner/*` entries (empty for `user`). Never another client's grants, keys or digests, and it mints nothing. A consumer's readiness uses it to prove its key is accepted and its policy covers what it needs. |

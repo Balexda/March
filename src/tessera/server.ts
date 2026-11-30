@@ -1,3 +1,4 @@
+import { buildInfo } from "../shared/build-info.js";
 import Fastify, { type FastifyBaseLogger, type FastifyInstance } from "fastify";
 import { recordTesseraDenial, recordTesseraIssuance } from "../observability/tessera-service-metrics.js";
 import { emitTesseraSpan } from "../observability/tessera-trace.js";
@@ -74,7 +75,7 @@ export function buildTesseraServer(options: BuildTesseraServerOptions = {}): Fas
     // Messages are fixed by code: even an injected dependency cannot echo secret material.
     void reply.code(safe.status).send({ error: { code: safe.code, message: safe.message } });
   });
-  app.get("/healthz", async () => ({ status: "ok" }));
+  app.get("/healthz", async () => ({ status: "ok", build: buildInfo("tessera") }));
   app.get("/status", monitorProviderHealth(app, registry, startedAt));
   // The caller's own identity and grants, so a consumer's readiness can verify its
   // key is accepted and its policy covers what it needs without minting a token.

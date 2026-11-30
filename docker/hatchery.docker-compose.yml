@@ -17,7 +17,7 @@
 # first and pass the SAME CASTRA_API_TOKEN to both services.
 #
 # HOST-SPECIFIC CONFIG (override via env or a .env file next to this compose):
-#   MARCH_HOST_HOME   host HOME, bind-mounted at the IDENTICAL path so repos,
+#   MARCH_HOST_HOME   host HOME (default: $HOME), bind-mounted at the IDENTICAL path so repos,
 #                     worktrees, ~/.codex and ~/.march resolve to the same
 #                     absolute paths inside the container (required — git apply
 #                     and the build context target the worktree path Castra
@@ -73,9 +73,9 @@ services:
       - MARCH_HATCHERY_PARK_FAILED=${MARCH_HATCHERY_PARK_FAILED:-1}
       # os.homedir() resolves from HOME -> spawn records/artifacts land on the
       # mounted host HOME at the identical path.
-      - HOME=${MARCH_HOST_HOME:-/home/jmbattista}
+      - HOME=${MARCH_HOST_HOME:-${HOME}}
       - PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-      - CODEX_HOME=${MARCH_HOST_HOME:-/home/jmbattista}/.codex
+      - CODEX_HOME=${MARCH_HOST_HOME:-${HOME}}/.codex
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       # Hatchery REQUIRES Tessera for GitHub app/read issuance (#628: base
       # pinning needs it, so no spawn can start without it). `march tessera
@@ -83,7 +83,7 @@ services:
       # Tessera is reachable and its github-app provider is ok. No ambient
       # GH_TOKEN/GITHUB_TOKEN is forwarded and there is no token fallback.
       - MARCH_TESSERA_URL=${MARCH_TESSERA_URL:-http://tessera:${MARCH_TESSERA_PORT:-9477}}
-      - MARCH_TESSERA_CLIENT_KEY_FILE=${MARCH_TESSERA_HATCHERY_CLIENT_KEY_FILE:-${MARCH_HOST_HOME:-/home/jmbattista}/.march/tessera/keys/hatchery.key}
+      - MARCH_TESSERA_CLIENT_KEY_FILE=${MARCH_TESSERA_HATCHERY_CLIENT_KEY_FILE:-${MARCH_HOST_HOME:-${HOME}}/.march/tessera/keys/hatchery.key}
       # Castra — the interactive-sessions host the Hatchery drives over HTTP.
       - CASTRA_URL=${CASTRA_URL:-http://castra:${CASTRA_PORT:-9264}}
       # Required — must match the token Castra was started with.
@@ -94,7 +94,7 @@ services:
       # Whole HOME at the identical path: repos, worktrees (created by Castra),
       # ~/.codex, ~/.march. git apply + the spawn build context operate on the
       # worktree path Castra returns, so it must resolve identically here.
-      - ${MARCH_HOST_HOME:-/home/jmbattista}:${MARCH_HOST_HOME:-/home/jmbattista}
+      - ${MARCH_HOST_HOME:-${HOME}}:${MARCH_HOST_HOME:-${HOME}}
       # Durable service log file (also shipped to otel-lgtm via OTLP logs).
       - march-hatchery-logs:/march/logs
     healthcheck:
