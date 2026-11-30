@@ -544,7 +544,8 @@ describe.skipIf(!sqliteAvailable)("herald routes", () => {
         const { post, store } = await appWithAttempt("attempt-1");
         expect((await post("/steward-report/review", { profile: "march", sliceId: "s1", verdict: "passed", attemptId: "attempt-1" })).statusCode).toBe(201);
         // Recovery replaces the dispatch. Its new attempt is not recorded yet,
-        // so the old Steward's id still matches the slice's.
+        // so the old Steward's id still matches the slice's. Recovery follows an escalation.
+        store.append({ type: "slice.escalated", source: "legate", profile: "march", sliceId: "s1", reason: "hatchery_dispatch_failed" } as any);
         store.append({ type: "slice.recovery.dispatched", source: "legate", profile: "march", sliceId: "s1" } as any);
         expect(store.projectionFor("march").slices.s1.stewardReview).toBeUndefined();
         const before = store.lastSeq();
@@ -665,7 +666,10 @@ describe.skipIf(!sqliteAvailable)("herald routes", () => {
       // A recovery replaces the dispatch while the lookup is pending.
       let during: (() => void) | undefined;
       const { post, store } = await appWithSlice(async () => { during?.(); return "acme/widgets"; });
-      during = () => store.append({ type: "slice.recovery.dispatched", source: "legate", profile: "march", sliceId: "s1" } as any);
+      during = () => {
+        store.append({ type: "slice.escalated", source: "legate", profile: "march", sliceId: "s1", reason: "hatchery_dispatch_failed" } as any);
+        store.append({ type: "slice.recovery.dispatched", source: "legate", profile: "march", sliceId: "s1" } as any);
+      };
       const res = await post("/steward-report/published", published);
       expect(res.statusCode).toBe(409);
       expect(res.json().error).toContain("This Steward's dispatch was superseded");

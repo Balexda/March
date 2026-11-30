@@ -664,6 +664,12 @@ function sliceOf(state: SystemState, sliceId: string): SliceState {
  * not comparable, so they are never superseded. Herald's report routes refuse
  * such a result; the fold ignores one that reaches the log another way.
  */
+/** True when a `slice.recovery.dispatched` for `sliceId` arrives after the dispatch it announced (#774). */
+function lateRecoveryTwin(state: SystemState, sliceId: string): boolean {
+  const slice = Object.hasOwn(state.slices, sliceId) ? state.slices[sliceId] : undefined;
+  return Boolean(slice && !slice.archived && slice.stage !== undefined && slice.stage !== "escalated" && slice.jobId !== undefined);
+}
+
 export function stewardAttemptSuperseded(
   slice: Pick<SliceState, "attemptId" | "awaitingDispatch">,
   attemptId: string | undefined,
@@ -832,6 +838,13 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       break;
     case "slice.dispatched":
     case "slice.recovery.dispatched": {
+      // Recovery only re-dispatches an escalated slice, and its
+      // `slice.recovery.dispatched` is sent before the job-bearing
+      // `slice.dispatched`. One that finds the slice no longer escalated with a
+      // job recorded is that dispatch's late twin, sequenced after it (#774):
+      // applying it would set `awaitingDispatch` for good, so every Steward
+      // result is refused, and would drop the attempt's verdict. Skip it.
+      if (event.type === "slice.recovery.dispatched" && lateRecoveryTwin(state, event.sliceId)) break;
       const slice = sliceOf(state, event.sliceId);
       // A fresh slice.dispatched carries the Hatchery job id and *is* the slice
       // entering hatchery-pending, so record the stage (and clear any prior
