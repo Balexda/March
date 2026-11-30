@@ -114,7 +114,7 @@ vi.mock("../spawn/container-launch.js", () => {
 
 import { runHatcherySpawn } from "./spawn-handoff.js";
 import { removeSpawnContainer } from "../spawn/container-launch.js";
-import { removeSpawnImage } from "../spawn/snapshot-build.js";
+import { BuildError, buildSpawnImage, removeSpawnImage } from "../spawn/snapshot-build.js";
 
 const backend: SpawnBackend = {
   name: "codex",
@@ -787,6 +787,18 @@ it("fails before extraction when the Brood lookup cannot be confirmed", async ()
   expect(brood.lifecycle).not.toHaveBeenCalled();
   expect(brood.write).not.toHaveBeenCalled();
   expect(sendPrompt).not.toHaveBeenCalled();
+});
+
+it("reports the recorded persistence outcome's class, not the docker_error it replaced, when Brood cannot record the failure", async () => {
+  const brood = integrationFixture();
+  // A Docker build failure carries its own class (docker_error), so this
+  // fails if that class survives onto the persistence outcome.
+  vi.mocked(buildSpawnImage).mockImplementationOnce(() => { throw new BuildError("daemon down"); });
+  brood.write.mockRejectedValue(new Error("unavailable"));
+  brood.read.mockRejectedValue(new Error("unavailable"));
+  const failure = await runTracked(brood.request).catch((error: unknown) => error);
+  expect(failure).toMatchObject({ outcome: { failureReason: "persistence" } });
+  expect(jobFailure(failure)).toMatchObject({ class: "persistence", reason: "persistence" });
 });
 
 it("returns a typed persistence failure with the applied patch if Brood is unavailable", async () => {
