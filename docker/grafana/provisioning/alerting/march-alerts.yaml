@@ -649,3 +649,41 @@ groups:
           - refId: C
             datasourceUid: __expr__
             model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }] }
+
+      # Canary spawn stale: no canary has passed for twice its interval. The
+      # canary runs the worker half of a real spawn (image, container, agent,
+      # capture, classification, patch) on a throwaway repository, so a stale
+      # one means a worker may not run at all (an expired agent login, a broken
+      # spawn image) even while every presence check is green. A Hatchery that
+      # has never seen one pass counts from its start. Off with the timer
+      # (MARCH_HATCHERY_CANARY_INTERVAL_SECONDS=0).
+      - uid: march-hatchery-canary-stale
+        title: Canary spawn stale (no pass in 2x the canary interval)
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: OK
+        labels: { severity: warning, team: march }
+        annotations:
+          summary: >-
+            No Hatchery canary spawn has passed for twice its interval. Run
+            `march hatchery canary` to see the failure class, and
+            `march doctor` for the fix.
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              editorMode: code
+              expr: >-
+                (
+                  max by (backend) (time() - march_hatchery_canary_last_success_timestamp_seconds)
+                  or on() (max(march_hatchery_uptime_seconds) and on() absent(march_hatchery_canary_last_success_timestamp_seconds))
+                )
+                > bool on() group_left() (2 * max(march_hatchery_canary_interval_seconds))
+                and on() (max(march_hatchery_canary_interval_seconds) > 0)
+          - refId: C
+            datasourceUid: __expr__
+            model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }] }
