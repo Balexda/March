@@ -81,8 +81,8 @@
 
   _Acceptance criteria_
 
-  - Each new or relaunched steward session holds its own key in its process environment only. No steward key exists in a file under the shared HOME, in the tmux server's global environment, or in any service container. Relaunching or removing a session makes its old key fail as `unauthorized` (AS 5.8).
-  - Only `castra` can issue or revoke, and `castra` itself is denied every token request. Requests made with a session key are audited as `steward` with the session id as `subject`. Key digests survive a Tessera restart and `march up`, so running stewards keep working.
+  - Each new or relaunched steward session holds its own key in its process environment only. No steward key exists in a file under the shared HOME or in the tmux server's global environment. Castra receives each key only in the issue response, passes it to the session and keeps no copy; no other service container ever holds one. Relaunching or removing a session makes its old key fail as `unauthorized` (AS 5.8).
+  - Only `castra` can issue or revoke, and `castra` itself is denied every token request. Requests made with a session key are audited as `steward` with the session in `session_id`, separate from `subject`. Key digests survive a Tessera restart and `march up`, so running stewards keep working.
   - If Tessera cannot issue a key, the steward launch fails with a one-line reason and no session starts. `march tessera provision` no longer writes a steward key, and existing installs remove it. Update the Tessera and Castra subsystem contracts.
 
 - [ ] **Escalate a rejected workflow-file push**
@@ -103,7 +103,6 @@ Follow March's [vision](../../docs/vision.md) and [operating philosophy](../../d
 
 | ID | Title | Source Category | Impact | Confidence | Origin |
 |----|-------|-----------------|--------|------------|--------|
-No open items.
 
 ### Resolved
 

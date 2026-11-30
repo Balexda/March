@@ -68,7 +68,6 @@ Both slices follow [March's vision](../../docs/vision.md) and [operating philoso
 
 | ID | Title | Source Category | Impact | Confidence | Origin |
 |----|-------|-----------------|--------|------------|--------|
-No open items.
 
 ### Resolved
 

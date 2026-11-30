@@ -150,6 +150,7 @@ Validation rules:
 | `cache` | `"hit" \| "miss" \| "n/a"` | Yes | |
 | `expires_at` | RFC 3339 string \| null | Yes | |
 | `subject` | string \| null | Yes | Echo of the reserved request field. |
+| `session_id` | string \| null | Yes | The steward session whose Steward Session Key authenticated the request; `null` for service clients. |
 
 Validation rules:
 - No field carries a token, a key, a key hash, or a request header.
@@ -175,7 +176,7 @@ Validation rules:
 - Only the `castra` client may create or revoke one. Issuing a key for a `session_id` that already has one revokes the old key first (relaunch).
 - Removing or relaunching the session revokes the key. A revoked key is rejected as `unauthorized`.
 - These digests survive Tessera restarts and `march up`, because steward sessions outlive both; `march up` does not rewrite them.
-- A request authenticated by a Steward Session Key is audited with `caller` = `steward` and `subject` = its `session_id`.
+- A request authenticated by a Steward Session Key is audited with `caller` = `steward` and `session_id` = its session. `subject` still echoes the request field.
 
 ## Relationships
 <!-- audience: builder; mode: reference; length: tables only; diagram: required; examples: recommended; applicability: code-shaped features only -->
