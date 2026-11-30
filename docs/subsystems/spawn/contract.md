@@ -128,8 +128,8 @@ Steward-specific public interface details.
 - Output extraction in Hatchery runs for a validated `patch_produced` after
   the container stops and agent CLI failure checks pass.
 - Raw backend output is untrusted until validated. The accepted handoff payload
-  is the decoded patch emitted by the deterministic sentinel path and checked
-  for non-empty git-diff shape and safe repository-relative paths.
+  is the exact UTF-8 git diff read from the stopped container, checked against
+  the declared byte length and SHA-256 and validated for safe paths and links.
 - Backend JSON envelope parsing is selected from the recorded backend name,
   never by probing output contents. Parser output is a candidate only until the
   later validation boundary accepts or rejects it.
@@ -145,7 +145,10 @@ Steward-specific public interface details.
   boolean `stoppedBySignal`, the container-local `scaffoldBaseCommit` and
   `scaffoldHeadCommit`, and an optional string `diagnostic`. Only
   `patch_produced` carries `patch` with the `byteLength` and `sha256` of the
-  diff encoded in the stdout marker. Every field is untrusted.
+  diff written to `patch.diff` before publication. Every field is untrusted.
+  Other outcomes leave no patch. Hatchery copies only regular files, without
+  following links, before removal or parking. The patch copy is capped at
+  16 MiB and 15 seconds. Stdout carries the transcript and agent CLI events.
 - Container exit status remains evidence for Hatchery, and legacy dispatch
   echoes stdout and uses the exit status as before. The scaffold exits 0
   after a patch, 3 for a clean tree with the same commit, and 4 for changes it
@@ -175,11 +178,11 @@ Steward-specific public interface details.
 | Container launch failure | Launch fails with a bounded diagnostic, any partially created container is removed best-effort, lifecycle evidence is retained, and no output extraction or handoff occurs. |
 | Undeclared bind mount in launch argv | Launch is rejected before Docker creates the spawn container and flows through the normal launch rollback path. The SpawnRecord is marked failed with the validator diagnostic when the dispatch path has already created one; snapshot image, manager session, worktree, and branch cleanup are attempted in reverse order, except under the `MARCH_HATCHERY_PARK_FAILED` parking mode, which keeps the snapshot image and renames the worktree and branch aside for forensics instead. The diagnostic names the offending mount flag, explains that only backend-declared credential mounts are permitted, and lists the selected backend's declared mounts or reports none. Non-bind `--mount` types (named volumes and any other non-bind type) are rejected unconditionally. Only the Docker flag section is inspected — scanning stops at the image token. |
 | Backend runtime failure | Legacy dispatch uses the nonzero status. Hatchery uses recognized agent CLI failures followed by the stopped worker result. |
-| Worker result unavailable | Hatchery distinguishes absence, malformed JSON or schema, unsupported version, oversized payload, non-regular file, inconsistent fields, and runtime copy failure. Only a validated `patch_produced` reaches the existing marker extractor. |
+| Worker result unavailable | Hatchery distinguishes absence, malformed JSON or schema, unsupported version, oversized payload, non-regular file, inconsistent fields, and runtime copy failure. Only a validated `patch_produced` is eligible for patch retrieval. |
 | Timeout | The wait is bounded, the container is force-removed best-effort, the spawn is marked failed or surfaced as a launch/runtime diagnostic, and execution does not hang. |
 | Output capture failure | Failure to read terminal logs is reported as an output diagnostic; extraction and handoff do not proceed. |
 | Output parser failure | Unsupported backend names, malformed backend JSON, absent patch fields, or ambiguous candidate patch fields are reported with bounded diagnostics and do not produce a validated patch or handoff. |
-| Validation failure | Missing sentinel output, malformed base64, decoded content without a git-diff header, unsafe paths, failed extraction, unsafe output, or no-op output all produce diagnostics and a no-handoff outcome. |
+| Validation failure | Missing, empty, non-regular, oversized, mismatched, or non-UTF-8 patch files, and invalid, unsafe, or no-op diffs all produce diagnostics and a no-handoff outcome. |
 | Handoff failure | A validated patch that cannot be applied or sent to the manager boundary records the failure stage, preserves artifacts for diagnosis, attempts rollback cleanup, and does not claim successful handoff. |
 | Cleanup failure | Dispatch rollback uses best-effort container removal so it preserves the original dispatch failure. Cleanup diagnostics remain observable through lifecycle evidence, logs, records, or rollback warnings and do not mask the original terminal success or failure. |
 

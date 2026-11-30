@@ -103,9 +103,6 @@ vi.mock("../spawn/snapshot-build.js", () => {
 // A new-file patch for `f`, which already exists in the base — conflicts.
 const CONFLICTING_PATCH =
   "diff --git a/f b/f\nnew file mode 100644\nindex 0000000..deadbee\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+totally different content\n";
-// The worker now emits the patch on the deterministic sentinel line (base64),
-// not as raw `agent_message` text — mirror that so extraction yields the patch.
-
 vi.mock("../spawn/container-launch.js", () => {
   class LaunchError extends Error {}
   return {
@@ -115,8 +112,9 @@ vi.mock("../spawn/container-launch.js", () => {
     copyOtelEmitterToContainer: vi.fn(),
     startSpawnContainer: vi.fn(),
     waitForSpawnContainer: vi.fn(() => ({ exitCode: 0 })),
-    readSpawnWorkerResult: vi.fn(async () => recordedPatchResult()),
-    readSpawnContainerLogs: vi.fn(() => "__MARCH_PATCH_B64__:" + Buffer.from(workerPatch.value).toString("base64")),
+    readSpawnWorkerResult: vi.fn(async () => recordedPatchResult(workerPatch.value)),
+    readSpawnWorkerPatch: vi.fn(async () => ({ kind: "entry", type: 48, bytes: Buffer.from(workerPatch.value) })),
+    readSpawnContainerLogs: vi.fn(() => ""),
     removeSpawnContainer: vi.fn(),
   };
 });

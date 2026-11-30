@@ -14,19 +14,14 @@ import {
   buildSpawnCommitPrompt,
   createHatcherySpawnArtifacts,
   evaluateStewardHandoffEligibility,
-  extractPatchFromSpawnOutput,
+  validatePatchText,
   hatcherySpawnLogDir,
   managerBranchName,
   validateHatcherySpawnBackend,
 } from "./spawn-handoff.js";
 import type { DispatchTrace } from "../observability/spawn-trace.js";
 import type { ExtractionResult } from "../brood/spawn-record.js";
-import { claudeCodeBackend, codexBackend, PATCH_SENTINEL } from "../spawn/backends.js";
-
-/** Encode a patch the way the in-container wrapper does: one sentinel line. */
-function sentinelLine(patch: string): string {
-  return `${PATCH_SENTINEL}:${Buffer.from(patch, "utf-8").toString("base64")}`;
-}
+import { claudeCodeBackend, codexBackend } from "../spawn/backends.js";
 
 // The launched-session race guard + worktree-dir derivation now live in the
 // Castra adapter (src/castra/adapter.ts) — the Hatchery drives launches through
@@ -70,74 +65,21 @@ describe("spawn-handoff", () => {
     expect(prompt).not.toContain("git apply");
   });
 
-  it("decodes the base64 patch from the wrapper's sentinel line", () => {
-    const fullPatch =
-      "diff --git a/README.md b/README.md\n" +
-      "--- a/README.md\n" +
-      "+++ b/README.md\n" +
-      "@@ -1 +1 @@\n" +
-      "-old\n" +
-      "+new\n";
-    const output = [
-      '{"type":"turn.started"}',
-      '{"type":"item.completed","item":{"type":"agent_message","text":"Committed the change."}}',
-      sentinelLine(fullPatch),
-    ].join("\n");
-    expect(extractPatchFromSpawnOutput(output)).toBe(fullPatch);
-  });
-
-  it("reads the LAST sentinel line when more than one is present", () => {
-    const stale = "diff --git a/old b/old\n--- a/old\n+++ b/old\n";
-    const fresh = "diff --git a/new b/new\n--- a/new\n+++ b/new\n";
-    const output = [sentinelLine(stale), "noise", sentinelLine(fresh)].join("\n");
-    expect(extractPatchFromSpawnOutput(output)).toBe(fresh);
-  });
-
-  it("preserves a trailing whitespace-only context line through base64 decode", () => {
-    // A hunk header like `@@ -1,3 +1,3 @@` requires 3 lines on each side; if the
-    // final line is a blank context line (just " \n"), dropping it makes git
-    // apply reject the patch as corrupt. base64 round-trips bytes exactly.
-    const fullPatch =
-      "diff --git a/file.md b/file.md\n" +
-      "--- a/file.md\n" +
-      "+++ b/file.md\n" +
-      "@@ -1,3 +1,3 @@\n" +
-      "-old line\n" +
-      "+new line\n" +
-      " \n";
-    expect(extractPatchFromSpawnOutput(sentinelLine(fullPatch))).toBe(fullPatch);
-  });
-
-  it("throws a clear error when no sentinel line is present", () => {
-    expect(() =>
-      extractPatchFromSpawnOutput(
-        '{"type":"agent_message","text":"I made some changes."}\n',
-      ),
-    ).toThrow(/no committed patch/);
-    expect(() => extractPatchFromSpawnOutput("")).toThrow(PATCH_SENTINEL);
-  });
-
-  it("rejects a decoded payload that is not a git diff", () => {
-    expect(() =>
-      extractPatchFromSpawnOutput(sentinelLine("not actually a diff\n")),
-    ).toThrow(/did not decode to a git diff/);
-  });
-
   it("rejects a patch that touches an absolute or parent-escaping path", () => {
     const absolute =
       "diff --git a/etc/passwd b//etc/passwd\n--- a/etc/passwd\n+++ b//etc/passwd\n";
-    expect(() => extractPatchFromSpawnOutput(sentinelLine(absolute))).toThrow(
+    expect(() => validatePatchText(absolute, makeTmpDir())).toThrow(
       /unsafe path/,
     );
     const escape =
       "diff --git a/../outside b/../outside\n--- a/../outside\n+++ b/../outside\n";
-    expect(() => extractPatchFromSpawnOutput(sentinelLine(escape))).toThrow(
+    expect(() => validatePatchText(escape, makeTmpDir())).toThrow(
       /unsafe path/,
     );
     // Git's quoted header form must not slip past the safety check (#735 review).
     const quotedEscape =
       'diff --git "a/../caf\\303\\251" "b/../caf\\303\\251"\n--- "a/../caf\\303\\251"\n+++ "b/../caf\\303\\251"\n';
-    expect(() => extractPatchFromSpawnOutput(sentinelLine(quotedEscape))).toThrow(
+    expect(() => validatePatchText(quotedEscape, makeTmpDir())).toThrow(
       /unsafe path/,
     );
   });

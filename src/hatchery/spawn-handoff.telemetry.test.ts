@@ -84,6 +84,7 @@ vi.mock("../spawn/snapshot-build.js", () => {
 });
 
 vi.mock("../spawn/container-launch.js", () => {
+  const patchText = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n";
   class LaunchError extends Error {}
   return {
     LaunchError,
@@ -92,16 +93,9 @@ vi.mock("../spawn/container-launch.js", () => {
     copyOtelEmitterToContainer: vi.fn(),
     startSpawnContainer: vi.fn(),
     waitForSpawnContainer: vi.fn(() => ({ exitCode: 0 })),
-    // A valid unified diff on the deterministic sentinel line so patch
-    // extraction succeeds and we reach git apply.
-    readSpawnWorkerResult: vi.fn(async () => recordedPatchResult()),
-    readSpawnContainerLogs: vi.fn(
-      () =>
-        `__MARCH_PATCH_B64__:${Buffer.from(
-          "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n",
-          "utf-8",
-        ).toString("base64")}`,
-    ),
+    readSpawnWorkerResult: vi.fn(async () => recordedPatchResult(patchText)),
+    readSpawnWorkerPatch: vi.fn(async () => ({ kind: "entry", type: 48, bytes: Buffer.from(patchText) })),
+    readSpawnContainerLogs: vi.fn(() => ""),
     removeSpawnContainer: vi.fn(),
   };
 });

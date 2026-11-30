@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { parseWorkerResult } from "../spawn/worker-result.js";
 
 // Worker results recorded from the real scaffold, not written by hand.
@@ -28,8 +29,14 @@ const NO_CHANGES =
   '"scaffoldBaseCommit":"f0d8cf77524a3126b64460e46c1d137d2a9c0b06",' +
   '"scaffoldHeadCommit":"f0d8cf77524a3126b64460e46c1d137d2a9c0b06"}';
 
-export function recordedPatchResult() {
-  return parseWorkerResult(Buffer.from(PATCH_PRODUCED));
+export function recordedPatchResult(patchText: string) {
+  const recorded = parseWorkerResult(Buffer.from(PATCH_PRODUCED));
+  if (recorded.status !== "retrieved") return recorded;
+  const patch = {
+    byteLength: Buffer.byteLength(patchText),
+    sha256: createHash("sha256").update(patchText).digest("hex"),
+  };
+  return { ...recorded, result: { ...recorded.result, patch } };
 }
 
 export function recordedNoChangesResult() {

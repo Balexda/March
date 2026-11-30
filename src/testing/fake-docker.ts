@@ -45,9 +45,9 @@ export interface FakeDockerInput {
   readonly afterStop?: string;
 }
 
-/** The scaffold needs `setsid`, `git`, and `base64`; skip where one is missing. */
+/** The scaffold needs `setsid`, `git`, and `sha256sum`; skip where one is missing. */
 export const canRunSpawnScaffold =
-  spawnSync("sh", ["-c", "command -v setsid && command -v git && command -v base64"]).status === 0;
+  spawnSync("sh", ["-c", "command -v setsid && command -v git && command -v sha256sum"]).status === 0;
 
 function fakeDockerScript(root: string, afterStop = ""): string {
   return `#!/bin/sh

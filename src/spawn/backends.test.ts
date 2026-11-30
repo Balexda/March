@@ -125,9 +125,8 @@ describe("spawn backends", () => {
       // Capture a base commit before the agent runs, diff base..HEAD after.
       expect(script).toContain("__march_base=$(git rev-parse HEAD)");
       expect(script).toContain('git diff "$__march_base".."$__march_head"');
-      // Emit the patch on the sentinel line, base64-encoded.
-      expect(script).toContain("__MARCH_PATCH_B64__");
-      expect(script).toContain("base64");
+      expect(script).toContain("patch.diff");
+      expect(script).not.toContain("__MARCH_PATCH_B64__");
       // A clean no-op fails clearly, on stdout (the stream Hatchery reads
       // back), never on stderr; a forgotten commit is captured.
       expect(script).toContain(`printf '\\n%s\\n' '${NO_COMMIT_LINE}'`);

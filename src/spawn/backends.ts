@@ -2,23 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { NO_COMMIT_LINE } from "../hatchery/launch-failure.js";
-import { WORKER_RESULT_DIR } from "./worker-result.js";
+import { WORKER_PATCH_NAME, WORKER_RESULT_DIR } from "./worker-result.js";
 
 /**
  * In-container working directory declared by the generated spawn Dockerfile.
  * Backend entrypoints use this rather than relying on the image default.
  */
 export const CONTAINER_WORKDIR = "/march/workspace";
-
-/**
- * Sentinel prefix the deterministic spawn wrapper prints on a single stdout
- * line, followed by the base64-encoded `git diff <base>..HEAD`. Printed last
- * (after the agent exits) so it is contiguous and immune to any diff content —
- * no marker collision. `extractPatchFromSpawnOutput` decodes this instead of
- * scraping the agent's free-text message (which truncated on large patches and
- * produced the "corrupt patch" failure this scaffold removes).
- */
-export const PATCH_SENTINEL = "__MARCH_PATCH_B64__";
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
@@ -40,11 +30,7 @@ function shellQuote(value: string): string {
  *      (a real no-op): print the `NO_COMMIT_LINE` on stdout and exit 3. If
  *      that capture commit failed and the changes are still there, exit 4
  *      without the line: the worker failed, it did not decline.
- *   5. print `__MARCH_PATCH_B64__:<base64 of git diff base..HEAD>` last.
- *
- * Both outcomes (4's no-op line, 5's sentinel) are reported on STDOUT, each on
- * its own line. Stdout is the only stream Hatchery reads back from the
- * container; stderr is for a person running `docker logs`.
+ *   5. write the diff beside the worker result, then publish the result.
  *
  * `.gitignore` ships as a tracked file, so `git add -A` already excludes
  * `node_modules/`, `dist/`, etc. Both backends compose through this so the
@@ -128,17 +114,11 @@ function composeGitScaffoldedEntrypoint(
     `  __march_write_result uncommitted_changes`,
     `  exit 4`,
     `fi`,
-    `__march_diff="$__march_result/.diff.tmp"`,
+    `__march_diff="$__march_result/${WORKER_PATCH_NAME}"`,
     `git diff "$__march_base".."$__march_head" > "$__march_diff" || exit 1`,
     `__march_bytes=$(wc -c < "$__march_diff") || exit 1`,
     `__march_hash=$(sha256sum < "$__march_diff") || exit 1`,
-    `__march_patch=$(base64 -w0 < "$__march_diff") || exit 1`,
-    `rm -- "$__march_diff" || exit 1`,
     `__march_patch_metadata=$(printf ',"patch":{"byteLength":%s,"sha256":"%s"}' "$__march_bytes" "\${__march_hash%% *}")`,
-    `# Lead with a newline so the sentinel always starts its own line even when`,
-    `# the agent's final stdout did not end in one (otherwise the '^...' anchor`,
-    `# in extractPatchFromSpawnOutput would miss it).`,
-    `printf '\\n%s:%s\\n' '${PATCH_SENTINEL}' "$__march_patch"`,
     `__march_write_result patch_produced "$__march_patch_metadata"`,
   ].join("\n");
   return ["sh", "-c", script];

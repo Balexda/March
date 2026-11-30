@@ -16,7 +16,7 @@
 
 ### Tasks
 
-- [ ] **Write the worker diff beside the result**
+- [x] **Write the worker diff beside the result**
 
   Update the scaffold in `src/spawn/backends.ts` for AS 2.1 and AS 2.5.
 
@@ -25,7 +25,7 @@
   - Clear the handoff location after the agent ends. For a patch-producing outcome, write the exact diff to the contracted file and derive size and digest from those bytes before publishing the result last. Other outcomes leave no patch.
   - Remove the scaffold's encoded patch marker. Preserve container exit semantics, the telemetry-wrapped entrypoint, and legacy dispatch's transcript echo and exit status.
 
-- [ ] **Validate and apply the stopped-container patch**
+- [x] **Validate and apply the stopped-container patch**
 
   Extend retrieval in `src/spawn/container-launch.ts` and extraction in `src/hatchery/spawn-handoff.ts`. Cover AS 2.1–AS 2.6 through the real scaffold and retrieval on the stand-in and disposable real runtimes.
 
@@ -36,7 +36,7 @@
   - Preserve FR-007 precedence, token-usage detection, and result consistency checks. Only an eligible patch-producing outcome reaches extraction. Transcript markers have no effect.
   - Preserve Feature 5 record shapes and report rejected patches on errored spans with class, retry, stage, outcome, and bounded reason. Align the Spawn and Hatchery contracts and the Feature 4 and 5 handoff descriptions.
 
-- [ ] **Carry the full patch bound through Brood**
+- [x] **Carry the full patch bound through Brood**
 
   Update Brood's shared extraction validation and registration and update routes for AS 2.7.
 

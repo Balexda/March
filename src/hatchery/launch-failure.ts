@@ -1,4 +1,4 @@
-import { RESULT_FAILURE_REASONS } from "../spawn/worker-result.js";
+import { PATCH_FAILURE_REASONS, RESULT_FAILURE_REASONS } from "../spawn/worker-result.js";
 
 /**
  * Structured launch-failure classes for a failed Hatchery spawn (launch-failure
@@ -157,6 +157,7 @@ const TESSERA_AUTH = new Set([
  */
 export function classForReason(reason: string): LaunchFailureClass {
   if (Object.values<string>(RESULT_FAILURE_REASONS).includes(reason)) return "result_missing";
+  if (reason === "patch_extraction_failed" || (PATCH_FAILURE_REASONS as readonly string[]).includes(reason)) return "extraction_rejected";
   if (CLASS_SET.has(reason)) return reason as LaunchFailureClass;
   // The handoff is one Castra send, so a failed handoff is a Castra failure.
   if (reason === "handoff_failed") return "castra_error";

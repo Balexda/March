@@ -85,6 +85,8 @@ container reflects whether its registry status is `running`.
 with the `SessionRecord` or 404 with `{ error: string }` for an unknown ID.
 
 `PATCH /sessions/:id` takes the session ID and an optional JSON object.
+Both `POST /sessions` and `PATCH /sessions/:id` allow a 100 MiB request body
+to accommodate up to 96 MiB of escaped patch text plus 4 MiB of surrounding JSON.
 Only supplied allowlisted fields are applied. Those fields are `status`,
 `containerId`, `imageId`, `exitCode`, `failureReason`, `agentDeckSessionId`,
 `worktreePath`, `branch`, `profile`, `group`, `extractionResult`,
@@ -106,7 +108,7 @@ sessions. A known spawn returns 200 with `{ spawnId, status, prReady }`.
 An `ExtractionResult` has string `spawnId` and `extractedAt`, `backend` of
 `claude-code` or `codex`, a completed `status`, and optional string
 `diagnostic`. Failure carries a string `failureReason`. Success carries a
-`patch` object with `spawnId`, `backend`, string `patchText` (at most 1 MiB
+`patch` object with `spawnId`, `backend`, string `patchText` (at most 16 MiB
 in UTF-8), string array `touchedPaths`, and a string `sha256`.
 
 The `sha256` value is supplied by the caller. Registration and update check
