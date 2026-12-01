@@ -46,7 +46,7 @@ As an operator, I want Herald to recover each PR's review rounds after a gap in 
 
 | ID | Title | Depends On | Artifact |
 |----|-------|------------|----------|
-| US1 | Recover Review Rounds From PR History | — | — |
+| US1 | Recover Review Rounds From PR History | — | specs/2026-11-30-021-replayable-pr-review-rounds/01-recover-review-rounds-from-pr-history.tasks.md |
 
 ## Requirements
 <!-- audience: builder+ai-input; mode: reference; length: tables only; diagram: optional; examples: recommended -->
