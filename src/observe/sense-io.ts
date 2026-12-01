@@ -1,3 +1,4 @@
+import { isReviewSubmissionTime, type ReviewHistoryEntry } from "../herald/review-rounds.js";
 import { hasMarchReplyMarker } from "./march-bot.js";
 import { createGitHubRead, type GitHubReadClient } from "./github-read.js";
 import { TesseraClientError } from "../tessera/client.js";
@@ -271,23 +272,43 @@ export interface ReviewObservation {
 function observeReviews(
   nodes: readonly any[],
   marchLogins: ReadonlySet<string>,
-): { observations: ReviewObservation[]; complete: boolean } {
+): { observations: ReviewObservation[]; complete: boolean; history?: ReviewHistoryEntry[] } {
   const latest = new Map<string, ReviewObservation>();
   let complete = true;
+  const history: ReviewHistoryEntry[] = [];
+  let historyComplete = true;
   for (const node of nodes) {
     const author = node?.author;
     const state = node?.state;
     const login = typeof author?.login === "string" ? normalizeBotLogin(author.login) : "";
+    const decisive = state === "APPROVED" || state === "CHANGES_REQUESTED" || state === "DISMISSED";
     if (!login || typeof node.submittedAt !== "string" || !node.submittedAt) {
       // A blocker whose author or time is unknown can be neither attributed nor
       // superseded, so it leaves the evidence incomplete rather than vanishing.
       // An unattributable approval is simply not counted.
       if (state === "CHANGES_REQUESTED") complete = false;
+      if (decisive && !marchLogins.has(login)) historyComplete = false;
       continue;
     }
     if (marchLogins.has(login)) continue;
-    if (state !== "APPROVED" && state !== "CHANGES_REQUESTED" && state !== "DISMISSED" && state !== "COMMENTED") continue;
+    if (!decisive && state !== "COMMENTED") continue;
     const authorKind = isBotActor({ ...author, login: author.login.toLowerCase() }) ? "bot" : "human";
+    if (decisive) {
+      const reviewId = Number(node.fullDatabaseId);
+      if (Number.isSafeInteger(reviewId) && reviewId > 0 && isReviewSubmissionTime(node.submittedAt)) {
+        history.push({
+          login,
+          author_kind: authorKind,
+          state,
+          commit_sha: typeof node.commit?.oid === "string" ? node.commit.oid.trim().toLowerCase() || null : null,
+          submitted_at: node.submittedAt,
+          review_id: reviewId,
+        });
+      } else {
+        // Keep landing evidence intact when a verdict lacks replay ordering.
+        historyComplete = false;
+      }
+    }
     // A bare user login can match the slug of a separate GitHub App.
     const key = `${login}:${authorKind}`;
     const prior = latest.get(key);
@@ -306,7 +327,7 @@ function observeReviews(
   }
   const observations = [...latest.values()]
     .sort((a, b) => a.login.localeCompare(b.login) || a.author_kind.localeCompare(b.author_kind));
-  return { observations, complete };
+  return { observations, complete, history: historyComplete ? history.sort((a, b) => a.review_id - b.review_id) : undefined };
 }
 
 function truncateText(text: any, max = 4000): string {
@@ -335,6 +356,7 @@ function addBranchVariants(branches: Set<string>, value: any): void {
 /** Review fields shared by the first query and each follow-up page. */
 const REVIEW_PAGE_FIELDS = `pageInfo { hasNextPage endCursor }
         nodes {
+          fullDatabaseId
           state
           submittedAt
           commit { oid }
@@ -486,6 +508,7 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
     threads: any[];
     reviews: any[];
     reviewObservations: ReviewObservation[];
+    reviewHistory?: ReviewHistoryEntry[];
     copilotReviewTimes: Record<string, string>;
     comments: any[];
     reviewerNotices: ReviewerNotice[];
@@ -699,6 +722,7 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
       threads,
       reviews: reviewNodes.filter((review: any) => !isApp(review?.author)),
       reviewObservations: observed.observations,
+      reviewHistory: observed.history,
       copilotReviewTimes,
       comments,
       reviewerNotices,
@@ -721,9 +745,8 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
     if (request.skipped) return request;
     const summary = JSON.parse(await gh(request.args, request.options, request.owner, slice.id));
     if (github && discovery && summary.isCrossRepository !== false) return null;
-    const graphql = await queryReviewThreads(
-      request.owner || (await repoOwner(state)), summary.number, slice.id, summary.author?.login || "",
-    );
+    const owner = request.owner || (await repoOwner(state));
+    const graphql = await queryReviewThreads(owner, summary.number, slice.id, summary.author?.login || "");
     const annotated = graphql.threads;
     const reviewSummary = summarizeReviews(graphql.reviews);
     return {
@@ -762,6 +785,8 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
       changes_requested_count: reviewSummary.changes_requested_count,
       bot_approval_count: reviewSummary.bot_approval_count,
       reviews: graphql.reviewObservations,
+      review_history: graphql.reviewHistory,
+      review_repository: owner?.toLowerCase(),
       copilot_review_times: graphql.copilotReviewTimes,
       // False when some review pages were not read, so the gate treats the
       // review evidence as incomplete.

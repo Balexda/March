@@ -1,3 +1,5 @@
+import { resolveMergeRequirements } from "../profiles/merge-policy.js";
+import { taskTypeForSlice } from "../profiles/slice-verb.js";
 import type { LoopState } from "../../legate/loop/state/types.js";
 import { isWorkerSession, type WorkerSummary } from "../../legate/loop/pure/session.js";
 import {
@@ -95,8 +97,17 @@ export function diffObserved(prev: SystemState, loop: LoopState): EventBody[] {
     // it would null the tracked number and strand the slice) yet still emits a
     // concrete MERGED/CLOSED and a surfaced query error, and stays idempotent (a
     // repeated identical observation folds to the same value → no event).
-    if (ext.pr !== undefined && !jsonEq(prior?.pr, nextPrSnapshot(prior?.pr, ext.pr))) {
-      out.push({ type: "slice.pr.changed", sliceId, pr: ext.pr });
+    const incoming = ext.pr as { review_history?: unknown; head_branch?: string } | null | undefined;
+    const pr = Array.isArray(incoming?.review_history)
+      ? {
+          ...incoming,
+          review_bot_approvers: [...new Set(resolveMergeRequirements(
+            loop.mergePolicy, taskTypeForSlice(sliceId, { ...prior, branch: prior?.branch || incoming.head_branch }),
+          ).botApprovers)].sort(),
+        }
+      : ext.pr;
+    if (pr !== undefined && !jsonEq(prior?.pr, nextPrSnapshot(prior?.pr, pr))) {
+      out.push({ type: "slice.pr.changed", sliceId, pr });
     }
     if (ext.recentOutput !== undefined && !jsonEq(prior?.recentOutput, ext.recentOutput)) {
       out.push({ type: "slice.output.changed", sliceId, recentOutput: ext.recentOutput });

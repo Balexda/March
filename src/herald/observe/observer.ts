@@ -1,3 +1,4 @@
+import type { MergePolicy } from "../profiles/merge-policy.js";
 import { TesseraClientError } from "../../tessera/client.js";
 import { senseObserved, type SenseDeps } from "../../legate/loop/state/sense.js";
 import { startHeraldSpan } from "../../observability/herald-trace.js";
@@ -18,6 +19,7 @@ export interface ObserverDeps {
   /** The Stage-1 sense I/O (built via `buildSenseIo` in src/observe/sense-io.ts).
    *  Built PER profile by the server, from that profile's registry record. */
   readonly senseDeps: SenseDeps;
+  readonly mergePolicy?: MergePolicy;
   readonly store: ObserveStore;
   /** The profile being observed this tick — events are stamped with it and the
    *  `prev` projection is read from its bucket. */
@@ -269,7 +271,7 @@ export async function runObservation(deps: ObserverDeps): Promise<ObserveResult>
     const senseEndMs = Date.now();
     const durationMs = senseEndMs - started;
 
-    const bodies = diffObserved(prev, loop);
+    const bodies = diffObserved(prev, { ...loop, mergePolicy: deps.mergePolicy });
     // Resolve span descriptors from the pristine `prev` BEFORE the append loop
     // mutates the hot projection (so PR-state transitions read correctly).
     const spans = bodies.map((body) => describeChangeSpan(prev, body));

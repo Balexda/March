@@ -18,7 +18,7 @@
 
 ### Tasks
 
-- [ ] **Carry per-head verdicts through PR observation**
+- [x] **Carry per-head verdicts through PR observation**
 
   Extend the paged review read in `src/observe/sense-io.ts` and the snapshot change detection in `src/herald/observe/diff.ts` to publish the history on `slice.pr.changed`. Keep the raw history policy-free after applying the existing March self-review exclusions.
 
@@ -27,7 +27,7 @@
   - History-only changes can emit an event even when the existing landing fields are identical. Landing evidence and the existing failure and completeness signals retain their behavior.
   - The event contract accepts legacy snapshots without history. A paged observation fixture covers the evidence used by AS 1.1.
 
-- [ ] **Fold review rounds from durable PR evidence**
+- [x] **Fold review rounds from durable PR evidence**
 
   Extend the Herald fold in `src/herald/events.ts` to accumulate evidence by repository, PR, reviewer identity and head. Use the landing reviewer eligibility rule with durable inputs so replay is independent of live profile edits. Document the evidence, completeness rule, and all three counters in `docs/subsystems/herald/contract.md`.
 

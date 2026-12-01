@@ -41,6 +41,47 @@ label change bumps `updatedAt`, so the change cursor sees it. Herald refreshes
 older snapshots that lack review verdicts, draft status or `needs_steering` on
 the next observation.
 
+A PR snapshot can also carry `review_history` with all attributable decisive
+verdicts from the paged review read after the same March self-review exclusions.
+Each entry has the reviewer identity, a lowercase `commit_sha` or null,
+`state` (`APPROVED`, `CHANGES_REQUESTED` or `DISMISSED`), and
+`submitted_at` with GitHub's numeric `review_id` as the equal-time tie-break.
+A history-only change can emit a `slice.pr.changed` event. On emission Herald
+records the repository as `review_repository` (lowercase owner/name) and the
+slice verb's effective bot allowlist as `review_bot_approvers`. Replay uses
+the recorded allowlist and the already-filtered evidence. Both `POST /events`
+and `POST /admin/events` reject malformed history or round metadata with HTTP
+400. Legacy snapshots can omit these fields.
+
+`GET /state` exposes the optional `prReviewRounds` map in current and
+historical folds. With `?all=1`, each profile has its own map under
+`byProfile`. The map key is `JSON.stringify([lowercaseOwnerAndName, prNumber])`.
+Only a successful, concrete observation with `reviews_complete: true`, valid
+history and the recorded repository and allowlist advances the projection.
+Legacy, skipped, failed and incomplete reads preserve existing evidence.
+A decisive review missing identity or ordering data leaves the history absent
+while the existing landing evidence keeps its own completeness signal.
+A verdict without a head cannot identify a round. The latest decisive verdict
+per reviewer identity and head wins, and a dismissal can update the same
+review ID. Merging or closing a PR preserves its projection.
+
+Each complete observation applies its recorded allowlist to the accumulated
+verdicts. Humans and allowlisted bots that passed the March self-review
+exclusions are eligible. A later allowlist can change the current counts
+while the historical peak is retained.
+
+- `reviewRounds` counts eligible reviewer and head pairs with a decisive verdict.
+- `changeRequestRounds` counts those pairs whose latest verdict requests changes.
+- `peakChangeRequestRounds` is the largest `changeRequestRounds` value after
+  a complete observation. Herald applies the whole observation before updating
+  the peak.
+
+The `getPrReviewRoundCounts` accessor defaults all three counts to zero
+before eligible evidence. Saved folds carry
+the effective verdicts and counts so replay can resume without contacting
+GitHub or resolving live profile policy. See the
+[March vision](../../vision.md) and [operating philosophy](../../operating-philosophy.md).
+
 A Legate `slice.stage.changed` event may include `handledFeedback` with a
 `kind` of `inline` or `conversation` and an array of string `commentIds`.
 An optional string `dispatchKey` names the fix dispatch that handled them, and

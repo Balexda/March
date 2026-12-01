@@ -2,6 +2,9 @@
  * @l1 @deterministic @ci
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { foldEvents, reduce, emptySystemState, type HeraldEvent } from "../herald/events.js";
+import { diffObserved } from "../herald/observe/diff.js";
+import { getPrReviewRoundCounts } from "../herald/review-rounds.js";
 import type { LoopMeta } from "../legate/loop/meta.js";
 import type { LoopState } from "../legate/loop/state/types.js";
 
@@ -17,6 +20,7 @@ vi.mock("node:child_process", async () => {
 const { buildSenseIo, createSenseIo, gitHubAuthConfigArgs, summarizeReviews } = await import("./sense-io.js");
 // The two consumers of the sensed `conversation_comments` (the comment-fix
 // dispatch and the owes_comments merge blocker), for the end-to-end Codex case.
+const { validateEvent } = await import("../herald/service/routes.js");
 const { assess } = await import("../legate/loop/handlers/babysit.js");
 const { mergeBlocker } = await import("../legate/loop/pure/slice.js");
 
@@ -410,8 +414,8 @@ describe("queryPrForBabysit", () => {
   });
 
   describe("review pagination", () => {
-    const review = (state: string, at: string, oid: string | null, login: string, type = "User") =>
-      ({ state, submittedAt: at, commit: oid === null ? null : { oid }, author: { login, __typename: type } });
+    const review = (state: string, at: string, oid: string | null, login: string, type = "User", id = 1) =>
+      ({ fullDatabaseId: String(id), state, submittedAt: at, commit: oid === null ? null : { oid }, author: { login, __typename: type } });
     const firstPage = (hasNextPage: boolean) => ({
       data: { repository: { pullRequest: {
         headRefOid: "head1",
@@ -437,16 +441,126 @@ describe("queryPrForBabysit", () => {
       } } },
     });
     const prSummary = JSON.stringify({ number: 5, url: "u", state: "OPEN", mergeable: "MERGEABLE", headRefName: "b", title: "t", author: { login: "me" }, statusCheckRollup: [] });
-    const query = (page2: () => string) => {
+    const query = (page2: () => string, page1 = firstPage(true)) => {
       const graphqlCalls: string[][] = [];
       routeExec((_cmd, args) => {
         if (!args.includes("graphql")) return prSummary;
         graphqlCalls.push(args);
-        return args.some((a) => a === "cursor=c1") ? page2() : JSON.stringify(firstPage(true));
+        return args.some((a) => a === "cursor=c1") ? page2() : JSON.stringify(page1);
       });
       const io = createSenseIo({ meta: meta(), castra: fakeCastra(), env: {} });
       return { graphqlCalls, pr: io.queryPrForBabysit({ pr: { number: 5 } }, { repo: { path: "/repo", owner_with_name: "octo/march" } }) };
     };
+
+    it("recovers review rounds across pages, live folding and replay", async () => {
+      const at = "2026-11-16T09:00:00Z";
+      const request = review("CHANGES_REQUESTED", at, "HEAD-A", "Allowed[BOT]", "Bot", 2_147_483_648);
+      const approvedB = review("APPROVED", at, "HEAD-B", "allowed", "Bot", 2_147_483_649);
+      const repeat = review("CHANGES_REQUESTED", at, "HEAD-A", "allowed", "Bot", 2_147_483_650);
+      const approvedA = review("APPROVED", at, "HEAD-A", "allowed", "Bot", 2_147_483_651);
+      // Route synthetic GitHub pages through the real observer to produce each event's evidence.
+      const observe = async (first: (typeof request)[], second: (typeof request)[] = []) => {
+        const page1 = firstPage(true);
+        page1.data.repository.pullRequest.reviews.nodes.push(...first);
+        const page2 = secondPage("head1");
+        page2.data.repository.pullRequest.reviews.nodes = second;
+        const reading = query(() => JSON.stringify(page2), page1);
+        const pr = await reading.pr;
+        expect(reading.graphqlCalls.every((args) => args.some((arg) => arg.includes("fullDatabaseId")))).toBe(true);
+        return pr;
+      };
+      const live = emptySystemState();
+      const events: HeraldEvent[] = [];
+      let botApprovers = ["allowed"];
+      const append = (pr: unknown, sliceId = "test-forge") => {
+        const loop = {
+          perSlice: { [sliceId]: { pr } },
+          sessions: [],
+          mergePolicy: { byTaskType: { forge: { botApprovers } } },
+        } as unknown as LoopState;
+        const [body] = diffObserved(live, loop);
+        expect(body?.type).toBe("slice.pr.changed");
+        expect(validateEvent({ ...body }).ok).toBe(true);
+        const event = { ...body, id: String(events.length), seq: events.length + 1, ts: at, profile: "test", source: "herald" } as HeraldEvent;
+        events.push(event);
+        reduce(live, event);
+        expect(diffObserved(live, loop)).toEqual([]);
+      };
+      const counts = (rounds: number, requests: number, peak: number, number = 5, repo = "octo/march") =>
+        expect(getPrReviewRoundCounts(live.prReviewRounds, repo, number)).toEqual({
+          reviewRounds: rounds, changeRequestRounds: requests, peakChangeRequestRounds: peak,
+        });
+      append({ number: 5, reviews_complete: true });
+      counts(0, 0, 0);
+
+      const paged = await observe([request], [approvedB]);
+      expect(paged.review_history).toEqual([
+        { login: "allowed", author_kind: "bot", state: "CHANGES_REQUESTED", commit_sha: "head-a", submitted_at: at, review_id: 2_147_483_648 },
+        { login: "allowed", author_kind: "bot", state: "APPROVED", commit_sha: "head-b", submitted_at: at, review_id: 2_147_483_649 },
+      ]);
+      append(paged);
+      counts(2, 1, 1);
+
+      append({ ...await observe([request], [repeat]), review_repository: "octo/other" });
+      counts(1, 1, 1, 5, "octo/other");
+      append({ ...await observe([request]), number: 6 });
+      counts(1, 1, 1, 6);
+      const repeated = await observe([request], [repeat]);
+      append({ ...repeated, number: 6 });
+      counts(1, 1, 1, 6);
+      const superseded = await observe([approvedA], [repeat, request]);
+      append({ ...superseded, number: 7 });
+      counts(1, 0, 0, 7);
+      append({ ...repeated, number: 7 });
+      counts(1, 0, 0, 7);
+
+      append({ ...await observe([approvedA]), number: 6, reviews_complete: false });
+      counts(1, 1, 1, 6);
+      append({ ...await observe([approvedA]), number: 6 });
+      counts(1, 0, 1, 6);
+
+      const human = review("APPROVED", at, "HEAD-A", "allowed", "User", 10);
+      const ineligible = review("CHANGES_REQUESTED", at, "HEAD-A", "unlisted", "Bot", 11);
+      const self = review("CHANGES_REQUESTED", at, "HEAD-A", "March-Bot", "Bot", 12);
+      const noHead = review("CHANGES_REQUESTED", at, null, "alice", "User", 13);
+      const dismissed = review("DISMISSED", at, "HEAD-A", "allowed", "Bot", 2_147_483_651);
+      const combined = await observe([approvedA, human, ineligible, self, noHead, dismissed]);
+      expect(combined.review_history.map((entry: { login: string }) => entry.login)).not.toContain("march-bot");
+      append({ ...combined, number: 8 }, "second-forge");
+      counts(2, 0, 0, 8);
+      const before = await observe([], [approvedB]);
+      const after = await observe([request], [approvedB]);
+      const { review_history: beforeHistory, ...beforeLanding } = before;
+      const { review_history: afterHistory, ...afterLanding } = after;
+      expect(afterLanding).toEqual(beforeLanding);
+      expect(afterHistory).not.toEqual(beforeHistory);
+      append({ ...before, number: 9 });
+      append({ ...after, number: 9 });
+      counts(2, 1, 1, 9);
+
+      const malformed = await observe([request, { ...approvedA, submittedAt: "" }]);
+      expect(malformed.reviews_complete).toBe(true);
+      expect(malformed.review_history).toBeUndefined();
+      append({ ...malformed, number: 11 });
+      counts(0, 0, 0, 11);
+
+      const wouldChange = await observe([approvedA], [approvedB]);
+      append({ ...wouldChange, number: 9, error: "query failed" });
+      append({ ...wouldChange, number: 9, skipped: "unavailable" });
+      append({ number: 9, state: "MERGED" });
+      counts(2, 1, 1, 9);
+
+      // Editing the live profile after recording the events cannot revise replay.
+      botApprovers = ["unlisted"];
+      expect(foldEvents(events)).toEqual(live);
+      for (let split = 1; split < events.length; split++) {
+        const saved = JSON.parse(JSON.stringify(foldEvents(events.slice(0, split))));
+        expect(foldEvents(events.slice(split), saved)).toEqual(live);
+      }
+      append({ ...combined, number: 10 }, "second-forge");
+      counts(2, 1, 1, 10);
+      expect(foldEvents(events)).toEqual(live);
+    });
 
     it("follows the review cursor so later pages count toward the gate evidence", async () => {
       const { graphqlCalls, pr } = query(() => JSON.stringify(secondPage("head1")));

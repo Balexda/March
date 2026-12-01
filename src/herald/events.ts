@@ -1,3 +1,4 @@
+import { applyReviewHistory, completeReviewHistory, reviewRoundKey, type PrReviewRounds } from "./review-rounds.js";
 /**
  * Herald's unified event log — taxonomy + fold.
  *
@@ -583,6 +584,8 @@ export interface SliceState extends SliceActionKey {
 /** The folded system state — the projection both services read. */
 export interface SystemState {
   reviewRequests?: ReviewRequestRecord[];
+  /** Durable round evidence and counts keyed by repository and PR number. */
+  prReviewRounds?: Record<string, PrReviewRounds>;
   /** seq of the last event folded in (0 = empty). */
   seq: number;
   /** ts of the last event folded in. */
@@ -806,6 +809,15 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       if (!state.slices[event.sliceId]?.recovered) {
         const slice = sliceOf(state, event.sliceId);
         slice.pr = nextPrSnapshot(slice.pr, event.pr);
+        const number = prSnapshotNumber(event.pr);
+        if (number !== null && Number.isSafeInteger(number) && !prSnapshotErrored(event.pr)) {
+          const evidence = completeReviewHistory(event.pr);
+          if (evidence) {
+            const rounds = (state.prReviewRounds ??= {});
+            const key = reviewRoundKey(evidence.repository, number);
+            rounds[key] = applyReviewHistory(rounds[key], evidence.history, evidence.botApprovers);
+          }
+        }
       }
       state.statePresent = true;
       state.stateError = null;

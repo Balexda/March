@@ -1,3 +1,4 @@
+import { validReviewHistorySnapshot } from "../review-rounds.js";
 import type { FastifyInstance } from "fastify";
 import { isExpectDiscard } from "../../shared/branch-discard.js";
 import { isFinderAvailable, isOnPath } from "../../shared/deps.js";
@@ -377,6 +378,9 @@ export function validateEvent(rawBody: Record<string, unknown>): EventValidation
   }
   if (SLICE_TYPES.has(type) && (typeof body.sliceId !== "string" || body.sliceId.length === 0)) {
     return { ok: false, error: `event "${type}" requires a non-empty sliceId.` };
+  }
+  if (type === "slice.pr.changed" && !validReviewHistorySnapshot(body.pr)) {
+    return { ok: false, error: 'event "slice.pr.changed" has invalid review history or round metadata.' };
   }
   if (type === "slice.dispatched" || type === "slice.integration.failed") {
     const nonEmpty = (value: unknown) => typeof value === "string" && value.trim().length > 0;
