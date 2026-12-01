@@ -23,6 +23,7 @@ interface ReviewHistorySnapshot {
   review_history?: unknown;
   review_repository?: unknown;
   review_bot_approvers?: unknown;
+  review_excluded_logins?: unknown;
   reviews_complete?: unknown;
   skipped?: unknown;
 }
@@ -43,15 +44,18 @@ function isHistoryEntry(value: unknown): value is ReviewHistoryEntry {
     typeof review.review_id === "number" && Number.isSafeInteger(review.review_id) && review.review_id > 0;
 }
 
+function isLoginList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((login) => typeof login === "string" && login.trim().length > 0);
+}
+
 export function validReviewHistorySnapshot(pr: unknown): boolean {
   const snapshot = pr as ReviewHistorySnapshot | null | undefined;
   return (snapshot?.review_history === undefined ||
       (Array.isArray(snapshot.review_history) && snapshot.review_history.every(isHistoryEntry))) &&
     (snapshot?.review_repository === undefined ||
       (typeof snapshot.review_repository === "string" && /^[^/\s]+\/[^/\s]+$/.test(snapshot.review_repository))) &&
-    (snapshot?.review_bot_approvers === undefined ||
-      (Array.isArray(snapshot.review_bot_approvers) &&
-        snapshot.review_bot_approvers.every((login) => typeof login === "string" && login.trim().length > 0)));
+    (snapshot?.review_bot_approvers === undefined || isLoginList(snapshot.review_bot_approvers)) &&
+    (snapshot?.review_excluded_logins === undefined || isLoginList(snapshot.review_excluded_logins));
 }
 
 export function reviewRoundKey(repository: string, number: number): string {
@@ -75,11 +79,13 @@ export function completeReviewHistory(pr: unknown) {
   const snapshot = pr as ReviewHistorySnapshot | null | undefined;
   if (snapshot?.reviews_complete !== true || snapshot.skipped ||
       typeof snapshot.review_repository !== "string" || !Array.isArray(snapshot.review_history) ||
-      !Array.isArray(snapshot.review_bot_approvers) || !validReviewHistorySnapshot(pr)) return undefined;
+      !Array.isArray(snapshot.review_bot_approvers) || !Array.isArray(snapshot.review_excluded_logins) ||
+      !validReviewHistorySnapshot(pr)) return undefined;
   return {
     repository: snapshot.review_repository,
     history: snapshot.review_history as ReviewHistoryEntry[],
     botApprovers: snapshot.review_bot_approvers as string[],
+    excludedLogins: snapshot.review_excluded_logins as string[],
   };
 }
 
@@ -93,12 +99,15 @@ export function applyReviewHistory(
   prior: PrReviewRounds | undefined,
   history: readonly ReviewHistoryEntry[],
   botApprovers: readonly string[],
+  excludedLogins: readonly string[],
 ): PrReviewRounds {
+  // March's own logins as the observer recorded them, so replay never reads the environment.
+  const excluded = new Set(excludedLogins.map(normalizeBotLogin));
   const verdicts = { ...prior?.verdicts };
   for (const review of history) {
     const head = review.commit_sha?.trim().toLowerCase();
-    if (!head) continue;
     const login = normalizeBotLogin(review.login);
+    if (!head || excluded.has(login)) continue;
     const key = JSON.stringify([login, review.author_kind, head]);
     if (!verdicts[key] || supersedes(review, verdicts[key])) {
       verdicts[key] = { ...review, login, commit_sha: head };
@@ -107,8 +116,7 @@ export function applyReviewHistory(
   let reviewRounds = 0;
   let changeRequestRounds = 0;
   for (const review of Object.values(verdicts)) {
-    // The observer already applied self-review exclusions before recording evidence.
-    if (!eligibleReviewer({ botApprovers }, review, null)) continue;
+    if (excluded.has(review.login) || !eligibleReviewer({ botApprovers }, review, null)) continue;
     reviewRounds++;
     if (review.state === "CHANGES_REQUESTED") changeRequestRounds++;
   }

@@ -47,17 +47,21 @@ Each entry has the reviewer identity, a lowercase `commit_sha` or null,
 `state` (`APPROVED`, `CHANGES_REQUESTED` or `DISMISSED`), and
 `submitted_at` with GitHub's numeric `review_id` as the equal-time tie-break.
 A history-only change can emit a `slice.pr.changed` event. On emission Herald
-records the repository as `review_repository` (lowercase owner/name) and the
-slice verb's effective bot allowlist as `review_bot_approvers`. Replay uses
-the recorded allowlist and the already-filtered evidence. Both `POST /events`
-and `POST /admin/events` reject malformed history or round metadata with HTTP
-400. Legacy snapshots can omit these fields.
+records the repository as `review_repository` (lowercase owner/name), the
+slice verb's effective bot allowlist as `review_bot_approvers`, and the March
+logins the observer excluded as `review_excluded_logins`. Replay uses the
+recorded allowlist and exclusions, never the replay environment, and the fold
+drops any verdict by an excluded login. Herald's observer is the only writer
+of `slice.pr.changed`: `POST /events` refuses it with HTTP 403. An operator
+correction through `POST /admin/events` with malformed history or round
+metadata gets HTTP 422. Legacy snapshots can omit these fields.
 
 `GET /state` exposes the optional `prReviewRounds` map in current and
 historical folds. With `?all=1`, each profile has its own map under
 `byProfile`. The map key is `JSON.stringify([lowercaseOwnerAndName, prNumber])`.
 Only a successful, concrete observation with `reviews_complete: true`, valid
-history and the recorded repository and allowlist advances the projection.
+history and the recorded repository, allowlist and exclusions advances the
+projection.
 Legacy, skipped, failed and incomplete reads preserve existing evidence.
 A decisive review missing identity or ordering data leaves the history absent
 while the existing landing evidence keeps its own completeness signal.

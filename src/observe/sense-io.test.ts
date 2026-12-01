@@ -415,8 +415,15 @@ describe("queryPrForBabysit", () => {
   });
 
   describe("review pagination", () => {
-    const review = (state: string, at: string, oid: string | null, login: string, type = "User", id = 1) =>
-      ({ fullDatabaseId: String(id), state, submittedAt: at, commit: oid === null ? null : { oid }, author: { login, __typename: type } });
+    const fixture = (name: string) =>
+      readFileSync(new URL(`../../tests/fixtures/github-review-pages/${name}`, import.meta.url), "utf8");
+    // Review nodes start from a node recorded from GitHub (tests/fixtures/github-review-pages);
+    // each case names the fields it changes and keeps the recorded fullDatabaseId.
+    const recordedNode = JSON.parse(fixture("pr-719-page-1.json")).data.repository.pullRequest.reviews.nodes[0];
+    const review = (state: string, at: string, oid: string | null, login: string, type = "User") => ({
+      ...structuredClone(recordedNode),
+      state, submittedAt: at, commit: oid === null ? null : { oid }, author: { login, __typename: type },
+    });
     const firstPage = (hasNextPage: boolean) => ({
       data: { repository: { pullRequest: {
         headRefOid: "head1",
@@ -454,8 +461,6 @@ describe("queryPrForBabysit", () => {
     };
 
     describe("recorded GitHub review pages (tests/fixtures/github-review-pages)", () => {
-      const fixture = (name: string) =>
-        readFileSync(new URL(`../../tests/fixtures/github-review-pages/${name}`, import.meta.url), "utf8");
       const recorded = {
         summary: fixture("pr-719-summary.json"),
         page1: JSON.parse(fixture("pr-719-page-1.json")),
@@ -488,6 +493,15 @@ describe("queryPrForBabysit", () => {
         sent.forEach((args, i) => {
           expect(args.map((arg) => arg.replace("reviews(first: 100", "reviews(first: 2"))).toEqual(recorded.args[i]);
         });
+      });
+
+      it("produces the slice.pr.changed body the fold tests consume", async () => {
+        const { pr } = await observe();
+        const loop = {
+          perSlice: { "test-forge": { pr } }, sessions: [],
+          mergePolicy: { byTaskType: { forge: { botApprovers: ["coderabbitai"] } } },
+        } as unknown as LoopState;
+        expect(diffObserved(emptySystemState(), loop)).toEqual([JSON.parse(fixture("pr-719-slice-pr-changed.json"))]);
       });
 
       it("recovers cross-page review rounds identically in live folding and replay", async () => {
@@ -526,6 +540,7 @@ describe("queryPrForBabysit", () => {
         const { pr } = await observe();
         expect(pr.reviews_complete).toBe(true);
         expect(pr.review_repository).toBe("balexda/march");
+        expect(pr.review_excluded_logins).toEqual(["march-bot"]);
         expect(pr.review_history).toEqual([
           { login: "coderabbitai", author_kind: "bot", state: "CHANGES_REQUESTED", commit_sha: "4e63f7fa059fd9445594a493ae703f3c59de34e3", submitted_at: "2026-11-24T13:46:52Z", review_id: Number(CHANGES_ON_A) },
           { login: "coderabbitai", author_kind: "bot", state: "APPROVED", commit_sha: "28b345ed98cf8c5b8201acc19eff7491abf35b7e", submitted_at: "2026-11-24T13:55:04Z", review_id: Number(APPROVED_ON_B) },

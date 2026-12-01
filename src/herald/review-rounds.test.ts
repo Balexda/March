@@ -1,23 +1,33 @@
 /**
  * @l0 @deterministic @ci
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { foldEvents, reduce, emptySystemState, type HeraldEvent, type SystemState } from "./events.js";
 import { getPrReviewRoundCounts, validReviewHistorySnapshot, type ReviewHistoryEntry } from "./review-rounds.js";
 import { validateEvent } from "./service/routes.js";
 
-const REPO = "acme/widgets";
+// Every snapshot derives from the slice.pr.changed body the real observer and
+// diffObserved produced from recorded GitHub pages of PR #719 (provenance in
+// tests/fixtures/github-review-pages/README.md; src/observe/sense-io.test.ts
+// asserts the observer still produces it). Each case names the fields it changes.
+const produced = JSON.parse(readFileSync(
+  new URL("../../tests/fixtures/github-review-pages/pr-719-slice-pr-changed.json", import.meta.url), "utf8",
+)) as { pr: Record<string, unknown> & { number: number; review_history: ReviewHistoryEntry[]; review_repository: string } };
+const BASE = produced.pr;
+const REPO = BASE.review_repository;
+const [RECORDED_CHANGES, RECORDED_APPROVAL] = BASE.review_history;
 let seq = 0;
-let reviewId = 0;
+let reviewId = RECORDED_APPROVAL.review_id;
 
-function review(over: Partial<ReviewHistoryEntry>): ReviewHistoryEntry {
+/** A recorded verdict with the named fields changed; each one gets a later id and time. */
+function review(over: Partial<ReviewHistoryEntry>, base: ReviewHistoryEntry = RECORDED_CHANGES): ReviewHistoryEntry {
   reviewId += 1;
   return {
-    login: "alice",
-    author_kind: "human",
+    ...base,
     commit_sha: "aaaa",
-    state: "CHANGES_REQUESTED",
-    submitted_at: `2026-11-30T00:00:${String(reviewId).padStart(2, "0")}Z`,
+    submitted_at: new Date(Date.parse(RECORDED_APPROVAL.submitted_at) + (reviewId - RECORDED_APPROVAL.review_id) * 1000)
+      .toISOString().replace(".000Z", "Z"),
     review_id: reviewId,
     ...over,
   };
@@ -31,11 +41,14 @@ function prEvent(pr: Record<string, unknown>, sliceId = "s1"): HeraldEvent {
   } as HeraldEvent;
 }
 
+/** A legacy snapshot: the recorded observation without any round evidence. */
+function legacy(over: Record<string, unknown> = {}, sliceId = "s1"): HeraldEvent {
+  const { review_history: _h, review_repository: _r, review_bot_approvers: _b, review_excluded_logins: _e, ...rest } = BASE;
+  return prEvent({ ...rest, state: "OPEN", ...over }, sliceId);
+}
+
 function observed(history: ReviewHistoryEntry[], over: Record<string, unknown> = {}, sliceId = "s1"): HeraldEvent {
-  return prEvent({
-    number: 7, state: "OPEN", reviews_complete: true,
-    review_history: history, review_repository: REPO, review_bot_approvers: [], ...over,
-  }, sliceId);
+  return prEvent({ ...BASE, state: "OPEN", number: 7, review_history: history, ...over }, sliceId);
 }
 
 /** Live, cold-replay and resumed-replay folds must agree (SC-001). */
@@ -58,7 +71,7 @@ const counts = (state: SystemState, number = 7, repo = REPO) =>
 describe("review round fold", () => {
   it("AS 1.1: recovers cross-head rounds from one complete observation after a gap", () => {
     const state = foldAllWays([
-      prEvent({ number: 7, state: "OPEN" }),
+      legacy({ number: 7 }),
       observed([
         review({ commit_sha: "aaaa", state: "CHANGES_REQUESTED" }),
         review({ commit_sha: "bbbb", state: "APPROVED" }),
@@ -89,8 +102,8 @@ describe("review round fold", () => {
   it("AS 1.4: counts each eligible reviewer and skips ineligible bots", () => {
     const state = foldAllWays([
       observed([
-        review({ login: "alice", state: "CHANGES_REQUESTED" }),
-        review({ login: "bob", state: "APPROVED" }),
+        review({ login: "alice", author_kind: "human", state: "CHANGES_REQUESTED" }),
+        review({ login: "bob", author_kind: "human", state: "APPROVED" }),
         review({ login: "randombot", author_kind: "bot", state: "CHANGES_REQUESTED" }),
       ]),
     ]);
@@ -100,15 +113,15 @@ describe("review round fold", () => {
   it("AS 1.5: legacy, failed, skipped and incomplete observations preserve rounds; PRs stay isolated", () => {
     const cr = review({ state: "CHANGES_REQUESTED" });
     const state = foldAllWays([
-      prEvent({ number: 7, state: "OPEN" }),
+      legacy({ number: 7 }),
       observed([cr]),
       observed([cr]),
-      prEvent({ number: 7, state: "OPEN", error: "boom" }),
+      legacy({ number: 7, error: "boom" }),
       observed([], { reviews_complete: false }),
       observed([], { skipped: true }),
-      prEvent({ number: 7, state: "OPEN", reviews_complete: true }),
-      observed([review({ login: "carol", state: "APPROVED" })], { number: 8 }, "s2"),
-      prEvent({ number: 9, state: "OPEN" }, "s3"),
+      legacy({ number: 7, reviews_complete: true }),
+      observed([review({ login: "carol", author_kind: "human", state: "APPROVED" })], { number: 8 }, "s2"),
+      legacy({ number: 9 }, "s3"),
     ]);
     expect(counts(state)).toEqual({ reviewRounds: 1, changeRequestRounds: 1, peakChangeRequestRounds: 1 });
     expect(counts(state, 8)).toEqual({ reviewRounds: 1, changeRequestRounds: 0, peakChangeRequestRounds: 0 });
@@ -120,7 +133,7 @@ describe("review round fold", () => {
     const newer = review({ state: "APPROVED" });
     const state = foldAllWays([
       observed([newer]),
-      observed([older, review({ login: "dave", commit_sha: null })]),
+      observed([older, review({ login: "dave", author_kind: "human", commit_sha: null })]),
     ]);
     expect(counts(state)).toEqual({ reviewRounds: 1, changeRequestRounds: 0, peakChangeRequestRounds: 0 });
   });
@@ -147,10 +160,25 @@ describe("review round fold", () => {
     expect(counts(foldEvents(events.slice(0, 1)))).toEqual({ reviewRounds: 1, changeRequestRounds: 1, peakChangeRequestRounds: 1 });
   });
 
+  it("drops verdicts by the March logins the observer recorded as excluded, whatever the allowlist", () => {
+    const self = review({ login: "march-bot", author_kind: "bot", state: "CHANGES_REQUESTED" });
+    const state = foldAllWays([
+      observed([self, review({ state: "APPROVED" })], { review_bot_approvers: ["coderabbitai", "march-bot"] }),
+    ]);
+    expect(BASE.review_excluded_logins).toEqual(["march-bot"]);
+    expect(counts(state)).toEqual({ reviewRounds: 1, changeRequestRounds: 0, peakChangeRequestRounds: 0 });
+    expect(Object.keys(state.prReviewRounds![JSON.stringify([REPO, 7])].verdicts).some((k) => k.includes("march-bot"))).toBe(false);
+  });
+
+  it("advances nothing from an observation that lacks the recorded exclusions", () => {
+    const state = foldAllWays([observed([review({ state: "CHANGES_REQUESTED" })], { review_excluded_logins: undefined })]);
+    expect(counts(state)).toEqual({ reviewRounds: 0, changeRequestRounds: 0, peakChangeRequestRounds: 0 });
+  });
+
   it("retains the projection when the PR merges", () => {
     const state = foldAllWays([
       observed([review({ state: "CHANGES_REQUESTED" })]),
-      prEvent({ number: 7, state: "MERGED" }),
+      legacy({ number: 7, state: "MERGED" }),
     ]);
     expect(counts(state)).toEqual({ reviewRounds: 1, changeRequestRounds: 1, peakChangeRequestRounds: 1 });
   });
@@ -159,10 +187,13 @@ describe("review round fold", () => {
 describe("review history validation", () => {
   it("accepts legacy snapshots and rejects malformed history", () => {
     expect(validReviewHistorySnapshot({ number: 7 })).toBe(true);
-    expect(validReviewHistorySnapshot({ review_history: [review({})], review_repository: REPO })).toBe(true);
+    expect(validReviewHistorySnapshot(BASE)).toBe(true);
     expect(validReviewHistorySnapshot({ review_history: [{ login: "x" }] })).toBe(false);
     expect(validReviewHistorySnapshot({ review_repository: "no-slash" })).toBe(false);
     expect(validReviewHistorySnapshot({ review_bot_approvers: [""] })).toBe(false);
+    expect(validReviewHistorySnapshot({ review_excluded_logins: ["march-bot"] })).toBe(true);
+    expect(validReviewHistorySnapshot({ review_excluded_logins: [""] })).toBe(false);
+    expect(validReviewHistorySnapshot({ review_excluded_logins: "march-bot" })).toBe(false);
   });
 
   it("POST /events validation rejects a malformed history", () => {

@@ -815,7 +815,7 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
           if (evidence) {
             const rounds = (state.prReviewRounds ??= {});
             const key = reviewRoundKey(evidence.repository, number);
-            rounds[key] = applyReviewHistory(rounds[key], evidence.history, evidence.botApprovers);
+            rounds[key] = applyReviewHistory(rounds[key], evidence.history, evidence.botApprovers, evidence.excludedLogins);
           }
         }
       }

@@ -1,0 +1,100 @@
+{
+  "type": "slice.pr.changed",
+  "sliceId": "test-forge",
+  "pr": {
+    "number": 719,
+    "url": "https://github.com/Balexda/March/pull/719",
+    "state": "MERGED",
+    "is_draft": false,
+    "mergeable": "UNKNOWN",
+    "updated_at": "2026-11-24T13:56:42Z",
+    "head_branch": "feature/smithy/forge/tessera-credential-entitlement-service-us8-s3",
+    "head_sha": "28b345ed98cf8c5b8201acc19eff7491abf35b7e",
+    "merge_state_status": "unknown",
+    "title": "forge: march doctor checks Tessera reachability, key wiring and ambient tokens",
+    "needs_steering": false,
+    "review_decision": "",
+    "checks": "PASS",
+    "failed_checks": [],
+    "unresolved_threads": [],
+    "thread_count": 0,
+    "needs_response_count": 0,
+    "conversation_comments": [],
+    "reviewer_notices": [
+      {
+        "reviewer": "codex",
+        "kind": "status",
+        "created_at": "2026-11-24T13:36:21Z"
+      },
+      {
+        "reviewer": "coderabbit",
+        "kind": "status",
+        "created_at": "2026-11-24T13:36:30Z"
+      }
+    ],
+    "codex_review": {
+      "commit_sha": "4e63f7fa059fd9445594a493ae703f3c59de34e3",
+      "status": "completed",
+      "has_unresolved_findings": false
+    },
+    "human_approval_count": 0,
+    "changes_requested_count": 0,
+    "bot_approval_count": 1,
+    "reviews": [
+      {
+        "login": "coderabbitai",
+        "author_kind": "bot",
+        "state": "APPROVED",
+        "commit_sha": "28b345ed98cf8c5b8201acc19eff7491abf35b7e",
+        "submitted_at": "2026-11-24T13:55:04Z"
+      },
+      {
+        "login": "jmbattista",
+        "author_kind": "human",
+        "state": "COMMENTED",
+        "commit_sha": "28b345ed98cf8c5b8201acc19eff7491abf35b7e",
+        "submitted_at": "2026-11-24T13:49:33Z"
+      }
+    ],
+    "review_history": [
+      {
+        "login": "coderabbitai",
+        "author_kind": "bot",
+        "state": "CHANGES_REQUESTED",
+        "commit_sha": "4e63f7fa059fd9445594a493ae703f3c59de34e3",
+        "submitted_at": "2026-11-24T13:46:52Z",
+        "review_id": 6040323663
+      },
+      {
+        "login": "coderabbitai",
+        "author_kind": "bot",
+        "state": "APPROVED",
+        "commit_sha": "28b345ed98cf8c5b8201acc19eff7491abf35b7e",
+        "submitted_at": "2026-11-24T13:55:04Z",
+        "review_id": 6040463816
+      }
+    ],
+    "review_repository": "balexda/march",
+    "review_excluded_logins": [
+      "march-bot"
+    ],
+    "copilot_review_times": {},
+    "reviews_complete": true,
+    "coderabbit": {
+      "review_times_by_head": {
+        "4e63f7fa059fd9445594a493ae703f3c59de34e3": "2026-11-24T13:46:52Z",
+        "28b345ed98cf8c5b8201acc19eff7491abf35b7e": "2026-11-24T13:55:04Z"
+      },
+      "decision": "APPROVED",
+      "decision_commit_sha": "28b345ed98cf8c5b8201acc19eff7491abf35b7e",
+      "decision_is_bot": true,
+      "decision_at": "2026-11-24T13:55:04Z",
+      "last_review_commit_sha": "28b345ed98cf8c5b8201acc19eff7491abf35b7e",
+      "last_request_at": null,
+      "last_request_sha": null
+    },
+    "review_bot_approvers": [
+      "coderabbitai"
+    ]
+  }
+}

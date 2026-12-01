@@ -509,6 +509,7 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
     reviews: any[];
     reviewObservations: ReviewObservation[];
     reviewHistory?: ReviewHistoryEntry[];
+    reviewExcludedLogins?: string[];
     copilotReviewTimes: Record<string, string>;
     comments: any[];
     reviewerNotices: ReviewerNotice[];
@@ -713,16 +714,18 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
       const sha = head.toLowerCase();
       if (Date.parse(at) > Date.parse(copilotReviewTimes[sha] ?? "1970-01-01")) copilotReviewTimes[sha] = at;
     }
-    const observed = observeReviews(reviewNodes, new Set([
+    const marchLogins = new Set([
       selfBotLogin(env),
       ...(appLogin ? [normalizeBotLogin(appLogin)] : []),
-    ]));
+    ]);
+    const observed = observeReviews(reviewNodes, marchLogins);
     if (!observed.complete) reviewsComplete = false;
     return {
       threads,
       reviews: reviewNodes.filter((review: any) => !isApp(review?.author)),
       reviewObservations: observed.observations,
       reviewHistory: observed.history,
+      reviewExcludedLogins: [...marchLogins].sort(),
       copilotReviewTimes,
       comments,
       reviewerNotices,
@@ -787,6 +790,8 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
       reviews: graphql.reviewObservations,
       review_history: graphql.reviewHistory,
       review_repository: owner?.toLowerCase(),
+      // March's own logins, removed before recording; replay re-applies them.
+      review_excluded_logins: graphql.reviewHistory ? graphql.reviewExcludedLogins : undefined,
       copilot_review_times: graphql.copilotReviewTimes,
       // False when some review pages were not read, so the gate treats the
       // review evidence as incomplete.

@@ -677,6 +677,15 @@ export async function registerRoutes(
           "an operator correction goes through POST /admin/events.",
       };
     }
+    // Herald's observer is the only writer of PR observations; the fold counts
+    // review rounds from them, so a posted one could forge round evidence.
+    if (requestedType === "slice.pr.changed") {
+      reply.code(403);
+      return {
+        error: 'event "slice.pr.changed" is not accepted on POST /events. Herald\'s observer records it; ' +
+          "an operator correction goes through POST /admin/events.",
+      };
+    }
     const validation = validateEvent((request.body ?? {}) as Record<string, unknown>);
     if (!validation.ok) {
       reply.code(400);
