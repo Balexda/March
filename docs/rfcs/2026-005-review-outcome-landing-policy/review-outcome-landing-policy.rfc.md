@@ -278,7 +278,7 @@ Recommended implementation sequence:
 | ID | Title | Depends On | Artifact |
 |----|-------|------------|----------|
 | M1 | Durable Rounds and Per-PR Round Cap | — | docs/rfcs/2026-005-review-outcome-landing-policy/01-durable-rounds-and-per-pr-round-cap.features.md |
-| M2 | Finding Observation and Per-PR Finding Ledger | — | — |
+| M2 | Finding Observation and Per-PR Finding Ledger | — | docs/rfcs/2026-005-review-outcome-landing-policy/02-finding-observation-and-per-pr-finding-ledger.features.md |
 | M3 | Review Outcome Telemetry and Baseline | M1, M2 | — |
 | M4 | Opt-In Severity Landing Policy | M1, M2, M3 | — |
 | M5 | Structured Fix Result | M2, M3 | — |
