@@ -147,7 +147,7 @@ export async function observeProfiles(
     try {
       const { senseDeps, syncDefaultBranch, checkoutStatus } = buildObserveDeps(metaForProfile(rec), app, tessera);
       const result = await runObservation({
-        store, senseDeps, profile: rec.profile, syncDefaultBranch, checkoutStatus,
+        store, senseDeps, profile: rec.profile, mergePolicy: rec.mergePolicy, syncDefaultBranch, checkoutStatus,
         onSync: onSync ? (sync) => onSync(rec.profile, sync) : undefined,
       });
       maxDurationMs = Math.max(maxDurationMs, result.durationMs);

@@ -1,3 +1,4 @@
+import { validReviewHistorySnapshot } from "../review-rounds.js";
 import type { FastifyInstance } from "fastify";
 import { isExpectDiscard } from "../../shared/branch-discard.js";
 import { isFinderAvailable, isOnPath } from "../../shared/deps.js";
@@ -378,6 +379,9 @@ export function validateEvent(rawBody: Record<string, unknown>): EventValidation
   if (SLICE_TYPES.has(type) && (typeof body.sliceId !== "string" || body.sliceId.length === 0)) {
     return { ok: false, error: `event "${type}" requires a non-empty sliceId.` };
   }
+  if (type === "slice.pr.changed" && !validReviewHistorySnapshot(body.pr)) {
+    return { ok: false, error: 'event "slice.pr.changed" has invalid review history or round metadata.' };
+  }
   if (type === "slice.dispatched" || type === "slice.integration.failed") {
     const nonEmpty = (value: unknown) => typeof value === "string" && value.trim().length > 0;
     if ((body.attemptId !== undefined || type === "slice.integration.failed") && !nonEmpty(body.attemptId)) {
@@ -670,6 +674,15 @@ export async function registerRoutes(
       reply.code(403);
       return {
         error: `event "${String(requestedType)}" is not accepted on POST /events. A Steward reports it with POST ${resultRoute}; ` +
+          "an operator correction goes through POST /admin/events.",
+      };
+    }
+    // Herald's observer is the only writer of PR observations; the fold counts
+    // review rounds from them, so a posted one could forge round evidence.
+    if (requestedType === "slice.pr.changed") {
+      reply.code(403);
+      return {
+        error: 'event "slice.pr.changed" is not accepted on POST /events. Herald\'s observer records it; ' +
           "an operator correction goes through POST /admin/events.",
       };
     }

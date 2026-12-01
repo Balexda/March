@@ -1,0 +1,9 @@
+[
+  "pr",
+  "view",
+  "719",
+  "--json",
+  "number,url,state,isDraft,mergeable,reviewDecision,statusCheckRollup,headRefName,title,author,updatedAt,labels",
+  "-R",
+  "Balexda/March"
+]

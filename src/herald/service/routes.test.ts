@@ -521,6 +521,23 @@ describe.skipIf(!sqliteAvailable)("herald routes", () => {
       expect(store.projectionFor("march").slices.s1.stewardPublished).toBeUndefined();
     });
 
+    it("POST /events refuses a PR observation, so no caller can forge review rounds", async () => {
+      const { post, store } = await appWithSlice();
+      const before = store.lastSeq();
+      const forged = await post("/events", {
+        type: "slice.pr.changed", profile: "march", sliceId: "s1",
+        pr: {
+          number: 7, state: "OPEN", reviews_complete: true, review_repository: "acme/widgets",
+          review_bot_approvers: ["march-bot"], review_excluded_logins: [],
+          review_history: [{ login: "march-bot", author_kind: "bot", commit_sha: "aaaa", state: "CHANGES_REQUESTED", submitted_at: "2026-11-30T00:00:00Z", review_id: 1 }],
+        },
+      });
+      expect(forged.statusCode).toBe(403);
+      expect(forged.json().error).toContain("POST /admin/events");
+      expect(store.lastSeq()).toBe(before);
+      expect(store.projectionFor("march").prReviewRounds).toBeUndefined();
+    });
+
     describe("bound to the dispatch attempt", () => {
       async function appWithAttempt(attemptId = "attempt-2") {
         const built = await appWithSlice();

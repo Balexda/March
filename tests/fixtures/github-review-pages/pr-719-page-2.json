@@ -1,0 +1,41 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "headRefOid": "28b345ed98cf8c5b8201acc19eff7491abf35b7e",
+        "reviews": {
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": "Y3Vyc29yOnYyOpO0MjAyNi0xMS0yNFQxMzo1NTowNFq0MjAyNi0xMS0yNFQxMzo1NTowNFrPAAAAAWgKKcg="
+          },
+          "nodes": [
+            {
+              "fullDatabaseId": "6040368346",
+              "state": "COMMENTED",
+              "submittedAt": "2026-11-24T13:49:33Z",
+              "commit": {
+                "oid": "28b345ed98cf8c5b8201acc19eff7491abf35b7e"
+              },
+              "author": {
+                "login": "JMBattista",
+                "__typename": "User"
+              }
+            },
+            {
+              "fullDatabaseId": "6040463816",
+              "state": "APPROVED",
+              "submittedAt": "2026-11-24T13:55:04Z",
+              "commit": {
+                "oid": "28b345ed98cf8c5b8201acc19eff7491abf35b7e"
+              },
+              "author": {
+                "login": "coderabbitai",
+                "__typename": "Bot"
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

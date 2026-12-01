@@ -146,9 +146,13 @@ interface ReviewEvidence {
   coderabbit?: { decision_is_bot?: true; decision?: string | null } | null;
 }
 
-export function eligibleReviewer(req: ResolvedMergeRequirements, review: ReviewObservation): boolean {
+export function eligibleReviewer(
+  req: Pick<ResolvedMergeRequirements, "botApprovers">,
+  review: Pick<ReviewObservation, "login" | "author_kind">,
+  excludedLogin: string | null = selfBotLogin(),
+): boolean {
   const login = normalizeBotLogin(review.login);
-  return login !== selfBotLogin() && (
+  return login !== excludedLogin && (
     review.author_kind === "human" ||
     (review.author_kind === "bot" && req.botApprovers.includes(login))
   );
