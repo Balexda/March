@@ -2,6 +2,7 @@ import type { PrIntegrationFailure, PrIntegrationResult } from "../../brood/serv
 import type { AgentFailureReason } from "../../observability/agent-output.js";
 import type { HatcherySpawnResult, PatchApplicationResult } from "../spawn-handoff.js";
 import type { LaunchFailure } from "../launch-failure.js";
+import type { CanaryResult } from "../canary.js";
 
 /**
  * Wire shape for a spawn request. Mirrors {@link HatcherySpawnOptions} but with
@@ -75,7 +76,18 @@ export type SpawnWorkerMessage =
   | { readonly ok: true; readonly result: HatcherySpawnResult }
   | { readonly ok: false; readonly error: string; readonly integrationOutcome?: PrIntegrationFailure; readonly agentFailureReason?: JobError["agentFailureReason"]; readonly application?: PatchApplicationResult; readonly stewardKept?: true; readonly launchFailure?: LaunchFailure };
 
-/** workerData passed into the spawn worker thread. */
-export interface SpawnWorkerData {
-  readonly request: SpawnRequest;
+/** workerData passed into the spawn worker thread: a spawn, or a canary. */
+export type SpawnWorkerData =
+  | { readonly request: SpawnRequest }
+  | { readonly canary: CanaryWorkerRequest };
+
+/** One canary run in the worker thread. */
+export interface CanaryWorkerRequest {
+  readonly backend: string;
+  readonly timeoutMs: number;
+}
+
+/** Message posted from a canary worker thread. */
+export interface CanaryWorkerMessage {
+  readonly canary: CanaryResult;
 }

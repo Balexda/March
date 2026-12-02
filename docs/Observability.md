@@ -103,6 +103,7 @@ grouping.
 | `legate.operator-merge` | Legate loop | The tick's execution of an accepted merge-now request (#593): the squash-merge, or a refusal/failed merge (errored, with `march.error` and `march.failure_stage` = `precondition`, `read` or `merge`). `legate.operator.merge` records only the API's acceptance |
 | `legate.pr-label` | Legate loop | Owned PR label reconciliation (`march:opened` / `march:needs-human`, `pr-label-added` / `pr-label-removed`). Nested on the slice's trace when the PR is slice-linked, else a per-loop trace; errored on `pr-label-failed`. Kill switch `MARCH_LEGATE_PR_LABELS=0` |
 | `hatchery.spawn` | orchestrator | `runHatcherySpawn`. A failed spawn carries `march.failure_class` and `march.retry_policy` (the launch-failure class the legate's retry follows: `auto`, `adopt`, `operator`, `until_input_changes`) |
+| `hatchery.canary` | orchestrator | `runCanarySpawn`: the canary spawn, a root of its own trace keyed by its id (`canary-<date>-<hex>`), with `march.backend`, `march.spawn_id` and `march.canary = true`. Its children are the same `image.build`, `spawn.start` and `spawn.end` spans a spawn emits, from the same `runSpawnWorker`. Errored on failure with `march.failure_class`, `march.failure_stage` and, where set, `march.canary.detail` (`credential_missing`, `canary_line_missing`); the recorded exception carries the class's fixed text, never subprocess output |
 | `legate.dispatch.held` | Legate loop | errored child span on the slice trace when a launch failure is held, not retried (`march.failure_class`, `march.retry_policy`): a diverged-branch collision waiting for the operator, an agent that declined, or an open PR to adopt |
 | `legate.dispatch.backoff` | Legate loop | errored child span on the slice trace when an `auto` launch failure is put on backoff (`march.failure_class`, `march.retry_policy`, `march.retry_at`). `march.retry_at` is the next attempt; the same time rides on `slice.escalated.retryAt`, so it survives a legate restart |
 | `legate.dispatch.rearm` | Legate loop | an `agent_declined` hold re-armed because its task file or parent spec changed on the default branch, or (`march.rearm=operator`) because an operator pressed Retry now; the next span is the single re-dispatch |
@@ -270,6 +271,10 @@ never the concrete path.
 | `march.hatchery.ready` (gauge, no unit) | `march_hatchery_ready` | `1`/`0` per readiness `{check}` = `docker` (the daemon answered) / `castra` / `github`, and per `{check, backend}` = `spawn_image` (the backend's base image is built; omitted while the daemon cannot be asked) / `agent_credential` (its credential is present), with `backend` = `codex` or `claude-code`. All as of the last `/readyz`, which the legate polls every tick. Panels: the Hatchery dashboard's Readiness row |
 | `march.hatchery.spawn.consecutive_failures` (gauge, no unit) | `march_hatchery_spawn_consecutive_failures` | finished spawn jobs that failed in a row since the last success (`/readyz` goes `degraded` at 2, `down` at 5) |
 | `march.hatchery.parked_spawns` (gauge, no unit) | `march_hatchery_parked_spawns` | parked failed spawns per `{profile, worktree}` (`worktree` = `missing`/`clean`/`dirty`/`foreign`/`unknown`). `worktree="dirty"` counts parks holding uncommitted worker patches, which the parking cap never removes and nothing recovers (`march hatchery parked --dirty` lists them). Refreshed every 5 minutes |
+| `march.hatchery.canary.runs` (counter) | `march_hatchery_canary_runs_total` | finished canary spawns by `{backend, outcome, failure_class}` (`outcome` = `success`/`failure`; `failure_class` = the launch-failure class, `none` on success). A canary is never counted in `march_hatchery_dispatches_total`, `march_spawn_runs_total` or `march_hatchery_active_spawns` |
+| `march.hatchery.canary.last_success_timestamp_seconds` (gauge, no unit) | `march_hatchery_canary_last_success_timestamp_seconds` | Unix time of the last passing canary, per `{backend}`; absent until one passes. The *Canary spawn stale* alert fires when it is older than twice the interval |
+| `march.hatchery.canary.expected_since_timestamp_seconds` (gauge, no unit) | `march_hatchery_canary_expected_since_timestamp_seconds` | Hatchery's start time, per `{backend}` the timer runs. The stale alert counts from it for a backend that has never passed, so one backend's passes never hide another that never passes |
+| `march.hatchery.canary.interval_seconds` (gauge, no unit) | `march_hatchery_canary_interval_seconds` | the canary timer's interval (`MARCH_HATCHERY_CANARY_INTERVAL_SECONDS`, default 21600; `0` = off) |
 | `march.hatchery.active_spawns` (up/down) | `march_hatchery_active_spawns` | spawn jobs currently executing |
 | `march.hatchery.uptime` (gauge, `s`) | `march_hatchery_uptime_seconds` | service process uptime |
 | `march.hatchery.heartbeat` (counter) | `march_hatchery_heartbeat_total` | liveness tick (every 15s) |
@@ -532,7 +537,13 @@ Two more dashboards cover the services.
 active spawns, dispatch error rate (`march_hatchery_dispatches_total`), HTTP
 request rate + latency percentiles, spawn success rate (shared
 `march_spawn_runs_total`), a Loki logs panel
-(`{service_name="march-hatchery"}`), and a Tempo traces table.
+(`{service_name="march-hatchery"}`), a Tempo traces table, the readiness
+checks, and a Canary spawn row: the time since each backend's last passing
+canary, and canary runs by backend, outcome and failure class. The silent
+alert rule `march-hatchery-canary-stale`
+([`docker/grafana/provisioning/alerting/march-alerts.yaml`](../docker/grafana/provisioning/alerting/march-alerts.yaml))
+fires when no canary has passed for twice the canary interval (counted from
+Hatchery's start when none has passed yet), and is off with the timer.
 [`docker/grafana/dashboards/march-legate-loop.json`](../docker/grafana/dashboards/march-legate-loop.json)
 ("**March — Legate loop service**", uid `march-legate-loop`) monitors the loop
 service: liveness (up / last-tick age / heartbeat rate), queue depth
@@ -658,6 +669,7 @@ a leg whose span is **absent**, **errored**, or carries the **wrong attributes**
 |---|---|
 | `legate.dispatch` (root) errored / wrong `march.action`, `march.dispatch_mode`, `march.task.type` | the legate didn't dispatch, or dispatched the wrong command |
 | `hatchery.spawn` / `spawn.*` errored or absent | the container/image/patch step failed before the agent ran |
+| the latest `hatchery.canary` errored too | the worker path is broken stack-wide, not this slice: its `march.failure_class` names why (`auth` an expired agent login, `docker_error` a missing image or a daemon refusing containers). `march hatchery canary` re-runs it |
 | `steward.apply` errored | the recorded checkout could not be authorized or the staged patch could not be verified. Read the bounded `march.patch.reject` code on the span or in the trace-correlated `steward_apply_failed` log |
 | `spawn.self_heal` with `march.self_heal.verdict = unsafe:*` | a `manager.launch` branch collision was left in place (open PR / diverged) and escalated; `safe:*` means it was auto-removed and the next dispatch re-creates it cleanly (#243) |
 | `legate.dispatch.held` and no later `hatchery.spawn` | the launch failure needs a change, so the loop stopped retrying on purpose. `GET /escalations` carries the class and evidence (unpushed commit SHAs, the agent's message, the declined artifact blobs) |

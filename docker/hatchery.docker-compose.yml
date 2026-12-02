@@ -71,6 +71,11 @@ services:
       # while the self-healing re-dispatch still starts clean. Default-on here;
       # unset (or empty) to restore destructive rollback.
       - MARCH_HATCHERY_PARK_FAILED=${MARCH_HATCHERY_PARK_FAILED:-1}
+      # The canary spawn (POST /canary): one short agent turn per backend with a
+      # credential, every 6h by default. 0 turns the timer off; on-demand runs
+      # and the one `march upgrade` asks for still work.
+      - MARCH_HATCHERY_CANARY_INTERVAL_SECONDS=${MARCH_HATCHERY_CANARY_INTERVAL_SECONDS:-21600}
+      - MARCH_HATCHERY_CANARY_TIMEOUT_SECONDS=${MARCH_HATCHERY_CANARY_TIMEOUT_SECONDS:-300}
       # os.homedir() resolves from HOME -> spawn records/artifacts land on the
       # mounted host HOME at the identical path.
       - HOME=${MARCH_HOST_HOME:-${HOME}}

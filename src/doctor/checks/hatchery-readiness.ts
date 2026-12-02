@@ -59,6 +59,50 @@ function backendFindings(name: string, b: Record<string, unknown>, dispatch: boo
   return out;
 }
 
+/** The fix for a failed canary, by its class. */
+function canaryRemedy(backend: string, cls: string): string {
+  switch (cls) {
+    case "auth":
+      return CREDENTIAL_REMEDY[backend] ?? "provide the credential, then march upgrade --service hatchery";
+    case "docker_error":
+      return `check the Docker daemon and that the ${backend} spawn image is built, then march hatchery canary --backend ${backend}`;
+    case "rate_limit":
+      return `wait for the agent's rate limit to reset, then march hatchery canary --backend ${backend}`;
+    default:
+      return `march logs hatchery, then march hatchery canary --backend ${backend}`;
+  }
+}
+
+/**
+ * A failed canary means a worker could not run end to end: \`fail\` for the
+ * backend the legate dispatches, \`warn\` for the others. A canary that has not
+ * passed for too long (a \`/readyz\` reason naming the canary) is a warning.
+ */
+function canaryFindings(body: Record<string, unknown>, dispatchBackend: string | undefined): Finding[] {
+  const canary = isObject(body.canary) ? body.canary : undefined;
+  if (!canary) return [];
+  const out: Finding[] = [];
+  const backends = isObject(canary.backends) ? canary.backends : {};
+  for (const [name, b] of Object.entries(backends)) {
+    if (!isObject(b) || b.ok !== false) continue;
+    const cls = typeof b.class === "string" ? b.class : "other";
+    const dispatch = name === dispatchBackend;
+    out.push({
+      check: CHECK, title: `canary ${name}`, severity: dispatch ? "fail" : "warn",
+      detail: `the ${name} canary spawn failed (${cls})${typeof b.reason === "string" ? `: ${b.reason}` : ""}` +
+        (typeof b.finished_at === "string" ? ` at ${b.finished_at}` : ""),
+      remedy: canaryRemedy(name, cls),
+    });
+  }
+  const failedDispatch = out.some((f) => f.title === `canary ${dispatchBackend}`);
+  if (!failedDispatch) {
+    for (const reason of strings(body.reasons).filter((r) => / canary /.test(r))) {
+      out.push({ check: CHECK, title: "canary", severity: "warn", detail: reason, remedy: "march hatchery canary" });
+    }
+  }
+  return out;
+}
+
 export async function checkHatcheryReadiness(ctx: DoctorContext): Promise<CheckResult> {
   const answer = await ctx.hatchery.readyz();
   if (!answer.answered) {
@@ -136,9 +180,11 @@ export async function checkHatcheryReadiness(ctx: DoctorContext): Promise<CheckR
     });
   }
 
+  findings.push(...canaryFindings(body, dispatchBackend));
+
   // Anything the body reports that the structured fields above did not explain
   // (e.g. a degraded image listing), so a non-ok state never reads as a pass.
-  const explained = findings.some((f) => f.severity === "fail" || f.title === "spawns");
+  const explained = findings.some((f) => f.severity === "fail" || f.title === "spawns" || f.title.startsWith("canary"));
   if (body.state !== "ok" && !explained) {
     const severity = body.state === "down" ? "fail" : "warn";
     const reasons = strings(body.reasons);

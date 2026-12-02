@@ -34,9 +34,11 @@ import {
   getParked,
   HatcheryClientError,
   resolveHatcheryUrl,
+  runCanaryViaService,
   runSpawnViaService,
 } from "../hatchery/service/client.js";
 import { formatParkedListing } from "./hatchery-parked.js";
+import { canaryRunPassed, formatCanaryRun, upgradeCanaryStep } from "./hatchery-canary.js";
 import { PARKED_WORKTREE_STATES, type ParkedWorktreeState } from "../hatchery/parked.js";
 import { runCastraServer } from "../castra/serve.js";
 import { CASTRA_TOKEN_ENV } from "../castra/config.js";
@@ -809,7 +811,8 @@ program
     "--wait-timeout <seconds>",
     `How long to wait for the recreated services to be healthy and ready (0 checks once; default ${UPGRADE_WAIT_TIMEOUT_MS / 1000})`,
   )
-  .action(async (opts: { service?: string; waitTimeout?: string }) => {
+  .option("--no-canary", "Skip the canary spawn Hatchery runs once it is ready again")
+  .action(async (opts: { service?: string; waitTimeout?: string; canary?: boolean }) => {
     commandHandled = true;
     try {
       let timeoutMs = UPGRADE_WAIT_TIMEOUT_MS;
@@ -852,7 +855,14 @@ program
         console.log("");
         for (const line of formatUpgradeWait(result.wait)) console.log(line);
       }
-      process.exitCode = upgradeSucceeded(result) ? SUCCESS : ERROR;
+      // A recreated Hatchery that is ready runs one canary spawn per backend
+      // with a credential: the one check that a worker actually runs.
+      const canary = await upgradeCanaryStep(result.wait, { enabled: opts.canary !== false, run: () => runCanaryViaService() });
+      if (canary.lines.length > 0) {
+        console.log("");
+        for (const line of canary.lines) console.log(line);
+      }
+      process.exitCode = upgradeSucceeded(result) && !canary.failed ? SUCCESS : ERROR;
     } catch (err) {
       process.stderr.write((err instanceof Error ? err.message : String(err)) + "\n");
       process.exitCode = ERROR;
@@ -2182,6 +2192,39 @@ hatchery
       if (opts.json) console.log(JSON.stringify({ ok: false, error }, null, 2));
       process.stderr.write(error + "\n");
       process.exitCode = ERROR;
+    }
+  });
+
+hatchery
+  .command("canary")
+  .description(
+    "Run the canary spawn: the worker half of a real spawn (image, container, agent, capture, classification, patch) on a throwaway repository, per backend with a credential. No steward, branch or PR. Exits non-zero when any backend fails.",
+  )
+  .option("--backend <name>", "Only this backend (runs even when its credential is missing, to report it)")
+  .option("--timeout <seconds>", "How long to wait for the run to finish (default 900)")
+  .option("--json", "Print the finished run as JSON")
+  .action(async (opts: { backend?: string; timeout?: string; json?: boolean }) => {
+    commandHandled = true;
+    let timeoutMs: number | undefined;
+    if (opts.timeout !== undefined) {
+      const seconds = Number(opts.timeout);
+      if (!Number.isFinite(seconds) || seconds <= 0) {
+        process.stderr.write(`--timeout must be a number of seconds > 0 (got "${opts.timeout}").\n`);
+        process.exitCode = USAGE_ERROR;
+        return;
+      }
+      timeoutMs = Math.round(seconds * 1000);
+    }
+    try {
+      const run = await runCanaryViaService({ backend: opts.backend?.trim() || undefined, timeoutMs });
+      if (opts.json) console.log(JSON.stringify(run, null, 2));
+      else for (const line of formatCanaryRun(run)) console.log(line);
+      process.exitCode = canaryRunPassed(run) ? SUCCESS : ERROR;
+    } catch (err) {
+      const error = err instanceof HatcheryClientError ? err.message : (err as Error).message;
+      if (opts.json) console.log(JSON.stringify({ ok: false, error }, null, 2));
+      process.stderr.write(error + "\n");
+      process.exitCode = err instanceof HatcheryClientError && err.status === 400 ? USAGE_ERROR : ERROR;
     }
   });
 

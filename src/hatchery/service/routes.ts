@@ -18,6 +18,7 @@ import {
   type GitHubCredentialCheck,
 } from "./readiness.js";
 import type { JobStore } from "./jobs.js";
+import type { CanaryRunner } from "./canary-runner.js";
 import { createParkedInventoryCache, PARKED_WORKTREE_STATES, type ParkedInventoryCache } from "../parked.js";
 import type { SpawnRequest } from "./types.js";
 import { INVALID_BASE_BRANCH, isGitBranchName } from "../git-branch-name.js";
@@ -39,6 +40,8 @@ export interface RoutesOptions {
   readonly readiness?: ReadinessProbes;
   /** The parked-spawn inventory `GET /parked` and the parked gauge read. */
   readonly parked?: ParkedInventoryCache;
+  /** The canary runner `POST /canary`, `GET /canary` and `/readyz` use; absent: no canary routes. */
+  readonly canary?: CanaryRunner;
 }
 
 export type SpawnRequestValidation =
@@ -198,6 +201,7 @@ export async function registerRoutes(
       spawns: store.spawnWindow.snapshot(),
       dispatchBackend: LEGATE_DISPATCH_BACKEND,
       backends,
+      ...(opts.canary && { canary: opts.canary.status() }),
     });
     reply.code(body.state === "down" ? 503 : 200);
     return body;
@@ -228,6 +232,28 @@ export async function registerRoutes(
         (profile === undefined || r.profile === profile) && (worktree === undefined || r.worktree === worktree)),
     };
   });
+
+  // The canary spawn: the worker half of a real spawn on a throwaway repository.
+  // `POST` starts one (or joins the one running) and answers at once; `GET`
+  // reads the latest result per backend.
+  const canary = opts.canary;
+  if (canary) {
+    app.post("/canary", async (request, reply) => {
+      const body = (request.body ?? {}) as { backend?: unknown };
+      let backends: string[] | undefined;
+      if (body.backend !== undefined && body.backend !== null) {
+        if (typeof body.backend !== "string" || !getBackend(body.backend.trim())) {
+          reply.code(400);
+          return { error: `Unknown backend "${String(body.backend)}". Supported backends: ${listBackends().join(", ")}` };
+        }
+        backends = [body.backend.trim()];
+      }
+      const started = canary.start("demand", backends);
+      reply.code(202);
+      return { id: started.run.id, joined: started.joined, backends: started.run.backends };
+    });
+    app.get("/canary", async () => canary.status());
+  }
 
   app.post("/spawns", async (request, reply) => {
     const validation = validateSpawnRequest(

@@ -49,8 +49,9 @@ without them (`MARCH_GIT_DESCRIBE`, `MARCH_GIT_SHA`, `MARCH_BUILD_TIME`).
 Readiness answers "can Hatchery spawn right now", not "is the process up". It
 closes the 2026-11-22 outage, where every spawn failed `tessera:unconfigured`
 for five hours while `/healthz` and the old `/readyz` (docker + castra only)
-stayed green. Readiness checks presence, never validity: an expired agent
-login still reads as present here, and only a real agent call finds it.
+stayed green. The daemon, image and credential checks are presence checks: an
+expired agent login still reads as present there. Only a real agent call finds
+it, which is what the canary (`canary`, below) makes.
 
 ```json
 {
@@ -82,6 +83,16 @@ login still reads as present here, and only a real agent call finds it.
       "problems": ["agent credential missing (ANTHROPIC_API_KEY): set ANTHROPIC_API_KEY in Hatchery's environment, then recreate it (march upgrade --service hatchery)"]
     }
   },
+  "canary": {
+    "enabled": true, "interval_seconds": 21600, "running": false,
+    "backends": {
+      "codex": {
+        "ok": true, "class": null,
+        "reason": "The worker ran the agent and its patch carried the canary line.",
+        "finished_at": "2026-11-22T12:00:00.000Z", "last_success_at": "2026-11-22T12:00:00.000Z"
+      }
+    }
+  },
   "reasons": []
 }
 ```
@@ -98,6 +109,7 @@ login still reads as present here, and only a real agent call finds it.
 | `spawns` | In-memory rolling window over the last 20 finished jobs: `recent` and `failed` counts, `consecutive_failures` since the last success, and `last_error`, which is a low-cardinality reason code (a Hatchery GitHub code such as `tessera:unconfigured`, one of the six `result_*` reasons, `worker_exit`, `patch_apply_failed`, `branch_collision`, `castra_error`, `docker_error`, `timeout`, `other`, or the integration `failureReason` of a job that carries an attempt, such as `handoff_failed`). Also `last_error_at` and `last_success_at` (ISO, or `null`). A restart resets the window. |
 | `dispatch_backend` | The backend the legate puts on every dispatch (`LEGATE_DISPATCH_BACKEND` in `src/spawn/backends.ts`, currently `codex`). It is one constant for every profile, not a per-profile setting. |
 | `backends.<name>` | One entry per backend. `image` is the backend's base image and whether it exists in the local image store (one `docker image ls`, run alongside `docker version`); `present` is `null` when the daemon could not be asked. `toolchain_images` lists the toolchain layers (`jvm`) the same way; they are reported and never change `state`, because the toolchain is chosen per spawn from the repository. `credential` is the spawn's own presence check (`missingRequiredEnvVars` and `missingCredentialMounts`): `missing` names the env vars or mounts, never a value or a path. `ready` is image present and credential present. `problems` is one sentence per failing part, with its fix. `dispatch` is true for `dispatch_backend`. |
+| `canary` | The canary spawn (see `POST /canary`). `enabled` is the timer being on, `interval_seconds` its interval, `running` whether a canary is running now. `backends.<name>` is that backend's latest canary: `ok`, `class` (a launch-failure class, `null` on success), `reason` (the class's fixed text, never agent or subprocess output), `finished_at`, and `last_success_at` (`null` until one passes). A backend with no canary yet is absent. A restart resets it. |
 | `reasons` | One human sentence per failing check. Empty when `state` is `ok`. Problems of a backend other than `dispatch_backend` are not listed here; they are in that backend's `problems`. |
 
 State rules:
@@ -105,13 +117,18 @@ State rules:
 | State | When |
 |-------|------|
 | `down` | `docker` is false (the daemon did not answer), or `castra` is false, or `github.ok` is false (including when Tessera is not running or cannot vend credentials), or the `dispatch_backend`'s image is not built or its credential is missing, or `consecutive_failures >= 5`. |
-| `degraded` | Not down, and `consecutive_failures >= 2`, or the daemon answered but the image list could not be read. |
+| `degraded` | Not down, and `consecutive_failures >= 2`, or the daemon answered but the image list could not be read, or the `dispatch_backend`'s latest canary failed (`the codex canary failed (<class>): <reason>`), or, with the timer on, no `dispatch_backend` canary has passed for twice `interval_seconds` (counted from Hatchery's start when none has passed yet). |
+| `ok` | Otherwise. |
 
 A backend the legate does not dispatch never changes `state`: a host that runs
 only codex is not `down` because the claude image is missing. Such a backend is
 reachable only from an operator's `march hatchery spawn --backend <name>`, and
-`march doctor` warns about it.
-| `ok` | Otherwise. |
+`march doctor` warns about it. The same holds for its canary.
+
+A canary never makes Hatchery `down`. A canary that is itself wrong (a flaky
+turn, a rate limit on its one call) would then stop every dispatch. Real jobs
+make Hatchery `down` through the spawn window, and the daemon, image and
+credential checks make it `down` before any spawn runs.
 
 ### `POST /spawns`
 
@@ -275,6 +292,56 @@ restarts or evicts its job. [March vision](../../vision.md) ·
 
 A legacy manifest is one written before #752, without `failureClass`, `repoPath` or `parkedAt`. It reports `legacy: true`, the class `legacy:<stage>:<reason>`, and the manifest's mtime as `parkedAt`. `march hatchery parked [--profile p] [--dirty | --worktree <state>] [--json]` prints this listing. The `march_hatchery_parked_spawns{profile,worktree}` gauge carries the same counts.
 
+### `POST /canary` and `GET /canary`
+
+| Field | Contract |
+|-------|----------|
+| Method and path | `POST /canary`; `GET /canary` |
+| Request envelope | `POST`: optional JSON body `{ "backend": string }` to run one backend (even one whose credential is missing, so the canary reports it). Without it, every backend whose credential is present, the dispatch backend first; with none present, the dispatch backend. `GET`: none. |
+| Response envelope | `POST`: `202` with `{ id, joined, backends }` as soon as the run starts. `joined` is true when a run already going covers every backend asked for: the request joins it instead of starting another. A request for a backend the running run does not cover starts a run that waits for it, so two canaries never run at once and the result is for the backends asked for. Only the timer, or a run covering every backend the timer runs, resets the timer's interval. `GET`: `200` with `{ enabled, interval_seconds, timeout_seconds, running, last_run, latest, last_success_at, booted_at }`. A run is `{ id, trigger, backends, startedAt, finishedAt?, results }`; `latest` maps each backend to its latest result. |
+| Visible status or error behavior | An unknown `backend` returns `400` with `{ "error": string }`. A canary that fails is a result, never an HTTP error. |
+
+The canary runs the worker half of a real spawn, the same `runSpawnWorker` a
+dispatch runs: the snapshot image build, `docker create`/`cp`/`start`/`wait`/`logs`,
+the real agent CLI with one short turn, the worker result read from the stopped
+container, the agent-failure scan, the ending's class and the bounded patch file
+with its checks. Its repository is a temporary directory Hatchery
+makes: one file (`CANARY.md`), one commit. The task asks the agent to append one
+line carrying a random nonce; the canary passes when the worker's patch file
+passes the checks a spawn applies and adds that line. Each result is:
+
+| Field | Meaning |
+|-------|---------|
+| `backend`, `ok` | The backend, and whether it passed. |
+| `class` | `null` on success, else the launch-failure class from the same code a spawn uses: `auth`, `rate_limit` or `timeout` from the agent-failure scan; `agent_declined` or `worker_exit` from the exit code; `extraction_rejected` when no patch, or a patch without the line, came back; `docker_error` for a build or container failure (a missing base image fails at `image_build`); `timeout` past the bound; `other` otherwise. |
+| `reason` | The class's fixed text (the `spawn_failed` diagnostics of the integration outcome). |
+| `detail` | `credential_missing` (nothing ran), `canary_line_missing`, `worker_crashed` (the worker thread ended before reporting), or `null`. |
+| `stage` | `image_build` or `container_run` on failure, else `null`. |
+| `exitCode`, `spawnId`, `startedAt`, `finishedAt`, `durationMs` | The worker's exit code when it ran to the end; the canary's own id (`canary-<date>-<hex>`). |
+
+Rules:
+
+- It touches no profile repository and creates no Steward session, branch,
+  worktree, spawn record, Brood row, Herald event or pull request. Castra, Brood
+  and Tessera are not called.
+- Its container, image and repository are removed on every path. A canary is
+  never parked, whatever `MARCH_HATCHERY_PARK_FAILED` says.
+- One canary at a time, one backend after another, in a worker thread. Each
+  backend's run is bounded end to end by `MARCH_HATCHERY_CANARY_TIMEOUT_SECONDS`
+  (default 300).
+- A canary is not a job: it is not in `GET /spawns/:id`, the spawn window, the
+  dispatch or spawn-run metrics, or the active-spawns gauge. It holds no spawn
+  slot.
+- It runs on demand, after `march upgrade` (once Hatchery is ready), and on a
+  timer: `MARCH_HATCHERY_CANARY_INTERVAL_SECONDS` (default 21600, `0` turns the
+  timer off). The first timer canary runs 5 minutes after start; after that one
+  is started when the last run started an interval ago.
+- Results are in memory; a restart clears them.
+
+`march hatchery canary [--backend <name>] [--timeout <s>] [--json]` starts one
+and waits for it, printing one line per backend, and exits non-zero when any
+backend failed.
+
 ## Invariants
 
 - The service accepts a spawn request only after `prompt`, `backend`, and `repoPath` are present and usable by the HTTP boundary.
@@ -346,6 +413,7 @@ A legacy manifest is one written before #752, without `failureClass`, `repoPath`
 | Invalid toolchain | `POST /spawns` | `400` with `{ "error": string }` | A provided `toolchain` is not one of Hatchery's allowed selections. |
 | Invalid artifact paths | `POST /spawns` | `400` with `{ "error": string }` | `artifactPaths` is not an array of at most 8 non-empty repo-relative paths (absolute paths and `..` segments are rejected). |
 | Unknown job id | `GET /spawns/:id` | `404` with `{ "error": string }` | No retained job record exists for the requested id. |
+| Unknown canary backend | `POST /canary` | `400` with `{ "error": string }` | The `backend` is not registered; the message includes supported backend names. |
 | Readiness down | `GET /readyz` | `503` with the readiness body, `state: "down"`, `ready: false` | The Docker daemon or Castra is unavailable, Tessera cannot give Hatchery a GitHub credential, the dispatch backend's spawn image is not built or its agent credential is missing, or the last 5 or more spawns failed. `reasons` names each cause. |
 
 ### GitHub base pinning and branch collisions

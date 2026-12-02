@@ -634,13 +634,14 @@ export function buildSpawnCommitPrompt(operatorPrompt: string): string {
   ].join("\n");
 }
 
-class PatchRejection extends Error {
+export class PatchRejection extends Error {
   constructor(readonly reason: PatchFailureReason, options?: ErrorOptions) {
     super(`Worker patch rejected (${reason})`, options);
   }
 }
 
-function validateWorkerPatch(
+/** The worker's patch file, checked against its result's metadata and the checkout it applies to. Throws {@link PatchRejection}. */
+export function validateWorkerPatch(
   file: Awaited<ReturnType<typeof readSpawnWorkerPatch>>,
   metadata: NonNullable<WorkerResult["patch"]>,
   worktree: string,
@@ -2167,6 +2168,178 @@ export async function pinManagerWorktreeToDefaultBranch(
   return { defaultBranch, fetched, pinned };
 }
 
+export type SpawnWorkerStage = "image_build" | "container_run";
+
+/**
+ * Bounds for the worker's Docker calls. Each returns the call's timeout in ms,
+ * or undefined for the call's own default. `check` throws once the caller's
+ * deadline has passed, and runs before the container is created;
+ * `deadlinePassed` reports it without throwing, for the ending's classification.
+ */
+export interface SpawnWorkerBounds {
+  readonly check: () => void;
+  readonly build: () => number | undefined;
+  readonly container: () => number | undefined;
+  readonly wait: () => number | undefined;
+  /** Each copy of the worker result and of its patch file. */
+  readonly result: () => number | undefined;
+  readonly deadlinePassed: () => boolean;
+}
+
+/** What the caller records as the worker half advances. Each runs where the worker would have written it. */
+export interface SpawnWorkerHooks {
+  readonly stage?: (stage: SpawnWorkerStage) => void;
+  readonly imageBuilt?: (imageTag: string) => void;
+  /** The container exists from here on: the caller removes it (or parks it). */
+  readonly containerCreated?: (containerId: string) => void;
+  readonly running?: (containerId: string) => void;
+  /** The typed result as read from the stopped container (in the `spawn.result.persist` span). */
+  readonly resultRetrieved?: (exitCode: number, retrieval: SpawnWorkerRetrieval) => void;
+  readonly stopped?: (exitCode: number) => void;
+}
+
+export interface SpawnWorkerInput {
+  readonly spawnId: string;
+  readonly backend: SpawnBackend;
+  /** The checkout the worker's snapshot is built from (its tracked files). */
+  readonly sourcePath: string;
+  /** The prompt the worker runs, already wrapped by {@link buildSpawnCommitPrompt}. */
+  readonly prompt: string;
+  readonly toolchain?: string;
+  /** Parent of the `image.build`, `spawn.*` spans. */
+  readonly trace: DispatchTrace;
+  /** Resource attributes for the in-container emitter, besides `service.name`. */
+  readonly otelAttributes: Readonly<Record<string, string>>;
+  readonly bounds: SpawnWorkerBounds;
+  readonly hooks?: SpawnWorkerHooks;
+}
+
+export type SpawnWorkerRetrieval = ResultRetrieval | { readonly status: "runtime_error" };
+export type SpawnWorkerPatchFile = Awaited<ReturnType<typeof readSpawnWorkerPatch>>;
+
+/**
+ * How the worker ended. `failed` carries the class (deadline, agent CLI event,
+ * runtime or result failure, or a result that is neither a patch nor a clean
+ * decline). `no_changes` is the worker's own clean decline: the caller builds
+ * its evidence. `patch_produced` carries the patch file, still unvalidated.
+ */
+export interface SpawnWorkerOutcome {
+  readonly exitCode: number;
+  readonly logs: string;
+  readonly retrieval: SpawnWorkerRetrieval;
+  readonly result?: WorkerResult;
+  readonly agentFailureReason: AgentFailureReason;
+  /** The patch file was read: a produced patch, no agent failure, and the deadline had not passed. */
+  readonly patchEligible: boolean;
+  readonly ending:
+    | { readonly kind: "failed"; readonly failure: LaunchFailure }
+    | { readonly kind: "no_changes" }
+    | {
+        readonly kind: "patch_produced";
+        readonly patchFile: SpawnWorkerPatchFile;
+        readonly metadata: NonNullable<WorkerResult["patch"]>;
+      };
+}
+
+/**
+ * The worker half of a spawn: build the snapshot image, create, fill and start
+ * the container, wait for it, read its typed result, output and patch file,
+ * then classify the ending. A real spawn ({@link runHatcherySpawn}) and the
+ * canary ({@link runCanarySpawn}) both run exactly this. Docker failures before
+ * the wait throw (`BuildError`, `LaunchError`, `SnapshotError`); every way the
+ * worker itself can end is returned. The stopped container is left in place:
+ * the caller removes or parks it, and removes the image once the build started.
+ */
+export async function runSpawnWorker(input: SpawnWorkerInput): Promise<SpawnWorkerOutcome> {
+  const { trace, bounds, hooks = {} } = input;
+  hooks.stage?.("image_build");
+  trace.span("image.build", (buildSpan) => {
+    const handle = createBuildContext(input.sourcePath);
+    try {
+      // Pick the toolchain layer image for this (agent, repo): an explicit
+      // profile override wins, else auto-detect from the snapshot's marker
+      // files. Node repos resolve to the unchanged base image (no layer), so
+      // this is a no-op for today's node-only flow. The snapshot already
+      // mirrors the worktree's tracked files, so detect against it.
+      const resolvedToolchain = resolveToolchain(input.toolchain, handle.contextPath);
+      const baseImage = resolveToolchainImage(input.backend.baseImage, resolvedToolchain.toolchain);
+      buildSpan.setAttributes({
+        "march.toolchain": resolvedToolchain.toolchain,
+        "march.toolchain.source": resolvedToolchain.source,
+      });
+      const dockerfilePath = writeSpawnDockerfile(handle.contextPath, baseImage);
+      const buildTimeoutMs = bounds.build();
+      const imageTag = buildSpawnImage({
+        spawnId: input.spawnId,
+        contextPath: handle.contextPath,
+        dockerfilePath,
+        ...(buildTimeoutMs !== undefined && { timeoutMs: buildTimeoutMs }),
+      });
+      hooks.imageBuilt?.(imageTag);
+    } finally {
+      handle.cleanup();
+    }
+  });
+
+  hooks.stage?.("container_run");
+  bounds.check();
+  let containerId: string | undefined;
+  trace.span("spawn.start", () => {
+    const otelCtx = buildSpawnOtelContext({
+      traceparent: trace.traceparent(),
+      attributes: { "service.name": "march-spawn", ...input.otelAttributes },
+    });
+    const createTimeoutMs = bounds.container();
+    containerId = createSpawnContainer({
+      spawnId: input.spawnId,
+      backend: input.backend,
+      otel: otelCtx,
+      ...(createTimeoutMs !== undefined && { timeoutMs: createTimeoutMs }),
+    });
+    hooks.containerCreated?.(containerId);
+    copyPromptToContainer(containerId, input.prompt, bounds.container());
+    if (otelCtx) copyOtelEmitterToContainer(containerId, bounds.container());
+    startSpawnContainer(containerId, bounds.container());
+    hooks.running?.(containerId);
+  });
+  const id = containerId!;
+
+  const { exitCode } = trace.span("spawn.end", () => waitForSpawnContainer(id, bounds.wait()));
+  const retrieval: SpawnWorkerRetrieval = await trace.spanAsync("spawn.result", async () =>
+    readSpawnWorkerResult(id, bounds.result()))
+    .catch(() => ({ status: "runtime_error" } as const));
+  if (hooks.resultRetrieved) {
+    const persist = hooks.resultRetrieved;
+    trace.span("spawn.result.persist", () => persist(exitCode, retrieval));
+  }
+  const logs = readSpawnContainerLogs(id);
+  hooks.stopped?.(exitCode);
+  // Agent CLI events outrank retrieval errors and the worker's own result.
+  const agentFailureReason = classifyAgentFailure(logs);
+  const deadlinePassed = bounds.deadlinePassed();
+  const result = retrieval.status === "retrieved" ? retrieval.result : undefined;
+
+  const patchEligible = !deadlinePassed && agentFailureReason === "none" && result?.outcome === "patch_produced";
+  const patchFile = patchEligible
+    ? await trace.spanAsync("spawn.patch", async () => readSpawnWorkerPatch(id, bounds.result()))
+      .catch(() => undefined)
+    : undefined;
+
+  const base = { exitCode, logs, retrieval, ...(result && { result }), agentFailureReason, patchEligible };
+  const failed = (failure: LaunchFailure): SpawnWorkerOutcome => ({ ...base, ending: { kind: "failed", failure } });
+  if (deadlinePassed || bounds.deadlinePassed()) return failed(launchFailureFromReason("timeout"));
+  if (agentFailureReason !== "none") return failed(launchFailureFromReason(classForAgentFailure(agentFailureReason)));
+  if (retrieval.status === "runtime_error" || (result?.outcome === "patch_produced" && !patchFile)) {
+    return failed(launchFailureFromReason("docker_error"));
+  }
+  if (retrieval.status !== "retrieved") return failed(launchFailureFromReason(RESULT_FAILURE_REASONS[retrieval.status]));
+  if (result?.outcome === "no_changes") return { ...base, ending: { kind: "no_changes" } };
+  if (result?.outcome !== "patch_produced" || !patchFile || !result.patch) {
+    return failed(launchFailureFromReason("worker_exit"));
+  }
+  return { ...base, ending: { kind: "patch_produced", patchFile, metadata: result.patch } };
+}
+
 export function validateHatcherySpawnBackend(backend: SpawnBackend): void {
   const missingEnvVars = missingRequiredEnvVars(backend);
   const missingMounts = missingCredentialMounts(backend);
@@ -2376,87 +2549,48 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
     stage = "image_build";
     imageBuildStarted = true;
     const snapshotBase = headCommit(managerWorktree);
-    dispatch.span("image.build", (buildSpan) => {
-      const handle = createBuildContext(managerWorktree);
-      try {
-        // Pick the toolchain layer image for this (agent, repo): an explicit
-        // profile override wins, else auto-detect from the snapshot's marker
-        // files. Node repos resolve to the unchanged base image (no layer), so
-        // this is a no-op for today's node-only flow. The snapshot already
-        // mirrors the worktree's tracked files, so detect against it.
-        const resolvedToolchain = resolveToolchain(
-          input.toolchain,
-          handle.contextPath,
-        );
-        const baseImage = resolveToolchainImage(
-          input.backend.baseImage,
-          resolvedToolchain.toolchain,
-        );
-        buildSpan.setAttributes({
-          "march.toolchain": resolvedToolchain.toolchain,
-          "march.toolchain.source": resolvedToolchain.source,
-        });
-        const dockerfilePath = writeSpawnDockerfile(
-          handle.contextPath,
-          baseImage,
-        );
-        const imageTag = buildSpawnImage({
-          spawnId,
-          contextPath: handle.contextPath,
-          dockerfilePath,
-          ...(attempt && { timeoutMs: stewardTimeRemaining(2_147_483_647) }),
-        });
-        updateSpawnRecordImageId(spawnId, imageTag, input.homeDir);
-      } finally {
-        handle.cleanup();
-      }
+    const remaining = (cap: number) => (attempt ? stewardTimeRemaining(cap) : undefined);
+    const worker = await runSpawnWorker({
+      spawnId,
+      backend: input.backend,
+      sourcePath: managerWorktree,
+      prompt: spawnPrompt,
+      toolchain: input.toolchain,
+      trace: dispatch,
+      otelAttributes: {
+        "march.profile": profile,
+        "march.task.name": taskName,
+        "march.task.type": taskType,
+        "march.backend": input.backend.name,
+        "march.spawn_id": spawnId,
+        "march.slice_id": sliceId,
+      },
+      bounds: {
+        check: () => { stewardTimeRemaining(1); },
+        build: () => remaining(2_147_483_647),
+        container: () => remaining(60_000),
+        wait: () => remaining(2_147_483_647),
+        // The read is capped by the Steward deadline. A result that arrives after
+        // it is a timeout, like the wait it follows, so the recorded reason and the
+        // job's class name the same failure.
+        result: () => remaining(WORKER_RESULT_TIMEOUT_MS),
+        deadlinePassed: () => attempt !== undefined && stewardDeadlineExpired(),
+      },
+      hooks: {
+        stage: (next) => { stage = next; },
+        imageBuilt: (imageTag) => updateSpawnRecordImageId(spawnId, imageTag, input.homeDir),
+        containerCreated: (id) => { containerId = id; },
+        running: (id) => markSpawnRecordRunning(spawnId, id, input.homeDir),
+        resultRetrieved: (containerExitCode, retrieval) =>
+          saveWorkerResultEvidence(spawnId, input.homeDir, containerExitCode, retrieval),
+        stopped: (containerExitCode) => markSpawnRecordStopped(spawnId, containerExitCode, input.homeDir),
+      },
     });
-
-    stage = "container_run";
-    stewardTimeRemaining(1);
-    dispatch.span("spawn.start", () => {
-      const otelCtx = buildSpawnOtelContext({
-        traceparent: dispatch.traceparent(),
-        attributes: {
-          "service.name": "march-spawn",
-          "march.profile": profile,
-          "march.task.name": taskName,
-          "march.task.type": taskType,
-          "march.backend": input.backend.name,
-          "march.spawn_id": spawnId,
-          "march.slice_id": sliceId,
-        },
-      });
-      const remaining = () => attempt ? stewardTimeRemaining(60_000) : undefined;
-      containerId = createSpawnContainer({
-        spawnId,
-        backend: input.backend,
-        otel: otelCtx,
-        ...(attempt && { timeoutMs: remaining() }),
-      });
-      copyPromptToContainer(containerId, spawnPrompt, remaining());
-      if (otelCtx) copyOtelEmitterToContainer(containerId, remaining());
-      startSpawnContainer(containerId, remaining());
-      markSpawnRecordRunning(spawnId, containerId, input.homeDir);
-    });
-
-    const waitResult = dispatch.span("spawn.end", () =>
-      waitForSpawnContainer(containerId!, attempt ? stewardTimeRemaining(2_147_483_647) : undefined));
-    exitCode = waitResult.exitCode;
-    // The read is capped by the Steward deadline. A result that arrives after
-    // it is a timeout, like the wait it follows, so the recorded reason and the
-    // job's class name the same failure.
-    const workerResult = await dispatch.spanAsync("spawn.result", async () =>
-      readSpawnWorkerResult(containerId!, attempt ? stewardTimeRemaining(WORKER_RESULT_TIMEOUT_MS) : undefined))
-      .catch(() => ({ status: "runtime_error" } as const));
-    dispatch.span("spawn.result.persist", () =>
-      saveWorkerResultEvidence(spawnId, input.homeDir, waitResult.exitCode, workerResult));
-    logs = readSpawnContainerLogs(containerId!);
-    markSpawnRecordStopped(spawnId, waitResult.exitCode, input.homeDir);
-    // Agent CLI events outrank retrieval errors and the worker's own result.
-    agentFailureReason = classifyAgentFailure(logs);
-    const deadlinePassed = attempt !== undefined && stewardDeadlineExpired();
-    const result = workerResult.status === "retrieved" ? workerResult.result : undefined;
+    exitCode = worker.exitCode;
+    logs = worker.logs;
+    agentFailureReason = worker.agentFailureReason;
+    const waitResult = { exitCode: worker.exitCode };
+    const result = worker.result;
     if (result) dispatch.setAttributes({ "march.spawn_outcome": result.outcome });
 
     if (agentFailureReason !== "none") {
@@ -2464,8 +2598,7 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       dispatch.setAttributes({ "march.agent_failure_reason": agentFailureReason });
     }
 
-    const patchEligible = !deadlinePassed && agentFailureReason === "none" && result?.outcome === "patch_produced";
-    if (patchEligible) {
+    if (worker.patchEligible) {
       // Record token usage of the completed turn (codex emits it on the final
       // `turn.completed` line) before moving on to patch extraction.
       const tokenUsage = parseTokenUsage(logs);
@@ -2473,30 +2606,18 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
         recordSpawnTokens({ backend: input.backend.name, profile, taskType, usage: tokenUsage });
       }
     }
-    const patchFile = patchEligible
-      ? await dispatch.spanAsync("spawn.patch", async () =>
-        readSpawnWorkerPatch(containerId!, attempt ? stewardTimeRemaining(WORKER_RESULT_TIMEOUT_MS) : undefined))
-        .catch(() => undefined)
-      : undefined;
+    const patchFile = worker.ending.kind === "patch_produced" ? worker.ending.patchFile : undefined;
 
     let failure: LaunchFailure | undefined;
-    if (deadlinePassed || (attempt && stewardDeadlineExpired())) {
-      failure = launchFailureFromReason("timeout");
-    } else if (agentFailureReason !== "none") {
-      failure = launchFailureFromReason(classForAgentFailure(agentFailureReason));
-    } else if (workerResult.status === "runtime_error" || (result?.outcome === "patch_produced" && !patchFile)) {
-      failure = launchFailureFromReason("docker_error");
-    } else if (workerResult.status !== "retrieved") {
-      failure = launchFailureFromReason(RESULT_FAILURE_REASONS[workerResult.status]);
-    } else if (result?.outcome === "no_changes") {
+    if (worker.ending.kind === "failed") {
+      failure = worker.ending.failure;
+    } else if (worker.ending.kind === "no_changes") {
       failure = agentDeclinedFailure({
         logs,
         worktreePath: manager.worktreePath,
         baseCommit: snapshotBase,
         artifactPaths: input.artifactPaths,
       });
-    } else if (result?.outcome !== "patch_produced") {
-      failure = launchFailureFromReason("worker_exit");
     }
     if (failure) {
       const artifacts = createHatcherySpawnArtifacts({

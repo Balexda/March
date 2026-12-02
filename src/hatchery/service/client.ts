@@ -1,4 +1,5 @@
 import type { JobRecord, SpawnRequest } from "./types.js";
+import type { CanaryRun, CanaryStatus } from "./canary-runner.js";
 import type { ParkedProfileSummary, ParkedSpawnRow, ParkedWorktreeState } from "../parked.js";
 
 const DEFAULT_BASE_URL = "http://localhost:8080";
@@ -178,4 +179,85 @@ export async function getParked(
     throw new HatcheryClientError(bodyError(body, `hatchery GET /parked failed with status ${res.status}`), res.status);
   }
   return body as ParkedListing;
+}
+
+/** `POST /canary`: the run started, or the one already running that this joined. */
+export interface StartedCanary {
+  readonly id: string;
+  readonly joined: boolean;
+  readonly backends: string[];
+}
+
+/** Start a canary run (or join the running one). `backend` limits it to one backend. */
+export async function postCanary(
+  baseUrl: string,
+  body: { readonly backend?: string } = {},
+  fetchImpl: FetchImpl = fetch,
+): Promise<StartedCanary> {
+  let res: Response;
+  try {
+    res = await fetchImpl(`${baseUrl}/canary`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (err) {
+    throw new HatcheryClientError(
+      `Could not reach the hatchery service at ${baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const parsed = await parseJsonBody(res);
+  if (res.status === 404) {
+    throw new HatcheryClientError("This Hatchery has no canary (POST /canary is 404): upgrade it first.", 404);
+  }
+  if (res.status !== 202) {
+    throw new HatcheryClientError(bodyError(parsed, `hatchery POST /canary failed with status ${res.status}`), res.status);
+  }
+  return parsed as StartedCanary;
+}
+
+/** `GET /canary`: the canary runner's status. */
+export async function getCanary(baseUrl: string, fetchImpl: FetchImpl = fetch): Promise<CanaryStatus> {
+  let res: Response;
+  try {
+    res = await fetchImpl(`${baseUrl}/canary`, { signal: AbortSignal.timeout(30_000) });
+  } catch (err) {
+    throw new HatcheryClientError(
+      `Could not reach the hatchery service at ${baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const parsed = await parseJsonBody(res);
+  if (res.status !== 200) {
+    throw new HatcheryClientError(bodyError(parsed, `hatchery GET /canary failed with status ${res.status}`), res.status);
+  }
+  return parsed as CanaryStatus;
+}
+
+/** Default wait for a canary run: one backend's default bound, twice, plus margin. */
+export const CANARY_CLIENT_TIMEOUT_MS = 15 * 60 * 1000;
+
+/**
+ * Start a canary run and poll `GET /canary` until that run has finished.
+ * Returns the finished run.
+ */
+export async function runCanaryViaService(
+  options: RunSpawnViaServiceOptions & { readonly backend?: string } = {},
+): Promise<CanaryRun> {
+  const baseUrl = options.baseUrl ?? resolveHatcheryUrl(options.env);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const intervalMs = options.intervalMs ?? POLL_INTERVAL_MS;
+  const timeoutMs = options.timeoutMs ?? CANARY_CLIENT_TIMEOUT_MS;
+  const sleep = options.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const now = options.now ?? Date.now;
+  const started = await postCanary(baseUrl, options.backend ? { backend: options.backend } : {}, fetchImpl);
+  const deadline = now() + timeoutMs;
+  for (;;) {
+    const status = await getCanary(baseUrl, fetchImpl);
+    if (status.last_run?.id === started.id && status.last_run.finishedAt) return status.last_run;
+    if (now() >= deadline) {
+      throw new HatcheryClientError(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for canary run ${started.id}.`);
+    }
+    await sleep(intervalMs);
+  }
 }

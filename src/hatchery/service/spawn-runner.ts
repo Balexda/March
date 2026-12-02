@@ -5,7 +5,10 @@ import { initOtel } from "../../observability/otel.js";
 import { startDispatchSpan } from "../../observability/spawn-trace.js";
 import { HatcherySpawnError, runHatcherySpawn, StewardApplyError, type HatcherySpawnResult } from "../spawn-handoff.js";
 import { launchFailureOf, parseLaunchFailure } from "../launch-failure.js";
+import { canaryReason, runCanarySpawn, type CanaryResult } from "../canary.js";
 import type {
+  CanaryWorkerMessage,
+  CanaryWorkerRequest,
   SpawnRequest,
   SpawnWorkerData,
   SpawnWorkerMessage,
@@ -111,11 +114,65 @@ export function runSpawnInWorker(
 }
 
 /**
+ * Run one canary ({@link runCanarySpawn}) in a worker thread, for the same
+ * reason a spawn runs in one. Never rejects: a worker that dies before
+ * reporting is a failed canary (`other`, `worker_crashed`).
+ */
+export function runCanaryInWorker(request: CanaryWorkerRequest): Promise<CanaryResult> {
+  const startedAt = new Date();
+  const crashed = (): CanaryResult => {
+    const finished = new Date();
+    return {
+      backend: request.backend, ok: false, class: "other", reason: canaryReason("other"), detail: "worker_crashed",
+      exitCode: null, stage: null, spawnId: "", startedAt: startedAt.toISOString(), finishedAt: finished.toISOString(),
+      durationMs: finished.getTime() - startedAt.getTime(),
+    };
+  };
+  return new Promise((resolve) => {
+    const workerData: SpawnWorkerData = { canary: request };
+    let worker: Worker;
+    try {
+      worker = new Worker(workerEntryPath(), { workerData });
+    } catch {
+      resolve(crashed());
+      return;
+    }
+    let settled = false;
+    const settle = (result: CanaryResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    worker.once("message", (message: CanaryWorkerMessage) => settle(message?.canary ?? crashed()));
+    worker.once("error", () => settle(crashed()));
+    worker.once("exit", () => settle(crashed()));
+  });
+}
+
+/** Worker-thread entry for a canary: run it and post the result. */
+async function runCanaryWorkerBody(request: CanaryWorkerRequest): Promise<void> {
+  const otel = initOtel();
+  let message: CanaryWorkerMessage | undefined;
+  try {
+    const backend = getBackend(request.backend);
+    if (backend) message = { canary: await runCanarySpawn({ backend, timeoutMs: request.timeoutMs }) };
+  } finally {
+    await otel.shutdown();
+  }
+  // No message (unknown backend) reads as a crashed worker on the service side.
+  if (message) parentPort?.postMessage(message);
+}
+
+/**
  * Worker-thread entry: execute one spawn and post the result/error back to the
  * service. Initializes its own OTel (providers don't cross thread boundaries)
  * and flushes before the worker exits so spans/metrics/logs are not dropped.
  */
 export async function runSpawnWorkerBody(data: SpawnWorkerData): Promise<void> {
+  if ("canary" in data) {
+    await runCanaryWorkerBody(data.canary);
+    return;
+  }
   const otel = initOtel();
   let message: SpawnWorkerMessage;
   try {
