@@ -107,6 +107,21 @@ an optional string `headSha` records the PR head it was sent against. The fold
 accumulates the IDs per slice and kind, and keeps the latest dispatch (kind,
 key, event time and head SHA), for Legate to restore on restart.
 
+Delivered inline feedback may also carry `handledFeedback.threadFix` with
+`pr: { repository, number }`, `deliveryId`, `origin` (`ordinary-review-response`
+or `policy-sweep`), and a nonempty list of distinct `threads`. Each thread
+has a `threadId`, a positive fix-round `ordinal` and, when the source review
+establishes it, `reviewRound: { reviewer, reviewedHead }`. A `pr-open`
+transition can carry `threadFixReset: { repository, number }` for an all-clear.
+Malformed payloads are rejected by `POST /events`.
+
+The profile fold exposes the active slice's `threadFixBudget` (PR identity
+and per-thread counts). Each distinct delivery for the active PR adds one
+round per thread. All-clear and PR replacement empty the budget. The saved
+fold keeps delivery identities across resets and replacements so duplicates
+cannot restore spent rounds. Legacy feedback still restores comment IDs and
+dispatch context and contributes zero rounds.
+
 A `slice.dispatched` transition can carry an `attemptId` and an absolute
 `stewardDeadline` in ISO UTC format with milliseconds. The fold retains both
 for restart recovery. Legate records a successful Brood handoff through a matching

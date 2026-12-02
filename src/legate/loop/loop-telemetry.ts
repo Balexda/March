@@ -180,6 +180,11 @@ export function emitActionEventSpan(event: any, emit: LoopSpanEmitter = defaultE
         ...(verdict && { "march.steward.verdict": verdict }),
       },
     });
+  } else if (event.kind === "babysit_failure") {
+    emit({
+      name: "legate.babysit", traceKey: sliceId, root: false, error: true,
+      attributes: { "march.slice_id": sliceId, "march.action": event.action, "march.failure_stage": event.failure_stage, "march.error": event.error },
+    });
   } else if (event.kind === "review_request") {
     emit({
       name: "legate.review.request",

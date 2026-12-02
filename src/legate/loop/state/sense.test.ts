@@ -53,6 +53,28 @@ describe("senseFromHerald (Stage 1, Herald-backed)", () => {
     });
   });
 
+  it("uses the projected budget once Herald has caught up to the warm append", async () => {
+    const pr = { number: 7, review_repository: "acme/widgets" };
+    const identity = { repository: "acme/widgets", number: 7 };
+    const sys = foldedState({ slices: { s: slice({ sliceId: "s", pr }) } });
+    const envelope = { source: "legate", profile: "p", id: "e", ts: "2026-05-20T00:00:00Z" } as const;
+    const warm = { review_fix_pr: identity, review_fix_rounds: { t: 1 }, review_fix_recorded_through: 1 };
+    const raw = { ...prevRaw(), slices: { s: warm } };
+    const sense = () => senseFromHerald(deps(), { consume: async () => sys }, raw);
+    expect((await sense()).slices.s.review_fix_rounds).toEqual({ t: 1 });
+    reduce(sys, {
+      ...envelope, seq: 1, type: "slice.stage.changed", sliceId: "s", stage: "pr-in-fix",
+      handledFeedback: {
+        kind: "inline", commentIds: ["c"], threadFix: {
+          pr: identity, deliveryId: "d", origin: "ordinary-review-response", threads: [{ threadId: "t", ordinal: 1 }],
+        },
+      },
+    });
+    expect((await sense()).slices.s.review_fix_rounds).toEqual({ t: 1 });
+    reduce(sys, { ...envelope, seq: 2, type: "slice.stage.changed", sliceId: "s", stage: "pr-open", threadFixReset: identity });
+    expect((await sense()).slices.s.review_fix_rounds).toBeUndefined();
+  });
+
   it("maps the folded projection (sessions/workers/perSlice) into the LoopState", async () => {
     const sys = foldedState({
       sessions: {

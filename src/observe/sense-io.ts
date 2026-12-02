@@ -600,6 +600,7 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
           comments(first: 50) {
             nodes {
               databaseId
+              pullRequestReview { fullDatabaseId }
               body
               path
               line
@@ -707,8 +708,10 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
         const first = comments[0] || {};
         const last = comments[comments.length - 1] || first;
         const lastIsMarch = isMarchReply(last);
+        const sourceReviewId = Number(first.pullRequestReview?.fullDatabaseId);
         return {
           id: first.databaseId,
+          ...(Number.isSafeInteger(sourceReviewId) && sourceReviewId > 0 ? { source_review_id: sourceReviewId } : {}),
           path: first.path,
           line: first.line,
           author: first.author?.login,

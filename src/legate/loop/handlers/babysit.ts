@@ -1,3 +1,5 @@
+import { sameThreadFixPr, threadFixCount, threadFixPr } from "../../../herald/thread-fix-budget.js";
+import { inlineFixFeedback } from "../pure/thread-fix.js";
 import type { HandlerContext, HandlerResult, LoopState, SliceExternalState } from "../state/types.js";
 import { emptyHandlerResult } from "../state/types.js";
 import { prNumber, workerBySessionId } from "../pure/session.js";
@@ -745,9 +747,10 @@ function evaluatePr(
     // New, unseen comments exist. Bound distinct /smithy.fix rounds per thread
     // (#224): beyond REVIEW_FIX_MAX_ROUNDS, a thread that won't clear is a
     // genuine dispute or a stuck worker — escalate instead of re-dispatching.
-    const rounds: Record<string, number> = slice.review_fix_rounds || {};
-    const dispatchable = threadsWithNew.filter((thread: any) => (rounds[String(thread.id)] || 0) < REVIEW_FIX_MAX_ROUNDS);
-    const exhausted = threadsWithNew.filter((thread: any) => (rounds[String(thread.id)] || 0) >= REVIEW_FIX_MAX_ROUNDS);
+    const rounds: Record<string, number> | undefined = slice.review_fix_pr &&
+      !sameThreadFixPr(slice.review_fix_pr, threadFixPr(pr)) ? undefined : slice.review_fix_rounds;
+    const dispatchable = threadsWithNew.filter((thread: any) => threadFixCount(rounds, String(thread.id)) < REVIEW_FIX_MAX_ROUNDS);
+    const exhausted = threadsWithNew.filter((thread: any) => threadFixCount(rounds, String(thread.id)) >= REVIEW_FIX_MAX_ROUNDS);
 
     if (exhausted.length > 0) {
       out.push({
@@ -1225,14 +1228,21 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         // silently dropped (#224). Count this distinct round against each
         // dispatched thread's safety cap and clear any prior exhaustion marker.
         markCommentsSeen(slice, d.commentIds || []);
-        const rounds: Record<string, number> = slice.review_fix_rounds || (slice.review_fix_rounds = {});
-        for (const threadId of d.threadIds || []) rounds[threadId] = (rounds[threadId] || 0) + 1;
         delete slice.review_fix_escalated_at;
         mark(slice, "review-fix", d.key, "processor sent review-thread /smithy.fix", ts);
-        ctx.emitTransition?.({
-          type: "slice.stage.changed", sliceId: d.sliceId, stage: "pr-in-fix",
-          handledFeedback: { kind: "inline", commentIds: d.commentIds || [], dispatchKey: d.key },
-        });
+        try {
+          const observedThreads = new Map<string, { id: string | number; source_review_id?: number }>(
+            d.pr.unresolved_threads?.map((thread: { id: string | number }) => [String(thread.id), thread]),
+          );
+          const threads = d.threadIds.map((id) => observedThreads.get(id) ?? { id });
+          const handledFeedback = inlineFixFeedback(slice, d.pr, threads, d.commentIds, d.key);
+          const transition = { type: "slice.stage.changed", sliceId: d.sliceId, stage: "pr-in-fix", handledFeedback } as const;
+          if (ctx.recordTransition) await ctx.recordTransition(transition);
+          else ctx.emitTransition?.(transition);
+        } catch (err) {
+          await fireRequest({ ts, slice, requestKey: actionKey("review-record-failed", d.pr, d.key), sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, reason: "processor failed to record delivered review-thread /smithy.fix", detail: String(err) });
+          res.failures.push({ action: "review-fix", slice_id: d.sliceId, failure_stage: "record", error: String(err) });
+        }
         res.actions.push({ action: "review-fix", sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, detail: d.detail });
         res.mutated = true;
         break;
@@ -1395,7 +1405,7 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         }
         break;
       }
-      case "pr-open-clear":
+      case "pr-open-clear": {
         slice.stage = "pr-open";
         slice.pr_open_at = ts;
         // PR is all-clear: reset the per-thread round counters and clear the
@@ -1417,10 +1427,20 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         }
         clearBackoff(state.raw, CONFLICT_RECOVERY_DOMAIN, d.sliceId);
         mark(slice, "pr-open", actionKey("pr-open", d.pr), "processor observed PR all clear", ts);
-        ctx.emitTransition?.({ type: "slice.stage.changed", sliceId: d.sliceId, stage: "pr-open" });
+        try {
+          const threadFixReset = threadFixPr(d.pr);
+          if (!threadFixReset) throw new Error("observed PR is missing its repository identity");
+          const transition = { type: "slice.stage.changed", sliceId: d.sliceId, stage: "pr-open", threadFixReset } as const;
+          if (ctx.recordTransition) await ctx.recordTransition(transition);
+          else ctx.emitTransition?.(transition);
+        } catch (err) {
+          await fireRequest({ ts, slice, requestKey: actionKey("review-reset-record-failed", d.pr), sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, reason: "processor failed to record the review-thread budget reset", detail: String(err) });
+          res.failures.push({ action: "pr-open", slice_id: d.sliceId, failure_stage: "record", error: String(err) });
+        }
         res.actions.push({ action: "pr-open", sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, detail: "observed PR all clear" });
         res.mutated = true;
         break;
+      }
       case "pr-steering-hold": {
         // Recorded once per head: the span (legate.babysit, march.action =
         // pr-steering-hold) and the needs_steering blocker gauge show the hold.

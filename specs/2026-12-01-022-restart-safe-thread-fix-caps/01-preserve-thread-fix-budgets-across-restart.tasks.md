@@ -18,7 +18,7 @@
 
 ### Tasks
 
-- [ ] **Record delivered inline fixes and all-clear resets**
+- [x] **Record delivered inline fixes and all-clear resets**
 
   Extend the Legate babysit and operator resend paths and the Herald event type and POST validation. Follow the attribution and reset contracts for AS 1.2 and 1.4.
 
@@ -27,7 +27,7 @@
   - A separately delivered operator resend uses a fresh identity even when its comments were already seen. Failed delivery, stale resend, re-nudging and conversation feedback add no attribution. An append failure surfaces through the existing error path and any append retry reuses the delivery identity without resending the fix.
   - Herald accepts legacy feedback and rejects malformed attribution or reset payloads through the existing validation path. Legate emits the explicit PR-scoped reset at the existing all-clear transition.
 
-- [ ] **Project the active budget in Herald**
+- [x] **Project the active budget in Herald**
 
   Fold attributed feedback and resets with PR lifecycle events in Herald. Carry the counts and delivery deduplication through saved state and document the changed feedback and fold surfaces in `docs/subsystems/herald/contract.md`. Cover AS 1.2–1.4.
 
@@ -36,7 +36,7 @@
   - Explicit all-clear and replacement PRs start empty budgets. Feedback from another PR, slice or profile cannot affect the active budget.
   - Legacy events contribute zero rounds and retain seen-comment and last-feedback dispatch context. Live folding, full replay and saved-fold-plus-tail replay agree, including with mixed histories and duplicate deliveries across a reset.
 
-- [ ] **Apply the projected budget in Legate**
+- [x] **Apply the projected budget in Legate**
 
   Restore the active per-thread counts during Legate state hydration before dispatch decisions. Use the same projected budget during live operation and document the cap, reset, resend and legacy recovery behavior in `docs/subsystems/legate/contract.md`. Cover AS 1.1 and 1.3–1.5.
 

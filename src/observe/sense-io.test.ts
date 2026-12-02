@@ -513,15 +513,30 @@ describe("queryPrForBabysit", () => {
         return { pr, sent };
       };
 
-      it("retains the recorded queries with additive finding fields and the production page size", async () => {
+      it("retains the recorded queries with additive finding fields, the review link and the production page size", async () => {
         const { sent } = await observe();
         expect(sent).toHaveLength(2);
         sent.forEach((args, i) => {
           expect(args.map((arg) => arg
             .replace("reviews(first: 100", "reviews(first: 2")
-            .replace(/      findingThreads: reviewThreads\(first: 100\) \{[\s\S]*?^      \}\n/gm, ""),
+            .replace(/      findingThreads: reviewThreads\(first: 100\) \{[\s\S]*?^      \}\n/gm, "")
+            .replace("              pullRequestReview { fullDatabaseId }\n", ""),
           )).toEqual(recorded.args[i]);
         });
+      });
+
+      it("carries a thread's source review ID without using the current head", async () => {
+        const { pr, sent } = await observe({ edit: (page) => {
+          page.data.repository.pullRequest.reviewThreads.nodes.push({
+            isResolved: false,
+            comments: { nodes: [{
+              databaseId: 1, body: "review feedback", author: { login: "coderabbitai", __typename: "Bot" },
+              createdAt: "2026-11-24T13:46:52Z", pullRequestReview: { fullDatabaseId: CHANGES_ON_A },
+            }] },
+          });
+        } });
+        expect(sent[0]?.join(" ")).toContain("pullRequestReview { fullDatabaseId }");
+        expect(pr.unresolved_threads).toEqual([expect.objectContaining({ id: 1, source_review_id: Number(CHANGES_ON_A) })]);
       });
 
       it("preserves replay of the recorded event and signals missing finding coverage in a new event", async () => {

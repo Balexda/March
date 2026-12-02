@@ -1,3 +1,4 @@
+import { validThreadFixAttribution, validThreadFixPr } from "../thread-fix-budget.js";
 import { validReviewHistorySnapshot } from "../review-rounds.js";
 import type { FastifyInstance } from "fastify";
 import { isExpectDiscard } from "../../shared/branch-discard.js";
@@ -437,6 +438,10 @@ export function validateEvent(rawBody: Record<string, unknown>): EventValidation
     return { ok: false, error: `event "slice.steward.attached" requires a non-empty sessionId.` };
   }
   if (type === "slice.stage.changed") {
+    if (body.threadFixReset !== undefined &&
+        (body.stage !== "pr-open" || body.handledFeedback !== undefined || !validThreadFixPr(body.threadFixReset))) {
+      return { ok: false, error: "threadFixReset requires a repository and PR number on a pr-open transition without handled feedback." };
+    }
     for (const key of ["attemptId", "branch", "worktreePath", "spawnId"]) {
       const value = body[key];
       if (value !== undefined && (typeof value !== "string" || value.trim().length === 0)) {
@@ -446,13 +451,16 @@ export function validateEvent(rawBody: Record<string, unknown>): EventValidation
   }
   if (type === "slice.stage.changed" && body.handledFeedback !== undefined) {
     const feedback = body.handledFeedback as
-      { kind?: unknown; commentIds?: unknown; dispatchKey?: unknown; headSha?: unknown } | null;
+      { kind?: unknown; commentIds?: unknown; dispatchKey?: unknown; headSha?: unknown; threadFix?: unknown } | null;
     const optionalString = (value: unknown) => value === undefined || typeof value === "string";
     if (!feedback || (feedback.kind !== "inline" && feedback.kind !== "conversation")
       || !Array.isArray(feedback.commentIds)
       || !feedback.commentIds.every((id) => typeof id === "string" && id.trim().length > 0)
       || !optionalString(feedback.dispatchKey) || !optionalString(feedback.headSha)) {
       return { ok: false, error: "handledFeedback requires an inline or conversation kind, an array of comment IDs and optional string dispatchKey and headSha." };
+    }
+    if (feedback.threadFix !== undefined && (feedback.kind !== "inline" || !validThreadFixAttribution(feedback.threadFix))) {
+      return { ok: false, error: "threadFix requires inline feedback with a PR, delivery identity, origin and distinct thread ordinals." };
     }
   }
   if (type === "repo.sync.changed") {

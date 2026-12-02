@@ -517,7 +517,7 @@ describe("operator relaunch (#593)", () => {
       throw new Error("castra down");
     }) as any;
     const slice = state.slices.s;
-    const observed = { number: 9, unresolved_threads: [{ id: "t1", comment_ids: ["c1"] }] };
+    const observed = { number: 9, review_repository: "acme/widgets", unresolved_threads: [{ id: "t1", comment_ids: ["c1"] }] };
 
     // Hold the steward send open until the relaunch has removed the session and
     // failed to launch a replacement.
@@ -549,18 +549,29 @@ describe("operator relaunch (#593)", () => {
     expect(slice.stage).toBe("pr-open");
   });
 
-  it("resendReviewThreads records the resend when nothing overlapped it", async () => {
-    const slice: any = eligibleSlice({ worker_session_id: "live", stage: "pr-open", pr: { number: 9 } });
-    const record = vi.fn(async () => null);
-    const { result } = await resendWithDeps(
-      { profile: "p", sliceId: "s" },
-      slice,
-      { number: 9, unresolved_threads: [{ id: "t1", comment_ids: ["c1"] }] },
-      { send: vi.fn(async () => {}), currentSlice: () => slice, record, now: () => "T" },
-    );
-    expect(result).toMatchObject({ ok: true, delivered: true, commentIds: ["c1"] });
-    expect(record).toHaveBeenCalledWith(expect.objectContaining({ type: "slice.stage.changed", handledFeedback: expect.objectContaining({ commentIds: ["c1"] }) }));
+  it("records each separately delivered resend, including seen comments and threads already at the cap", async () => {
+    const pr = { number: 9, review_repository: "acme/widgets", unresolved_threads: [{ id: "t1", comment_ids: ["c1"] }] };
+    const slice: any = eligibleSlice({
+      worker_session_id: "live", stage: "pr-open", pr, review_fix_rounds: { t1: 3 }, review_fix_seen_comment_ids: ["c1"],
+    });
+    const send = vi.fn(async () => {});
+    const record = vi.fn<Parameters<typeof resendWithDeps>[3]["record"]>(async () => null);
+    for (let i = 0; i < 2; i++) {
+      const { result } = await resendWithDeps(
+        { profile: "p", sliceId: "s" }, slice, pr,
+        { send, currentSlice: () => slice, record, now: () => "T" },
+      );
+      expect(result).toMatchObject({ ok: true, delivered: true, commentIds: ["c1"] });
+    }
+    expect(send).toHaveBeenCalledTimes(2);
+    const deliveries = record.mock.calls.map(([event]) => event.type === "slice.stage.changed" && event.handledFeedback?.threadFix);
+    expect(deliveries).toMatchObject([
+      { threads: [{ threadId: "t1", ordinal: 4 }] },
+      { threads: [{ threadId: "t1", ordinal: 5 }] },
+    ]);
+    expect(deliveries[0] && deliveries[0].deliveryId).not.toBe(deliveries[1] && deliveries[1].deliveryId);
     expect(slice.review_fix_seen_comment_ids).toEqual(["c1"]);
+    expect(slice.review_fix_rounds).toEqual({ t1: 5 });
   });
 
   it("un-escalates an escalated slice and ignores the self-heal backoff", async () => {

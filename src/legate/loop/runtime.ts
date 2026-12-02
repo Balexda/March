@@ -575,9 +575,14 @@ async function appendOperatorRequest(
   input: OperatorFields & { profile: string; sliceId?: string },
   event: Parameters<LegateHerald["append"]>[1],
   what: string,
+  resendSlice?: any,
 ): Promise<OperatorActionResult | null> {
   try {
-    await legateHerald().append(input.profile, event, attributionOf(input));
+    if (resendSlice) {
+      await recordThreadTransition(input.profile, resendSlice, event, attributionOf(input));
+    } else {
+      await legateHerald().append(input.profile, event, attributionOf(input));
+    }
     return null;
   } catch (err: any) {
     return {
@@ -786,7 +791,8 @@ export async function resendReviewThreads(input: ResendThreadsInput): Promise<Re
   const { result, attributes } = await resendWithDeps(input, slice, observed, {
     send: (sessionId, message) => sendAgentDeckMessage(rt.meta, sessionId, message, input.sliceId),
     currentSlice: () => rt.workingState?.slices?.[input.sliceId],
-    record: (event) => appendOperatorRequest(input, event, "resend"),
+    currentPr: () => legateHerald().snapshotFor(input.profile).slices[input.sliceId]?.pr ?? slice.pr,
+    record: (event) => appendOperatorRequest(input, event, "resend", slice),
     now,
   });
   return finishOperatorAction("resend_threads", input, result, attributes);
@@ -1060,7 +1066,23 @@ function requestLegateJudgement(meta: any, input: any) {
 // re-folds idempotently on its side).
 // Fire-and-forget, but in order per profile: Herald sequences what it receives,
 // and the fold depends on the order the loop emitted (#774).
-const orderedTransition = createOrderedAppender((profile, event) => legateHerald().append(profile, event));
+const orderedTransition = createOrderedAppender((profile, event, attribution) => legateHerald().append(profile, event, attribution));
+
+// A resend can complete after the tick has drained Herald. Keep its warm
+// update until the fold has caught up to the acknowledged append.
+async function recordThreadTransition(
+  profile: string, slice: any, event: Parameters<LegateHerald["append"]>[1],
+  attribution?: Parameters<LegateHerald["append"]>[2],
+): Promise<void> {
+  slice.review_fix_recording = (slice.review_fix_recording ?? 0) + 1;
+  try {
+    const deliveryId = event.type === "slice.stage.changed" ? event.handledFeedback?.threadFix?.deliveryId : undefined;
+    const stored = await orderedTransition(profile, deliveryId ? { ...event, id: deliveryId } : event, { reportFailure: true, attribution });
+    if (stored) slice.review_fix_recorded_through = Math.max(slice.review_fix_recorded_through ?? 0, stored.seq);
+  } finally {
+    slice.review_fix_recording--;
+  }
+}
 
 function emitTransition(profile: string, event: any) {
   void orderedTransition(profile, event);
@@ -1187,6 +1209,8 @@ async function tickProfile(rt: ProfileRuntime, history: ReviewRequestHistory, sp
     requestJudgement: (input: any) => requestLegateJudgement(meta, input),
     emit: (event: any) => append(meta, meta.processor_events_path, event),
     emitTransition: (event: any) => emitTransition(meta.profile, event),
+    recordTransition: (event: Extract<Parameters<LegateHerald["append"]>[1], { type: "slice.stage.changed" }>) =>
+      recordThreadTransition(meta.profile, state.slices[event.sliceId], event),
     log: (line: string) => appendText(meta.processor_log_path, line),
   });
 
