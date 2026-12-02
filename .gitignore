@@ -7,6 +7,9 @@ logs
 # files). The skill generator wipes+recreates each variant from these sources,
 # so they must be tracked or a fresh-clone build would delete them.
 !src/templates/skills/**/fixtures/**/*.log
+# ...and the recorded agent CLI output the detection tests read
+# (tests/fixtures/agent-output/README.md states each file's provenance).
+!tests/fixtures/agent-output/**/*.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

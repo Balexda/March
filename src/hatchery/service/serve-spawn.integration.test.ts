@@ -576,14 +576,11 @@ exit 0
   };
 
   /** Assert a decline, and that the failed attempt left no worktree or branch behind. */
-  function expectDeclined(stack: Stack, job: JobRecord, backend: string): void {
+  function expectDeclined(stack: Stack, job: JobRecord): void {
     expectReported(job, DECLINED);
-    // The agent's own last message is the evidence, for the backend whose
-    // output the classifier parses. claude's `--output-format json` result is
-    // not recognised by `lastAgentMessage` (reported as a finding).
-    if (backend === "codex") {
-      expect(job.error?.failure?.evidence?.agentMessage).toBe(DECLINE_MESSAGE);
-    }
+    // The agent's own last message is the evidence, for both backends: codex's
+    // last `agent_message`, claude's `--output-format json` `result`.
+    expect(job.error?.failure?.evidence?.agentMessage).toBe(DECLINE_MESSAGE);
     const output = spawnOutput(stack, job);
     expect(output.split("\n")).toContain(NO_COMMIT_LINE);
     expect(output).not.toContain(AGENT_STDERR);
@@ -598,7 +595,7 @@ exit 0
       const stack = await startStack();
       const branch = `smithy/cut/${backend}-decline`;
       const job = await spawn(stack, { backend, prompt: "LANE_SCENARIO=decline", branch });
-      expectDeclined(stack, job, backend);
+      expectDeclined(stack, job);
       expect(branchExists(stack, localBranch(branch))).toBe(false);
       expect(fs.existsSync(managerWorktree(stack, branch))).toBe(false);
       expect(fs.readFileSync(stack.agentDeckLog, "utf-8")).toMatch(
@@ -707,9 +704,9 @@ exit 0
     const stack = await startStack();
     const request = { backend: "codex", prompt: "LANE_SCENARIO=decline", branch: "smithy/cut/again", sliceId: "lane-again" };
     const first = await spawn(stack, request);
-    expectDeclined(stack, first, "codex");
+    expectDeclined(stack, first);
     const second = await spawn(stack, request);
-    expectDeclined(stack, second, "codex");
+    expectDeclined(stack, second);
     expect(second.integrationOutcome?.spawnId).not.toBe(first.integrationOutcome?.spawnId);
     expect(branchExists(stack, localBranch(request.branch))).toBe(false);
   }, 300_000);
@@ -721,7 +718,7 @@ exit 0
     const jobs: JobRecord[] = [];
     for (let i = 0; i < 3; i++) {
       const job = await spawn(stack, request);
-      expectDeclined(stack, job, "codex");
+      expectDeclined(stack, job);
       jobs.push(job);
       // The canonical names are freed for the next dispatch.
       expect(branchExists(stack, localBranch(branch))).toBe(false);

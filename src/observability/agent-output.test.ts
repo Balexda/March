@@ -2,33 +2,55 @@
  * @l0 @deterministic @ci
  */
 import { describe, expect, it } from "vitest";
+import { readAgentRecording } from "../testing/agent-recordings.js";
 import { classifyAgentFailure, parseTokenUsage } from "./agent-output.js";
 
-// The real codex auth-lapse log captured during the smithy-profile-idle
-// incident: thread.started -> turn.started -> error -> turn.failed.
-const AUTH_FAILURE_LOG = [
-  '{"type":"thread.started","thread_id":"019ed3fe-e353-7882-b579-137983441b6b"}',
-  '{"type":"turn.started"}',
-  '{"type":"error","message":"Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again."}',
-  '{"type":"turn.failed","error":{"message":"Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again."}}',
-].join("\n");
-
-const SUCCESS_LOG = [
-  '{"type":"thread.started","thread_id":"abc"}',
-  '{"type":"turn.started"}',
-  '{"type":"turn.completed","usage":{"input_tokens":80762,"cached_input_tokens":70016,"output_tokens":808,"reasoning_output_tokens":83}}',
-].join("\n");
+// Recorded agent CLI output; provenance in tests/fixtures/agent-output/README.md.
+// codex auth lapse: thread.started -> turn.started -> error -> turn.failed.
+const AUTH_FAILURE_LOG = readAgentRecording("codexAuthRefreshTokenUsed");
+// codex clean run that commits, ending in turn.completed with usage.
+const SUCCESS_LOG = readAgentRecording("codexCommit");
 
 describe("classifyAgentFailure", () => {
-  it("classifies the codex refresh-token lapse as auth", () => {
+  it("classifies the recorded codex refresh-token lapse as auth", () => {
     expect(classifyAgentFailure(AUTH_FAILURE_LOG)).toBe("auth");
   });
 
-  it("returns none for a clean run with no error record", () => {
+  it("returns none for a recorded clean codex run", () => {
     expect(classifyAgentFailure(SUCCESS_LOG)).toBe("none");
   });
 
-  it("classifies rate limits and timeouts", () => {
+  it("returns none when codex reconnected and then completed the turn (recorded)", () => {
+    // Before this, the transient "Reconnecting... N/5" error events made it
+    // `other`, and Hatchery failed spawns that had committed their work.
+    const log = readAgentRecording("codexReconnectThenComplete");
+    expect(log).toContain('"message":"Reconnecting... 2/5');
+    expect(classifyAgentFailure(log)).toBe("none");
+  });
+
+  it("still classifies a codex error that no completed turn follows", () => {
+    const log = readAgentRecording("codexReconnectThenComplete")
+      .split("\n")
+      .filter((line) => !line.includes('"type":"turn.completed"'))
+      .join("\n");
+    expect(classifyAgentFailure(log)).toBe("other");
+  });
+
+  it("classifies the recorded claude-code not-logged-in result as auth", () => {
+    expect(classifyAgentFailure(readAgentRecording("claudeNotLoggedIn"))).toBe("auth");
+  });
+
+  it("classifies a claude-code errored result by its HTTP status (typed: not recorded yet)", () => {
+    expect(
+      classifyAgentFailure('{"type":"result","is_error":true,"api_error_status":429,"result":"API Error"}'),
+    ).toBe("rate_limit");
+    expect(
+      classifyAgentFailure('{"type":"result","is_error":true,"api_error_status":401,"result":"API Error"}'),
+    ).toBe("auth");
+    expect(classifyAgentFailure('{"type":"result","is_error":false,"result":"Done."}')).toBe("none");
+  });
+
+  it("classifies rate limits and timeouts (typed: no codex recording of either yet)", () => {
     expect(
       classifyAgentFailure('{"type":"error","message":"Rate limit exceeded (429), retry later"}'),
     ).toBe("rate_limit");
@@ -56,12 +78,12 @@ describe("classifyAgentFailure", () => {
 });
 
 describe("parseTokenUsage", () => {
-  it("extracts usage from turn.completed", () => {
+  it("extracts usage from a recorded turn.completed", () => {
     expect(parseTokenUsage(SUCCESS_LOG)).toEqual({
-      inputTokens: 80762,
-      cachedInputTokens: 70016,
-      outputTokens: 808,
-      reasoningOutputTokens: 83,
+      inputTokens: 69764,
+      cachedInputTokens: 58624,
+      outputTokens: 746,
+      reasoningOutputTokens: 0,
     });
   });
 

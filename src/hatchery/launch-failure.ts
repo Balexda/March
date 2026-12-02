@@ -206,10 +206,11 @@ export function boundAgentMessage(text: string): string {
 }
 
 /**
- * The agent's LAST message from a codex JSON-lines spawn log: the text of the
- * final `item.completed` `agent_message` (or a bare `agent_message` record), or a
- * `turn.failed` error message when the turn failed after it. Bounded and
- * redacted; undefined when the log has none.
+ * The agent's LAST message from a spawn log. For codex JSON lines: the text of
+ * the final `item.completed` `agent_message` (or a bare `agent_message`
+ * record), or a `turn.failed` error message when the turn failed after it. For
+ * claude-code's `--output-format json`: the result object's `result`. Bounded
+ * and redacted; undefined when the log has none.
  */
 export function lastAgentMessage(logs: string): string | undefined {
   let last: string | undefined;
@@ -227,6 +228,10 @@ export function lastAgentMessage(logs: string): string | undefined {
     if (item?.type === "agent_message" && typeof item.text === "string" && item.text.trim()) last = item.text;
     else if (obj.type === "turn.failed" && typeof obj.error?.message === "string" && obj.error.message.trim()) {
       last = obj.error.message;
+    } else if (obj.type === "result" && typeof obj.result === "string" && obj.result.trim()) {
+      // claude-code's `--output-format json`: one result object whose
+      // `result` is the agent's final message (or the error text).
+      last = obj.result;
     }
   }
   return last === undefined ? undefined : boundAgentMessage(last);

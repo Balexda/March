@@ -1,6 +1,9 @@
 /**
- * Pure parsers over a spawn's line-delimited codex CLI output
- * (`spawn-output.log`). No I/O — callers pass the already-read log text.
+ * Pure parsers over a spawn's captured agent CLI output (`spawn-output.log`):
+ * codex's line-delimited `--json` events, or claude-code's single
+ * `--output-format json` result object. No I/O — callers pass the
+ * already-read log text. Tests read recorded output
+ * (`tests/fixtures/agent-output/`).
  *
  * Two jobs:
  *  - {@link classifyAgentFailure}: turn a failed spawn's log into a bounded
@@ -55,7 +58,11 @@ function reasonFromMessage(message: string): Exclude<AgentFailureReason, "none">
     m.includes("could not be refreshed") ||
     m.includes("log out and sign in") ||
     m.includes("unauthorized") ||
-    m.includes("authentication")
+    m.includes("authentication") ||
+    // claude-code with no usable credential: "Not logged in · Please run /login".
+    m.includes("not logged in") ||
+    m.includes("/login") ||
+    m.includes("invalid api key")
   ) {
     return "auth";
   }
@@ -68,18 +75,42 @@ function reasonFromMessage(message: string): Exclude<AgentFailureReason, "none">
   return "other";
 }
 
+/** claude-code's HTTP status on an errored result, as a reason when it is one. */
+function reasonFromStatus(status: unknown): Exclude<AgentFailureReason, "none" | "other"> | undefined {
+  if (status === 401 || status === 403) return "auth";
+  if (status === 429) return "rate_limit";
+  return undefined;
+}
+
 /**
  * Classify why the agent failed from its log. Scans for codex `type:"error"`
- * and `type:"turn.failed"` records and maps their message to a bounded reason.
- * Returns `"none"` when no agent-level error record is present (e.g. the
- * container ran fine and the dispatch failed in a later, non-agent step).
+ * and `type:"turn.failed"` records, and claude-code's `type:"result"` object
+ * with `is_error: true`, and maps their message to a bounded reason. Returns
+ * `"none"` when no agent-level error record is present (e.g. the container ran
+ * fine and the dispatch failed in a later, non-agent step).
+ *
+ * A codex `turn.completed` clears what came before it: codex reports
+ * transient trouble ("Reconnecting... 2/5") as `type:"error"` events and then
+ * finishes the turn. Counting those failed spawns that had committed their
+ * work (recorded: `codexReconnectThenComplete`).
  */
 export function classifyAgentFailure(logs: string): AgentFailureReason {
   let found: AgentFailureReason = "none";
   for (const obj of parseJsonLines(logs)) {
     const type = obj.type;
     let message: string | undefined;
-    if (type === "error" && typeof obj.message === "string") {
+    if (type === "turn.completed") {
+      found = "none";
+      continue;
+    }
+    if (type === "result" && obj.is_error === true) {
+      const fromStatus = reasonFromStatus(obj.api_error_status);
+      if (fromStatus) {
+        found = fromStatus;
+        continue;
+      }
+      message = typeof obj.result === "string" && obj.result.trim() ? obj.result : "";
+    } else if (type === "error" && typeof obj.message === "string") {
       message = obj.message;
     } else if (type === "turn.failed") {
       const err = obj.error;

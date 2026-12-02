@@ -65,5 +65,8 @@ bash .claude/skills/march.debug/scripts/tests.sh                 # repo variant
 bash dist/skills/castra/march.debug/scripts/tests.sh             # castra variant
 ```
 
+`scripts/skill-self-tests.test.mjs` runs both variants of every skill's
+`tests.sh` in the `l1` layer, so `npm test` and CI run them too.
+
 The generator itself is unit-tested in
 [`scripts/generate-skills.test.mjs`](../../../scripts/generate-skills.test.mjs).
