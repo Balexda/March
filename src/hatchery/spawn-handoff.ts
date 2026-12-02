@@ -266,6 +266,14 @@ export function hatcherySpawnLogDir(
   return path.join(homeDir, ".march", "logs", "hatchery-spawns", spawnId);
 }
 
+/**
+ * The saved copy of a worker container's stderr, beside `spawn-output.log`.
+ * It is kept for an operator to read: nothing parses it, and it never enters a
+ * failure's evidence, an event, a span or a metric. The text the parsers read
+ * (`logs`, then `spawn-output.log`) stays the container's stdout only.
+ */
+export const SPAWN_STDERR_LOG = "spawn-stderr.log";
+
 export function managerBranchName(spawnId: string): string {
   return `march/spawn/${spawnId}`;
 }
@@ -1420,6 +1428,9 @@ export function createHatcherySpawnArtifacts(input: {
   const patchPath = path.join(dir, "patch.diff");
   const managerPromptPath = path.join(dir, "manager-prompt.md");
   const metadataPath = path.join(dir, "metadata.json");
+  // Saved at capture time by readSpawnContainerLogs; listed when present.
+  const spawnStderrPath = path.join(dir, SPAWN_STDERR_LOG);
+  const hasStderr = fs.existsSync(spawnStderrPath);
 
   fs.writeFileSync(spawnOutputPath, input.spawnOutput, "utf-8");
   fs.writeFileSync(patchPath, input.patch, "utf-8");
@@ -1432,6 +1443,7 @@ export function createHatcherySpawnArtifacts(input: {
         artifacts: {
           dir,
           spawnOutputPath,
+          ...(hasStderr && { spawnStderrPath }),
           patchPath,
           managerPromptPath,
           metadataPath,
@@ -2451,7 +2463,9 @@ async function executeHatcherySpawn(input: HatcherySpawnOptions): Promise<Hatche
       .catch(() => ({ status: "runtime_error" } as const));
     dispatch.span("spawn.result.persist", () =>
       saveWorkerResultEvidence(spawnId, input.homeDir, waitResult.exitCode, workerResult));
-    logs = readSpawnContainerLogs(containerId!);
+    logs = readSpawnContainerLogs(containerId!, {
+      stderrPath: path.join(hatcherySpawnLogDir(spawnId, input.homeDir), SPAWN_STDERR_LOG),
+    });
     markSpawnRecordStopped(spawnId, waitResult.exitCode, input.homeDir);
     // Agent CLI events outrank retrieval errors and the worker's own result.
     agentFailureReason = classifyAgentFailure(logs);

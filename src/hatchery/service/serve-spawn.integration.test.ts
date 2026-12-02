@@ -753,6 +753,37 @@ exit 0
     expect(manifests).toEqual([`${first}.json`, `${latest}.json`].sort());
   }, 420_000);
 
+  // The worker's stderr is saved as its own artifact. The stream separation is
+  // the daemon's, so this is proven here and not only against the fake CLI.
+  describe("spawn-stderr.log", () => {
+    function artifactText(stack: Stack, job: JobRecord, name: string): string {
+      const spawnId = job.integrationOutcome?.spawnId ?? job.result?.spawnId;
+      expect(spawnId, JSON.stringify(job)).toBeTruthy();
+      return fs.readFileSync(path.join(stack.home, ".march", "logs", "hatchery-spawns", spawnId!, name), "utf-8");
+    }
+
+    it("codex: a failed worker's stderr is kept apart from its stdout, and out of the failure", async () => {
+      const stack = await startStack();
+      const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=crash", branch: "smithy/cut/stderr-crash" });
+      expect(job.error?.failure).toMatchObject({ class: "worker_exit", retry: "auto" });
+      const stdout = artifactText(stack, job, "spawn-output.log");
+      const stderr = artifactText(stack, job, "spawn-stderr.log");
+      expect(stdout.split("\n")).toContain("fake-agent: crashing");
+      expect(stdout).not.toContain(AGENT_STDERR);
+      expect(stderr.split("\n")).toContain(AGENT_STDERR);
+      expect(stderr).not.toContain("fake-agent: crashing");
+      expect(JSON.stringify(job.error)).not.toContain(AGENT_STDERR);
+    }, 180_000);
+
+    it("claude-code: a worker whose change lands also keeps its stderr", async () => {
+      const stack = await startStack();
+      const job = await spawn(stack, { backend: "claude-code", prompt: "LANE_SCENARIO=commit", branch: "smithy/cut/stderr-commit" });
+      expect(job.status, JSON.stringify(job.error)).toBe("succeeded");
+      expect(artifactText(stack, job, "spawn-output.log")).not.toContain(AGENT_STDERR);
+      expect(artifactText(stack, job, "spawn-stderr.log").split("\n")).toContain(AGENT_STDERR);
+    }, 180_000);
+  });
+
   it("a spawn-record write failure is a persistence failure, and prunes the manager session before any container runs", async () => {
     const stack = await startStack({ homeIsFile: true });
     const job = await spawn(stack, { backend: "codex", prompt: "LANE_SCENARIO=commit" });

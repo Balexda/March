@@ -156,6 +156,11 @@ Steward-specific public interface details.
   A graceful stop while the agent runs records `agent_failed` with
   `stoppedBySignal` true, produces no patch, and exits 143 if the agent exited
   0. A hard kill before publication leaves no scaffold result.
+- Terminal log capture (`readSpawnContainerLogs`) returns the container's
+  stdout only. A caller can ask the same `docker logs` read to save the
+  container's stderr to a file (`stderrPath`), best-effort and cut to its last
+  1 MiB, only so an operator can read it; the returned stdout is unchanged,
+  and no consumer parses or classifies the saved text.
 - Validated handoff eligibility only states that Spawn produced an eligible
   patch for the downstream manager or Steward boundary. Steward-specific role
   inputs, review behavior, and PR workflow remain outside this contract.

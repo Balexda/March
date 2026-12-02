@@ -314,6 +314,14 @@ A legacy manifest is one written before #752, without `failureClass`, `repoPath`
   Brood continues to archive its existing inputs, including registry extraction
   data. See [March's vision](../../vision.md) and
   [operating philosophy](../../operating-philosophy.md#3-failures-are-clean-exits-not-hangs).
+- `spawn-output.log` is the container's stdout only. The container's stderr
+  is saved as its own artifact, `spawn-stderr.log`, beside it (cut to its last
+  1 MiB, owner-only), by the same `docker logs` read. Nothing parses it. It is
+  best-effort: a stderr file that cannot be opened or cut never fails the
+  spawn, though a failed `docker logs` read still fails it, as before; that
+  failure's message names the saved file and does not quote it. It is for an
+  operator to read: it never enters a failure's evidence, an event, a span or
+  a metric, and it is separate from `worker-result.json`.
 - A validated `no_changes` yields `agent_declined` (`until_input_changes`)
   with the bounded last agent message and host snapshot evidence.
   `uncommitted_changes` and `agent_failed` yield `worker_exit` (`auto`).
