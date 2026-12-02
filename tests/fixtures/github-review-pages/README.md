@@ -10,6 +10,12 @@ through the real observer to check review-round recovery across pages.
   [Balexda/March#719](https://github.com/Balexda/March/pull/719). CodeRabbit
   requested changes on head `4e63f7fa` and approved head `28b345ed`.
 - **Captured:** 2026-12-01 (UTC), with `gh` 2.92.0 against `api.github.com`.
+  Page 1 was re-recorded the same day with the same `gh` version, after the
+  observer added `pullRequestReview { fullDatabaseId }` to review-thread
+  comments. The arguments in `pr-719-page-1.args.json` were sent unchanged to
+  the real `gh`. The response matched the earlier recording except for the new
+  field, and page 2 came back byte-identical. Both recorded threads link to the
+  change request on head `4e63f7fa` (review `6040323663`).
 - **How:** a one-off harness ran `createSenseIo().queryPrForBabysit` with
   `node:child_process` forwarded to the real `gh`. It saved each response next
   to the exact arguments sent (`*.args.json`).

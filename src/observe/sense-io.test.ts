@@ -513,30 +513,29 @@ describe("queryPrForBabysit", () => {
         return { pr, sent };
       };
 
-      it("retains the recorded queries with additive finding fields, the review link and the production page size", async () => {
+      it("retains the recorded queries with additive finding fields and the production page size", async () => {
         const { sent } = await observe();
         expect(sent).toHaveLength(2);
         sent.forEach((args, i) => {
           expect(args.map((arg) => arg
             .replace("reviews(first: 100", "reviews(first: 2")
-            .replace(/      findingThreads: reviewThreads\(first: 100\) \{[\s\S]*?^      \}\n/gm, "")
-            .replace("              pullRequestReview { fullDatabaseId }\n", ""),
+            .replace(/      findingThreads: reviewThreads\(first: 100\) \{[\s\S]*?^      \}\n/gm, ""),
           )).toEqual(recorded.args[i]);
         });
       });
 
       it("carries a thread's source review ID without using the current head", async () => {
-        const { pr, sent } = await observe({ edit: (page) => {
-          page.data.repository.pullRequest.reviewThreads.nodes.push({
-            isResolved: false,
-            comments: { nodes: [{
-              databaseId: 1, body: "review feedback", author: { login: "coderabbitai", __typename: "Bot" },
-              createdAt: "2026-11-24T13:46:52Z", pullRequestReview: { fullDatabaseId: CHANGES_ON_A },
-            }] },
-          });
+        // Both recorded threads came from the change request on head A and are
+        // resolved. The only derived edit reopens the first one.
+        const { pr } = await observe({ edit: (page) => {
+          page.data.repository.pullRequest.reviewThreads.nodes[0].isResolved = false;
         } });
-        expect(sent[0]?.join(" ")).toContain("pullRequestReview { fullDatabaseId }");
-        expect(pr.unresolved_threads).toEqual([expect.objectContaining({ id: 1, source_review_id: Number(CHANGES_ON_A) })]);
+        const thread = recorded.page1.data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes[0];
+        expect(thread.pullRequestReview.fullDatabaseId).toBe(CHANGES_ON_A);
+        const source = recorded.page1.data.repository.pullRequest.reviews.nodes
+          .find((review: any) => review.fullDatabaseId === CHANGES_ON_A);
+        expect(source.commit.oid).not.toBe(recorded.page1.data.repository.pullRequest.headRefOid);
+        expect(pr.unresolved_threads).toEqual([expect.objectContaining({ id: thread.databaseId, source_review_id: Number(CHANGES_ON_A) })]);
       });
 
       it("preserves replay of the recorded event and signals missing finding coverage in a new event", async () => {
