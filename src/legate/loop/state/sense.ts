@@ -434,7 +434,13 @@ export async function senseFromHerald(deps: FoldDeps, herald: HeraldInbox, prevR
     if (s.mergeRequested && !s.recovered) mergeRequests.push({ sliceId, ...s.mergeRequested });
     if (s.relaunchRequested && !s.recovered) relaunchRequests.push({ sliceId, seq: s.relaunchRequested.seq });
     const warm = slices[sliceId];
-    if (warm && !warm.review_fix_recording && (warm.review_fix_recorded_through ?? 0) <= sys.seq) {
+    // A pending reset is moot once Herald holds no spent budget for that PR.
+    if (warm?.review_fix_reset_pending &&
+        (!s.threadFixBudget || !sameThreadFixPr(warm.review_fix_reset_pending, s.threadFixBudget.pr))) {
+      delete warm.review_fix_reset_pending;
+    }
+    if (warm && !warm.review_fix_recording && !warm.review_fix_reset_pending &&
+        (warm.review_fix_recorded_through ?? 0) <= sys.seq) {
       if (warm.review_fix_pr && (!s.threadFixBudget || !sameThreadFixPr(warm.review_fix_pr, s.threadFixBudget.pr))) {
         delete warm.review_fix_escalated_at;
       }

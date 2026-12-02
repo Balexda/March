@@ -75,6 +75,22 @@ describe("senseFromHerald (Stage 1, Herald-backed)", () => {
     expect((await sense()).slices.s.review_fix_rounds).toBeUndefined();
   });
 
+  it("keeps a pending all-clear reset's cleared budget until Herald holds no spent budget", async () => {
+    const identity = { repository: "acme/widgets", number: 7 };
+    const sys = foldedState({ slices: { s: { sliceId: "s", stage: "pr-open", threadFixBudget: { pr: identity, counts: { t: 3 } } } } });
+    const warm: any = { stage: "pr-open", review_fix_reset_pending: identity };
+    const raw = { ...prevRaw(), slices: { s: warm } };
+    const sense = () => senseFromHerald(deps(), { consume: async () => sys }, raw);
+    await sense();
+    expect(warm.review_fix_rounds).toBeUndefined();
+    expect(warm.review_fix_reset_pending).toEqual(identity);
+    // Herald folded the reset (or a replacement PR): nothing is left to reset.
+    delete sys.slices.s!.threadFixBudget;
+    await sense();
+    expect(warm.review_fix_reset_pending).toBeUndefined();
+    expect(warm.review_fix_rounds).toBeUndefined();
+  });
+
   it("maps the folded projection (sessions/workers/perSlice) into the LoopState", async () => {
     const sys = foldedState({
       sessions: {

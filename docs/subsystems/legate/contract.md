@@ -67,7 +67,9 @@ Legate restores the active PR's per-thread fix budget from Herald before making
 dispatch decisions for every profile. Automatic inline fixes are eligible below
 three rounds and follow the existing exhaustion path at three. The all-clear
 transition explicitly resets the budget, and a replacement PR starts with zero
-rounds. An operator resend can override the cap and consumes a round on
+rounds. If Herald rejects the reset, it stays pending: Legate keeps the cleared
+budget instead of restoring Herald's spent counts, holds automatic thread fixes
+and retries the reset each tick until Herald accepts it. An operator resend can override the cap and consumes a round on
 delivery, with a fresh delivery identity even for previously handled comments.
 A resend whose PR changed during delivery also returns 409 with `delivered:true`.
 If recording fails after delivery, the operator receives 502 with

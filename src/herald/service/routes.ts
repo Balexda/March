@@ -439,8 +439,8 @@ export function validateEvent(rawBody: Record<string, unknown>): EventValidation
   }
   if (type === "slice.stage.changed") {
     if (body.threadFixReset !== undefined &&
-        (body.stage !== "pr-open" || body.handledFeedback !== undefined || !validThreadFixPr(body.threadFixReset))) {
-      return { ok: false, error: "threadFixReset requires a repository and PR number on a pr-open transition without handled feedback." };
+        (body.handledFeedback !== undefined || !validThreadFixPr(body.threadFixReset))) {
+      return { ok: false, error: "threadFixReset requires a repository and PR number on a transition without handled feedback." };
     }
     for (const key of ["attemptId", "branch", "worktreePath", "spawnId"]) {
       const value = body[key];

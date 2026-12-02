@@ -1580,22 +1580,26 @@ describe("Steward publication (review verdict → publish prompt → reported PR
 });
 
 describe("restart-safe thread fix budgets", () => {
-  // Replay sample from the real observer and recorded GitHub pages for PR #719.
-  // See tests/fixtures/github-review-pages/README.md. Overlay successive thread
-  // observations and a landing-ready state to exercise the same PR's decisions.
-  const { pr: recorded } = JSON.parse(readFileSync(
-    new URL("../../../../tests/fixtures/github-review-pages/pr-719-slice-pr-changed.json", import.meta.url), "utf8",
-  ));
-  const pr = { ...recorded, state: "OPEN", mergeable: "MERGEABLE", merge_state_status: "clean" };
-  const source = recorded.review_history[0];
-  const observe = (round: number) => ({
-    ...pr,
-    unresolved_threads: round === 0 ? [] : [{
-      id: "t1", needs_response: true, comment_ids: [`c${round}`], source_review_id: source.review_id,
-    }],
-    needs_response_count: Number(round !== 0),
-    thread_count: Number(round !== 0),
-  });
+  // Replay samples produced by the real observer from the recorded GitHub pages
+  // for PR #719 (tests/fixtures/github-review-pages/README.md): the all-clear
+  // snapshot, and the same pages with the first recorded CodeRabbit thread
+  // reopened, which keeps its recorded link to the change request on head A.
+  // Derived edits: a landing-ready state, and on each round one new reviewer
+  // comment on that thread, so it needs a response again.
+  const produced = (name: string) => JSON.parse(readFileSync(
+    new URL(`../../../../tests/fixtures/github-review-pages/${name}`, import.meta.url), "utf8",
+  )).pr;
+  const landing = { state: "OPEN", mergeable: "MERGEABLE", merge_state_status: "clean" };
+  const pr = { ...produced("pr-719-slice-pr-changed.json"), ...landing };
+  const reopened = { ...produced("pr-719-reopened-thread-slice-pr-changed.json"), ...landing };
+  const thread = reopened.unresolved_threads[0];
+  const T = String(thread.id);
+  const source = reopened.review_history.find((review: any) => review.review_id === thread.source_review_id);
+  const observe = (round: number) => round === 0 ? pr : {
+    ...reopened,
+    unresolved_threads: [{ ...thread, needs_response: true, comment_ids: [...thread.comment_ids, `${T}-round-${round}`] }],
+    needs_response_count: 1,
+  };
   const world = (slice: any, observed: any) => loopState({
     raw: { slices: { s: slice } },
     slices: { s: slice },
@@ -1636,7 +1640,7 @@ describe("restart-safe thread fix budgets", () => {
           const { threadFix, ...legacyFeedback } = event.handledFeedback;
           expect(threadFix).toMatchObject({
             origin: "ordinary-review-response",
-            threads: [{ threadId: "t1", reviewRound: { reviewer: source.login, reviewedHead: source.commit_sha } }],
+            threads: [{ threadId: T, reviewRound: { reviewer: source.login, reviewedHead: source.commit_sha } }],
           });
           outputs.push(append(oldFormat ? { ...event, handledFeedback: legacyFeedback } : event));
         },
@@ -1649,7 +1653,7 @@ describe("restart-safe thread fix budgets", () => {
     }
 
     const resumed = cold(log);
-    expect(resumed.review_fix_rounds?.t1 ?? 0).toBe(restored);
+    expect(resumed.review_fix_rounds?.[T] ?? 0).toBe(restored);
     expect(resumed.review_fix_seen_comment_ids ?? []).toEqual(warm.review_fix_seen_comment_ids ?? []);
     expect(resumed.last_processor_action_key).toBe(warm.last_processor_action_key);
 
@@ -1658,7 +1662,7 @@ describe("restart-safe thread fix budgets", () => {
     const next = observe(delivered + 1);
     // The previous loop's warm counter counted every successful delivery and
     // its cold rebuild supplied no counter. All other decision inputs match.
-    const oldWarm = { ...resumed, review_fix_rounds: { t1: oldWarmRounds } };
+    const oldWarm = { ...resumed, review_fix_rounds: { [T]: oldWarmRounds } };
     const oldCold = { ...resumed, review_fix_rounds: undefined };
     const expected = (rounds: number) => [rounds >= 3 ? "review-fix-exhausted" : "review-fix"];
     expect(decisions(oldWarm, next)).toEqual(expected(oldWarmRounds));
@@ -1679,17 +1683,17 @@ describe("restart-safe thread fix budgets", () => {
       // A plain stage change is not a reset. A different slice, repository, or
       // profile cannot contribute a round, even with the same PR and thread ID.
       append({ type: "slice.stage.changed", sliceId: "s", stage: "pr-open" });
-      expect(cold(log).review_fix_rounds).toEqual({ t1: 3 });
+      expect(cold(log).review_fix_rounds).toEqual({ [T]: 3 });
       const first = outputs[0]!;
       if (first.type !== "slice.stage.changed" || !first.handledFeedback?.threadFix) throw new Error("missing fix");
       append({ ...first, sliceId: "other" });
       append({ type: "slice.pr.changed", sliceId: "s", pr }, "other-profile");
       append(first, "other-profile");
-      expect(live.byProfile["other-profile"]?.slices.s?.threadFixBudget?.counts).toEqual({ t1: 1 });
+      expect(live.byProfile["other-profile"]?.slices.s?.threadFixBudget?.counts).toEqual({ [T]: 1 });
       append({ ...first, handledFeedback: {
         ...first.handledFeedback, threadFix: { ...first.handledFeedback.threadFix, pr: { repository: "other/repo", number: pr.number } },
       } });
-      expect(cold(log).review_fix_rounds).toEqual({ t1: 3 });
+      expect(cold(log).review_fix_rounds).toEqual({ [T]: 3 });
 
       const clear = observe(0);
       const clearState = world(resumed, clear);
@@ -1701,7 +1705,7 @@ describe("restart-safe thread fix budgets", () => {
       expect(cold(log).review_fix_rounds).toBeUndefined();
       expect(cold(log).stage).toBe("pr-open");
       await fix(cold(log), 4);
-      expect(cold(log).review_fix_rounds).toEqual({ t1: 1 });
+      expect(cold(log).review_fix_rounds).toEqual({ [T]: 1 });
       append({ type: "slice.pr.changed", sliceId: "s", pr: { ...pr, number: pr.number + 1 } });
       append(first);
       expect(cold(log).review_fix_rounds).toBeUndefined();
@@ -1721,5 +1725,45 @@ describe("restart-safe thread fix budgets", () => {
     expect(recordTransition).toHaveBeenCalledTimes(1);
     await apply(assess(state), { ...ctx(), recordTransition }, state, io);
     expect(io.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a rejected all-clear reset pending and retries it before the next thread fix", async () => {
+    const log: HeraldEvent[] = [];
+    const append = (body: EventBody) => {
+      log.push({ ...body, seq: log.length + 1, ts: NOW, profile: "p", source: "legate", id: String(log.length + 1) });
+    };
+    const record = async (event: EventBody) => { expect(validateEvent({ ...event }).ok).toBe(true); append(event); };
+    const reject = async () => { throw new Error("Herald unavailable"); };
+    append({ type: "slice.pr.changed", sliceId: "s", pr });
+    append({ type: "slice.stage.changed", sliceId: "s", stage: "pr-open", sessionId: "w", branch: "feature/smithy/forge/review-fixes" });
+    const warm = cold(log);
+    for (let round = 1; round <= 3; round++) {
+      const state = world(warm, observe(round));
+      await apply(assess(state), { ...ctx(), recordTransition: record }, state, deps());
+    }
+    expect(cold(log).review_fix_rounds).toEqual({ [T]: 3 });
+
+    // The all-clear reset is rejected: the warm budget stays clear, the reset pending.
+    const clear = world(warm, observe(0));
+    const cleared = await apply(assess(clear).filter((d) => d.kind === "pr-open-clear"), { ...ctx(), recordTransition: reject }, clear, deps());
+    expect(cleared.failures).toEqual([expect.objectContaining({ action: "pr-open", failure_stage: "record" })]);
+    expect(warm.review_fix_reset_pending).toEqual({ repository: "balexda/march", number: pr.number });
+    expect(warm.review_fix_rounds).toBeUndefined();
+
+    // New feedback arrives while Herald still rejects: no fix goes out.
+    const next = world(warm, observe(4));
+    expect(kindsOf(assess(next))).toEqual(expect.arrayContaining(["review-reset-retry", "review-fix"]));
+    const held = deps();
+    await apply(assess(next), { ...ctx(), recordTransition: reject }, next, held);
+    expect(held.sendMessage).not.toHaveBeenCalled();
+    expect(warm.review_fix_reset_pending).toBeDefined();
+
+    // Herald accepts the retried reset, then the fix counts from an empty budget.
+    const delivered = deps();
+    await apply(assess(next), { ...ctx(), recordTransition: record }, next, delivered);
+    expect(delivered.sendMessage).toHaveBeenCalledTimes(1);
+    expect(warm.review_fix_reset_pending).toBeUndefined();
+    expect(log.at(-2)).toMatchObject({ stage: "pr-open", threadFixReset: { number: pr.number } });
+    expect(cold(log).review_fix_rounds).toEqual({ [T]: 1 });
   });
 });

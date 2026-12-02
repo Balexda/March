@@ -151,7 +151,9 @@ describe("validateEvent", () => {
     ]) expect(inline(malformed).ok).toBe(false);
     expect(validateEvent({ ...stage, handledFeedback: { kind: "conversation", commentIds: ["1"], threadFix } }).ok).toBe(false);
     expect(validateEvent({ ...stage, stage: "pr-open", threadFixReset: pr }).ok).toBe(true);
-    expect(validateEvent({ ...stage, threadFixReset: pr }).ok).toBe(false);
+    // A retried reset rides the slice's current stage.
+    expect(validateEvent({ ...stage, threadFixReset: pr }).ok).toBe(true);
+    expect(validateEvent({ ...stage, threadFixReset: pr, handledFeedback: { kind: "inline", commentIds: ["1"] } }).ok).toBe(false);
     expect(validateEvent({ ...stage, stage: "pr-open", threadFixReset: { ...pr, repository: "invalid" } }).ok).toBe(false);
   });
   it("requires session.id for session.changed", () => {

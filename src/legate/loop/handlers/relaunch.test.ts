@@ -1,6 +1,7 @@
 /**
  * @l0 @deterministic @ci
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { MAX_RECOVER_ATTEMPTS } from "./castra-recover.js";
 import { apply, assess, relaunchBackoffMs, RELAUNCH_BACKOFF_MAX_MS, type RelaunchDeps } from "./relaunch.js";
@@ -404,6 +405,17 @@ describe("relaunch handler", () => {
 });
 
 describe("operator relaunch (#593)", () => {
+  // Snapshot produced by the real observer from the recorded GitHub pages for
+  // PR #719 with its first CodeRabbit thread reopened (see
+  // tests/fixtures/github-review-pages/README.md and the sense-io test that
+  // produces it). Threads are identified by their recorded ids.
+  const reopened = JSON.parse(readFileSync(
+    new URL("../../../../tests/fixtures/github-review-pages/pr-719-reopened-thread-slice-pr-changed.json", import.meta.url), "utf8",
+  )).pr;
+  const thread = reopened.unresolved_threads[0];
+  const T = String(thread.id);
+  const C = thread.comment_ids.map(String);
+
   const deps: RelaunchDeps = { worktreeExists: () => true, ensureWorktree: vi.fn(async () => {}) };
   const emitted = (c: HandlerContext): any[] => (c.emitTransition as any).mock.calls.map((a: any[]) => a[0]);
 
@@ -500,7 +512,7 @@ describe("operator relaunch (#593)", () => {
   it("resendReviewThreads: a send held across a removal-then-failed-launch relaunch returns 409 and records nothing", async () => {
     const raw = {
       slices: {
-        s: eligibleSlice({ worker_session_id: "live", worktree_path: "/wt/s", stage: "pr-open", pr: { number: 9 } }),
+        s: eligibleSlice({ worker_session_id: "live", worktree_path: "/wt/s", stage: "pr-open", pr: reopened }),
       },
     };
     const live = { id: "live", group: "legate-workers" };
@@ -517,7 +529,7 @@ describe("operator relaunch (#593)", () => {
       throw new Error("castra down");
     }) as any;
     const slice = state.slices.s;
-    const observed = { number: 9, review_repository: "acme/widgets", unresolved_threads: [{ id: "t1", comment_ids: ["c1"] }] };
+    const observed = reopened;
 
     // Hold the steward send open until the relaunch has removed the session and
     // failed to launch a replacement.
@@ -525,7 +537,7 @@ describe("operator relaunch (#593)", () => {
     const sendHeld = new Promise<void>((r) => (delivered = r));
     const send = vi.fn(async () => sendHeld);
     const record = vi.fn(async () => null);
-    const resend = resendWithDeps({ profile: "p", sliceId: "s", threadIds: ["t1"] }, slice, observed, {
+    const resend = resendWithDeps({ profile: "p", sliceId: "s", threadIds: [T] }, slice, observed, {
       send,
       currentSlice: () => state.raw.slices.s,
       record,
@@ -540,7 +552,7 @@ describe("operator relaunch (#593)", () => {
 
     delivered();
     const { result, attributes } = await resend;
-    expect(result).toMatchObject({ ok: false, status: 409, delivered: true, threadIds: ["t1"], commentIds: ["c1"] });
+    expect(result).toMatchObject({ ok: false, status: 409, delivered: true, threadIds: [T], commentIds: C });
     expect(attributes).toEqual({ "march.failure_stage": "incarnation" });
     // Nothing recorded: no handled ids on the warm slice and no feedback event.
     expect(record).not.toHaveBeenCalled();
@@ -550,9 +562,9 @@ describe("operator relaunch (#593)", () => {
   });
 
   it("records each separately delivered resend, including seen comments and threads already at the cap", async () => {
-    const pr = { number: 9, review_repository: "acme/widgets", unresolved_threads: [{ id: "t1", comment_ids: ["c1"] }] };
+    const pr = reopened;
     const slice: any = eligibleSlice({
-      worker_session_id: "live", stage: "pr-open", pr, review_fix_rounds: { t1: 3 }, review_fix_seen_comment_ids: ["c1"],
+      worker_session_id: "live", stage: "pr-open", pr, review_fix_rounds: { [T]: 3 }, review_fix_seen_comment_ids: C,
     });
     const send = vi.fn(async () => {});
     const record = vi.fn<Parameters<typeof resendWithDeps>[3]["record"]>(async () => null);
@@ -561,17 +573,17 @@ describe("operator relaunch (#593)", () => {
         { profile: "p", sliceId: "s" }, slice, pr,
         { send, currentSlice: () => slice, record, now: () => "T" },
       );
-      expect(result).toMatchObject({ ok: true, delivered: true, commentIds: ["c1"] });
+      expect(result).toMatchObject({ ok: true, delivered: true, commentIds: C });
     }
     expect(send).toHaveBeenCalledTimes(2);
     const deliveries = record.mock.calls.map(([event]) => event.type === "slice.stage.changed" && event.handledFeedback?.threadFix);
     expect(deliveries).toMatchObject([
-      { threads: [{ threadId: "t1", ordinal: 4 }] },
-      { threads: [{ threadId: "t1", ordinal: 5 }] },
+      { threads: [{ threadId: T, ordinal: 4 }] },
+      { threads: [{ threadId: T, ordinal: 5 }] },
     ]);
     expect(deliveries[0] && deliveries[0].deliveryId).not.toBe(deliveries[1] && deliveries[1].deliveryId);
-    expect(slice.review_fix_seen_comment_ids).toEqual(["c1"]);
-    expect(slice.review_fix_rounds).toEqual({ t1: 5 });
+    expect(slice.review_fix_seen_comment_ids).toEqual(C);
+    expect(slice.review_fix_rounds).toEqual({ [T]: 5 });
   });
 
   it("un-escalates an escalated slice and ignores the self-heal backoff", async () => {

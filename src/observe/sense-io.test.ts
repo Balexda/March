@@ -538,6 +538,21 @@ describe("queryPrForBabysit", () => {
         expect(pr.unresolved_threads).toEqual([expect.objectContaining({ id: thread.databaseId, source_review_id: Number(CHANGES_ON_A) })]);
       });
 
+      it("produces the reopened-thread slice.pr.changed body the thread budget tests consume", async () => {
+        const { pr } = await observe({ edit: (page) => {
+          page.data.repository.pullRequest.reviewThreads.nodes[0].isResolved = false;
+        } });
+        const loop = {
+          perSlice: { "test-forge": { pr } }, sessions: [],
+          mergePolicy: { byTaskType: { forge: { botApprovers: ["coderabbitai"] } } },
+        } as unknown as LoopState;
+        const reopened = JSON.parse(fixture("pr-719-reopened-thread-slice-pr-changed.json"));
+        expect(diffObserved(emptySystemState(), loop)).toEqual([{
+          ...reopened,
+          pr: { ...reopened.pr, finding_evidence: { complete: false, threads: [] } },
+        }]);
+      });
+
       it("preserves replay of the recorded event and signals missing finding coverage in a new event", async () => {
         const { pr } = await observe();
         const loop = {

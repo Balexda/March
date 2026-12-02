@@ -232,6 +232,7 @@ export type BabysitDecision =
   | { kind: "steward-awaiting-clear"; sliceId: string; sessionId: string; cause?: "verdict" }
   | { kind: "ci-fix"; sliceId: string; sessionId: string; pr: any; key: string; message: string; detail: string; attempt: number; notify: boolean }
   | { kind: "pr-open-clear"; sliceId: string; sessionId: string; pr: any }
+  | { kind: "review-reset-retry"; sliceId: string; sessionId: string; pr: any }
   | { kind: "pr-auto-merge"; sliceId: string; sessionId: string; pr: any; key: string }
   | { kind: "pr-steering-hold"; sliceId: string; sessionId: string; pr: any; key: string };
 
@@ -669,6 +670,12 @@ function evaluatePr(
     }
   }
 
+  // A rejected all-clear reset stays pending until Herald accepts it. Retry it
+  // before anything else this tick; automatic thread fixes wait for it.
+  if (slice.review_fix_reset_pending && sameThreadFixPr(slice.review_fix_reset_pending, threadFixPr(pr))) {
+    out.push({ kind: "review-reset-retry", sliceId, sessionId, pr });
+  }
+
   // Evaluate threads/stage as the worker would see them post-discovery.
   const evalSlice = discovered ? { ...slice, stage: "pr-open", pr_open_at: ts } : slice;
 
@@ -984,6 +991,37 @@ function clearLoginBlocked(slice: any): void {
   delete slice.login_blocked_output_hash;
 }
 
+/**
+ * Record the all-clear budget reset at the slice's current stage. A rejected
+ * append keeps the reset pending, so sense does not restore the spent budget
+ * from Herald and babysit retries it before the next automatic thread fix.
+ * Returns whether Herald accepted it.
+ */
+async function recordThreadFixReset(
+  d: { sliceId: string; sessionId: string; pr: any },
+  slice: any,
+  ctx: HandlerContext,
+  res: HandlerResult,
+  fireRequest: (input: JudgementInput) => Promise<void>,
+  ts: string,
+): Promise<boolean> {
+  const threadFixReset = threadFixPr(d.pr);
+  try {
+    // Herald builds no budget for a PR without an identity, so nothing is spent.
+    if (!threadFixReset) throw new Error("observed PR is missing its repository identity");
+    const transition = { type: "slice.stage.changed", sliceId: d.sliceId, stage: String(slice.stage), threadFixReset } as const;
+    if (ctx.recordTransition) await ctx.recordTransition(transition);
+    else ctx.emitTransition?.(transition);
+    delete slice.review_fix_reset_pending;
+    return true;
+  } catch (err) {
+    if (threadFixReset) slice.review_fix_reset_pending = threadFixReset;
+    await fireRequest({ ts, slice, requestKey: actionKey("review-reset-record-failed", d.pr), sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, reason: "processor failed to record the review-thread budget reset", detail: String(err) });
+    res.failures.push({ action: "pr-open", slice_id: d.sliceId, failure_stage: "record", error: String(err) });
+    return false;
+  }
+}
+
 export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, state: LoopState, deps: BabysitDeps): Promise<HandlerResult> {
   const res = emptyHandlerResult();
   const ts = ctx.ts;
@@ -1216,6 +1254,8 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         res.mutated = true;
         break;
       case "review-fix": {
+        // The budget reset this fix would count against is not on record yet.
+        if (slice.review_fix_reset_pending) break;
         try {
           await deps.sendMessage(d.sessionId, d.message, d.sliceId);
         } catch (err: any) {
@@ -1427,20 +1467,17 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         }
         clearBackoff(state.raw, CONFLICT_RECOVERY_DOMAIN, d.sliceId);
         mark(slice, "pr-open", actionKey("pr-open", d.pr), "processor observed PR all clear", ts);
-        try {
-          const threadFixReset = threadFixPr(d.pr);
-          if (!threadFixReset) throw new Error("observed PR is missing its repository identity");
-          const transition = { type: "slice.stage.changed", sliceId: d.sliceId, stage: "pr-open", threadFixReset } as const;
-          if (ctx.recordTransition) await ctx.recordTransition(transition);
-          else ctx.emitTransition?.(transition);
-        } catch (err) {
-          await fireRequest({ ts, slice, requestKey: actionKey("review-reset-record-failed", d.pr), sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, reason: "processor failed to record the review-thread budget reset", detail: String(err) });
-          res.failures.push({ action: "pr-open", slice_id: d.sliceId, failure_stage: "record", error: String(err) });
-        }
+        await recordThreadFixReset(d, slice, ctx, res, fireRequest, ts);
         res.actions.push({ action: "pr-open", sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, detail: "observed PR all clear" });
         res.mutated = true;
         break;
       }
+      case "review-reset-retry":
+        if (await recordThreadFixReset(d, slice, ctx, res, fireRequest, ts)) {
+          res.actions.push({ action: "review-reset-retry", sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, detail: "recorded the pending review-thread budget reset" });
+        }
+        res.mutated = true;
+        break;
       case "pr-steering-hold": {
         // Recorded once per head: the span (legate.babysit, march.action =
         // pr-steering-hold) and the needs_steering blocker gauge show the hold.

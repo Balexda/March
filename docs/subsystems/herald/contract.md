@@ -111,8 +111,10 @@ Delivered inline feedback may also carry `handledFeedback.threadFix` with
 `pr: { repository, number }`, `deliveryId`, `origin` (`ordinary-review-response`
 or `policy-sweep`), and a nonempty list of distinct `threads`. Each thread
 has a `threadId`, a positive fix-round `ordinal` and, when the source review
-establishes it, `reviewRound: { reviewer, reviewedHead }`. A `pr-open`
-transition can carry `threadFixReset: { repository, number }` for an all-clear.
+establishes it, `reviewRound: { reviewer, reviewedHead }`. A stage transition
+without handled feedback can carry `threadFixReset: { repository, number }` for
+an all-clear. Legate sends it on the `pr-open` transition, and on a retry at the
+slice's current stage.
 Malformed payloads are rejected by `POST /events`.
 
 The profile fold exposes the active slice's `threadFixBudget` (PR identity

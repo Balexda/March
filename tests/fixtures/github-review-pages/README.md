@@ -39,10 +39,15 @@ through the real observer to check review-round recovery across pages.
 | `pr-719-findings-page-1.json` | First observer GraphQL query as of 2026-12-04, finding page 1 (`PRRT_kwDORw6i9867Y3U7`) |
 | `pr-719-findings-page-2.json` | Follow-up finding page, `cursor` = finding page 1's `endCursor` (`PRRT_kwDORw6i9867Y3U-`) |
 | `pr-719-slice-pr-changed.json` | Produced, not fetched: the `slice.pr.changed` body the observer and `diffObserved` emit from the pages above, with the forge allowlist `["coderabbitai"]` |
+| `pr-719-reopened-thread-slice-pr-changed.json` | Produced, not fetched: the same `slice.pr.changed` body after setting `isResolved = false` on page 1's first review thread, the only edit. The thread keeps its recorded `pullRequestReview` link to review 6040323663 |
 
 `src/observe/sense-io.test.ts` checks the observer against the legacy fields in
 `pr-719-slice-pr-changed.json`. `src/herald/review-rounds.test.ts` derives its
-fold cases from that event and names each field it changes.
+fold cases from that event and names each field it changes. The same test
+checks the observer against the legacy fields in
+`pr-719-reopened-thread-slice-pr-changed.json`. The Legate babysit and relaunch
+tests take their thread, its comment ids and its source review from that
+snapshot.
 
 Refreshing these files is its own reviewed change.
 
