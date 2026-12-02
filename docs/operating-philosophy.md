@@ -103,3 +103,5 @@ Specs and feature maps that explicitly invoke this philosophy:
 When you cite this document from a new spec, add the spec to this list with one line on which rule(s) it invokes and where.
 
 - `specs/2026-11-27-020-published-work-module-contract/published-work-module-contract.spec.md` — FR-004 and FR-005 apply the three rules through needs-human escalation, core-owned write access, and diagnostic outcomes.
+
+- `specs/2026-12-01-022-restart-safe-thread-fix-caps/restart-safe-thread-fix-caps.spec.md` — FR-003 applies rule 1 by restoring thread fix budgets before Legate resumes autonomous decisions.
