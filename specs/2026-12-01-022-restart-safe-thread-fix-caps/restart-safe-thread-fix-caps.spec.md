@@ -44,7 +44,7 @@ As an operator, I want Legate to resume each thread's fix budget after a cold st
 
 | ID | Title | Depends On | Artifact |
 |----|-------|------------|----------|
-| US1 | Preserve Thread Fix Budgets Across Restart | — | — |
+| US1 | Preserve Thread Fix Budgets Across Restart | — | specs/2026-12-01-022-restart-safe-thread-fix-caps/01-preserve-thread-fix-budgets-across-restart.tasks.md |
 
 ## Requirements
 <!-- audience: builder+ai-input; mode: reference; length: tables only; diagram: optional; examples: recommended -->
