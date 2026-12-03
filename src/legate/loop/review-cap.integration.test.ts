@@ -29,6 +29,10 @@ const observation = JSON.parse(readFileSync(new URL(
   "../../../tests/fixtures/github-review-pages/pr-719-slice-pr-changed.json", import.meta.url,
 ), "utf8"));
 const pr = observation.pr;
+// `listDependabotPrs`'s `gh pr list` response, recorded. See the fixture README.
+const dependabotPrs = JSON.parse(readFileSync(new URL(
+  "../../../tests/fixtures/dependabot-pr-list/merged-prs.json", import.meta.url,
+), "utf8"));
 const sliceId = observation.sliceId as string;
 const [changes, approval] = pr.review_history as [ReviewHistoryEntry, ReviewHistoryEntry];
 const profile = "replay";
@@ -125,13 +129,16 @@ it.skipIf(!sqliteAvailable)("replays capped and uncapped landings through failed
     expect(assess(baseline).map(({ kind }) => kind)).toContain("pr-auto-merge");
 
     const mergePr = vi.fn().mockResolvedValue({ merged: true });
-    const bump = {
-      number: pr.number, author: { login: "dependabot[bot]" }, headRefOid: pr.head_sha,
-      mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", statusCheckRollup: [{ conclusion: "SUCCESS" }],
-      files: [{ path: "package-lock.json" }],
-    };
+    // Merged recordings report UNKNOWN merge state; stand them in as open, mergeable
+    // bumps, one sharing the held PR's number. `url` stays recorded, so the gate
+    // matches on the repository-qualified key.
+    const open = { mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" };
+    const [sameNumber, other] = dependabotPrs;
     await applyDependencyMerge(ctx, approved, {
-      mergePr, listDependencyPrs: async () => [bump, { ...bump, number: pr.number + 1 }],
+      mergePr, listDependencyPrs: async () => [
+        { ...sameNumber, ...open, number: pr.number },
+        { ...other, ...open, number: pr.number + 1 },
+      ],
     });
     expect(mergePr).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prNumber: pr.number + 1 }));
 

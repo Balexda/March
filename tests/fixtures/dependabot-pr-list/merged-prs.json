@@ -1,0 +1,260 @@
+[
+  {
+    "author": {
+      "is_bot": true,
+      "login": "app/dependabot"
+    },
+    "files": [
+      {
+        "path": "package-lock.json",
+        "additions": 155,
+        "deletions": 188,
+        "changeType": "MODIFIED"
+      }
+    ],
+    "headRefOid": "748000237bb2c86450f17254b00cab8e6fe58507",
+    "isDraft": false,
+    "labels": [
+      {
+        "id": "LA_kwDORw6i988AAAACfBCBCQ",
+        "name": "automated",
+        "description": "",
+        "color": "ededed"
+      }
+    ],
+    "mergeStateStatus": "UNKNOWN",
+    "mergeable": "UNKNOWN",
+    "number": 789,
+    "statusCheckRollup": [
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-12-01T10:22:43Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/46625837143/job/142567193298",
+        "name": "l0 (Node 20)",
+        "startedAt": "2026-12-01T10:22:03Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-12-01T10:23:02Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/46625837143/job/142567192581",
+        "name": "l0 (Node 22)",
+        "startedAt": "2026-12-01T10:22:03Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-12-01T10:22:28Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/46625837143/job/142567193061",
+        "name": "l0 (Node 24)",
+        "startedAt": "2026-12-01T10:22:02Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-12-01T10:24:31Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/46625837143/job/142567796394",
+        "name": "l1 (Node 20)",
+        "startedAt": "2026-12-01T10:23:04Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-12-01T10:24:38Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/46625837143/job/142567796367",
+        "name": "l1 (Node 22)",
+        "startedAt": "2026-12-01T10:23:04Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-12-01T10:24:33Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/46625837143/job/142567796423",
+        "name": "l1 (Node 24)",
+        "startedAt": "2026-12-01T10:23:04Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-12-01T10:23:56Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/46625837143/job/142567796345",
+        "name": "l2-cassette (Node 20)",
+        "startedAt": "2026-12-01T10:23:04Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-12-01T10:24:58Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/46625837143/job/142567796314",
+        "name": "l2-cassette (Node 22)",
+        "startedAt": "2026-12-01T10:23:04Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-12-01T10:24:52Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/46625837143/job/142567796223",
+        "name": "l2-cassette (Node 24)",
+        "startedAt": "2026-12-01T10:23:04Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-12-01T10:22:08Z",
+        "conclusion": "SKIPPED",
+        "detailsUrl": "https://coderabbit.ai?utm_source=cr_app&utm_medium=github",
+        "name": "CodeRabbit",
+        "startedAt": "2026-12-01T10:22:08Z",
+        "status": "COMPLETED",
+        "workflowName": ""
+      }
+    ],
+    "title": "chore(deps)(deps): bump the minor-and-patch group with 3 updates",
+    "url": "https://github.com/Balexda/March/pull/789"
+  },
+  {
+    "author": {
+      "is_bot": true,
+      "login": "app/dependabot"
+    },
+    "files": [
+      {
+        "path": "package-lock.json",
+        "additions": 153,
+        "deletions": 197,
+        "changeType": "MODIFIED"
+      },
+      {
+        "path": "package.json",
+        "additions": 1,
+        "deletions": 1,
+        "changeType": "MODIFIED"
+      }
+    ],
+    "headRefOid": "6ff74ecb13ccd6e0bf315e9d558e5366cb66b13c",
+    "isDraft": false,
+    "labels": [
+      {
+        "id": "LA_kwDORw6i988AAAACfBCBCQ",
+        "name": "automated",
+        "description": "",
+        "color": "ededed"
+      }
+    ],
+    "mergeStateStatus": "UNKNOWN",
+    "mergeable": "UNKNOWN",
+    "number": 655,
+    "statusCheckRollup": [
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-11-21T02:43:52Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/44857416952/job/136702755364",
+        "name": "l0 (Node 20)",
+        "startedAt": "2026-11-21T02:43:23Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-11-21T02:43:47Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/44857416952/job/136702755561",
+        "name": "l0 (Node 22)",
+        "startedAt": "2026-11-21T02:43:23Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-11-21T02:45:12Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/44857416952/job/136702893255",
+        "name": "l1 (Node 20)",
+        "startedAt": "2026-11-21T02:43:53Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-11-21T02:45:08Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/44857416952/job/136702893211",
+        "name": "l1 (Node 22)",
+        "startedAt": "2026-11-21T02:43:53Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-11-21T02:44:22Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/44857416952/job/136702893203",
+        "name": "l2-cassette (Node 20)",
+        "startedAt": "2026-11-21T02:43:54Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-11-21T02:44:11Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/44857416952/job/136702893142",
+        "name": "l2-cassette (Node 22)",
+        "startedAt": "2026-11-21T02:43:53Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-11-21T02:44:15Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/44857416952/job/136702893209",
+        "name": "l3-cassette (Node 20)",
+        "startedAt": "2026-11-21T02:43:54Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-11-21T02:44:15Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/Balexda/March/actions/runs/44857416952/job/136702893181",
+        "name": "l3-cassette (Node 22)",
+        "startedAt": "2026-11-21T02:43:54Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-11-21T02:43:23Z",
+        "conclusion": "SKIPPED",
+        "detailsUrl": "https://coderabbit.ai?utm_source=cr_app&utm_medium=github",
+        "name": "CodeRabbit",
+        "startedAt": "2026-11-21T02:43:23Z",
+        "status": "COMPLETED",
+        "workflowName": ""
+      }
+    ],
+    "title": "chore(deps)(deps-dev): bump vitest from 4.1.12 to 5.1.0",
+    "url": "https://github.com/Balexda/March/pull/655"
+  }
+]
