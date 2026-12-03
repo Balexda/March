@@ -66,7 +66,7 @@ _None — no specification debt was recorded._
 |----|-------|------------|----------|
 | F1 | Replayable PR Review Rounds | — | specs/2026-11-30-021-replayable-pr-review-rounds/ |
 | F2 | Restart-Safe Thread Fix Caps | F1 | specs/2026-12-01-022-restart-safe-thread-fix-caps/ |
-| F3 | Opt-In PR Change-Request Round Cap | F1 | — |
+| F3 | Opt-In PR Change-Request Round Cap | F1 | specs/2026-12-02-023-opt-in-pr-change-request-round-cap/ |
 
 F2 uses F1's round identity for feedback attribution. F3 uses F1's change-requesting count and can proceed independently of F2.
 
