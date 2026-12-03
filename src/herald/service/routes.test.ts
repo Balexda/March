@@ -901,9 +901,13 @@ describe.skipIf(!sqliteAvailable)("POST /admin/events (#265)", () => {
       { type: "dispatch.resumed", profile: "march" },
       { type: "legate.tick.requested", profile: "march" },
     ];
-    expect(gated.map((e) => e.type).sort()).toEqual([...OPERATOR_REQUEST_TYPES].sort());
+    const capAck = {
+      type: "slice.review-cap.acknowledged", profile: "march", sliceId: "s1", repository: "acme/widgets",
+      prNumber: 7, escalationSeq: 1, attribution: { operator: "tester" },
+    };
+    expect([...gated, capAck].map((e) => e.type).sort()).toEqual([...OPERATOR_REQUEST_TYPES].sort());
     try {
-      for (const payload of gated) {
+      for (const payload of [...gated, capAck]) {
         expect((await app.inject({ method: "POST", url: "/events", payload })).statusCode, `${payload.type} missing`).toBe(401);
         expect(
           (await app.inject({ method: "POST", url: "/events", payload, headers: { authorization: "Bearer wrong" } })).statusCode,
@@ -917,6 +921,7 @@ describe.skipIf(!sqliteAvailable)("POST /admin/events (#265)", () => {
           `${payload.type} valid`,
         ).toBe(201);
       }
+      expect((await app.inject({ method: "POST", url: "/events", payload: capAck, headers: { authorization: "Bearer op-tok" } })).statusCode).toBe(409);
       expect(store.count()).toBe(gated.length);
       // Observation/transition events that don't ask the legate to act stay open.
       expect((await app.inject({ method: "POST", url: "/events", payload: { type: "slice.stage.changed", profile: "march", sliceId: "s1", stage: "pr-open" } })).statusCode).toBe(201);

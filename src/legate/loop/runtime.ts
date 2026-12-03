@@ -1,3 +1,7 @@
+import { activeReviewCap, REVIEW_ROUNDS_EXHAUSTED, type ReviewCapPr } from "../../herald/events.js";
+import { HeraldClientError } from "../../herald/service/client.js";
+import { reviewCapBlocks } from "./handlers/babysit.js";
+import type { AcknowledgeReviewCapInput } from "./http.js";
 /**
  * Legate runtime — the wiring layer of the containerized, profile-agnostic legate
  * service. ONE container drives N profiles: each tick lists the registered
@@ -587,7 +591,7 @@ async function appendOperatorRequest(
   } catch (err: any) {
     return {
       ok: false,
-      status: 502,
+      status: event.type === "slice.review-cap.acknowledged" && err instanceof HeraldClientError && err.status === 409 ? 409 : 502,
       profile: input.profile,
       ...(input.sliceId ? { sliceId: input.sliceId } : {}),
       error: `failed to record the ${what} request in Herald: ${err?.message ?? String(err)}`,
@@ -711,6 +715,15 @@ function observedPr(profile: string, sliceId: string, slice: any): { number: num
     number: typeof n === "number" && n > 0 ? n : null,
     state: typeof pr?.state === "string" ? pr.state.toUpperCase() : null,
   };
+}
+
+/** Record the acknowledgment against Herald’s current PR and outstanding hold. */
+export async function acknowledgeReviewCap(input: AcknowledgeReviewCapInput): Promise<OperatorActionResult> {
+  const { sliceId, profile, repository, prNumber, escalationSeq } = input;
+  const failed = await appendOperatorRequest(input, {
+    type: "slice.review-cap.acknowledged", sliceId, repository, prNumber, escalationSeq,
+  }, "review cap acknowledgment");
+  return finishOperatorAction("acknowledge_review_cap", input, failed ?? { ok: true, profile, sliceId, prNumber });
 }
 
 /**
@@ -1183,7 +1196,9 @@ interface AgentHealthTally {
   healthy: number;
 }
 
-async function tickProfile(rt: ProfileRuntime, history: ReviewRequestHistory, spawnBudget?: SpawnBudget): Promise<AgentHealthTally> {
+async function tickProfile(
+  rt: ProfileRuntime, history: ReviewRequestHistory, spawnBudget: SpawnBudget, blockedReviewCapPrs: ReadonlySet<string>,
+): Promise<AgentHealthTally> {
   const meta = rt.meta;
   const startedMs = Date.now();
   const herald = legateHerald();
@@ -1215,6 +1230,11 @@ async function tickProfile(rt: ProfileRuntime, history: ReviewRequestHistory, sp
   });
 
   const babysitDeps = {
+    recordReviewCapHold: async (sliceId: string, reviewCapPr: ReviewCapPr) => {
+      await legateHerald().append(meta.profile, {
+        type: "slice.escalated", sliceId, reason: REVIEW_ROUNDS_EXHAUSTED, reviewCapPr,
+      });
+    },
     sendMessage: (sessionId: string, message: string, traceKey?: string) =>
       sendAgentDeckMessage(meta, sessionId, message, traceKey),
     requestJudgement: (input: any) => requestLegateJudgement(meta, input),
@@ -1255,6 +1275,7 @@ async function tickProfile(rt: ProfileRuntime, history: ReviewRequestHistory, sp
     const state = await senseFromHerald(senseDeps, inbox, rt.workingState);
     // Hand the profile's live merge policy to the auto-merge gate (babysit).
     state.mergePolicy = rt.mergePolicy;
+    state.blockedReviewCapPrs = blockedReviewCapPrs;
     return state;
   };
 
@@ -1502,11 +1523,25 @@ async function tickBody() {
   const budgetCap = spawnBreaker.isOpen() ? liveAcrossProfiles + freshAllowance : freshAllowance;
   const spawnBudget = createSpawnBudget(budgetCap, liveAcrossProfiles);
 
+  // A dependency update or second profile can see the same PR. Apply all
+  // profile holds before any profile can land it.
+  const blockedReviewCapPrs = new Set<string>();
+  for (const profile of profiles) {
+    const sys = projection.byProfile[profile.profile];
+    if (!sys) continue;
+    for (const [sliceId, slice] of Object.entries(sys.slices)) {
+      const cap = activeReviewCap(sys, slice);
+      if (cap && reviewCapBlocks(cap, profile.mergePolicy, taskTypeForSlice(sliceId, slice))) {
+        blockedReviewCapPrs.add(cap.key);
+      }
+    }
+  }
+
   const agentHealth = { agentDown: 0, healthy: 0 };
   for (const rec of profiles) {
     const rt = runtimeFor(rec);
     try {
-      const tally = await tickProfile(rt, reviewHistory, spawnBudget);
+      const tally = await tickProfile(rt, reviewHistory, spawnBudget, blockedReviewCapPrs);
       agentHealth.agentDown += tally.agentDown;
       agentHealth.healthy += tally.healthy;
     } catch (err: any) {

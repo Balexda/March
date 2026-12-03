@@ -2,7 +2,7 @@ import {
   countThreadFix, sameThreadFixPr, threadFixPr,
   type ThreadFixAttribution, type ThreadFixBudget, type ThreadFixPr,
 } from "./thread-fix-budget.js";
-import { applyReviewHistory, completeReviewHistory, reviewRoundKey, type PrReviewRounds } from "./review-rounds.js";
+import { applyReviewHistory, completeReviewHistory, getPrReviewRoundCounts, reviewRoundKey, type PrReviewRounds } from "./review-rounds.js";
 /**
  * Herald's unified event log — taxonomy + fold.
  *
@@ -22,6 +22,18 @@ import { applyReviewHistory, completeReviewHistory, reviewRoundKey, type PrRevie
 
 import type { PrIntegrationResult } from "../brood/service/types.js";
 import { parseLaunchFailure, type LaunchFailure } from "../hatchery/launch-failure.js";
+
+export const REVIEW_ROUNDS_EXHAUSTED = "review-rounds-exhausted";
+
+export interface ReviewCapPr {
+  repository: string;
+  prNumber: number;
+}
+
+interface ReviewCapHistory {
+  escalationSeq?: number;
+  acknowledgedPeak?: number;
+}
 
 /** Operator slice levers that leave a durable request in the fold (#593). */
 export type OperatorSliceAction = "merge" | "relaunch";
@@ -246,7 +258,9 @@ export type EventBody =
        *  one (an `auto` launch failure on backoff). Folded so a restart keeps the
        *  backoff instead of re-dispatching on its first tick. */
       retryAt?: string;
+      reviewCapPr?: ReviewCapPr;
     }
+  | ({ type: "slice.review-cap.acknowledged"; sliceId: string; escalationSeq: number } & ReviewCapPr)
   /**
    * A steward SELF-REPORT of its own state (push, not scrape): the steward's hook
    * fires when it parks, reads its last message chunk, and POSTs here. `classified`
@@ -419,6 +433,7 @@ export function entityRefOf(body: EventBody): EntityRef {
     case "slice.recovery.requested":
     case "steward.relaunched":
     case "slice.escalated":
+    case "slice.review-cap.acknowledged":
     case "slice.steward.report":
     case "slice.steward.review":
     case "slice.steward.published":
@@ -505,6 +520,7 @@ export interface SliceState extends SliceActionKey {
   recentOutput?: { output: string; error?: string };
   archived?: boolean;
   escalatedReason?: string;
+  reviewCaps?: Record<string, ReviewCapHistory>;
   /** The structured launch failure behind a `hatchery_dispatch_failed`
    *  escalation, from `slice.escalated.failure`. Cleared by a fresh dispatch, a
    *  recovery request, a stage change out of `escalated`, or an escalation for a
@@ -724,6 +740,27 @@ export function prSnapshotNumber(pr: unknown): number | null {
     return parsed > 0 ? parsed : null;
   }
   return null;
+}
+
+export function reviewCapRepository(pr: { review_repository?: string; url?: string }): string | undefined {
+  return (pr.review_repository ?? pr.url?.match(/^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\//i)?.[1])?.toLowerCase();
+}
+
+/** Resolve the open PR identity and cap history from the authoritative fold. */
+export function activeReviewCap(state: SystemState, slice: SliceState | undefined) {
+  if (!slice || slice.archived || slice.recovered) return undefined;
+  const pr = slice.pr as { state?: string; review_repository?: string; url?: string } | undefined;
+  const prNumber = prSnapshotNumber(pr);
+  if (!prNumber || pr?.state !== "OPEN") return undefined;
+  const repository = reviewCapRepository(pr);
+  if (!repository) return undefined;
+  const key = reviewRoundKey(repository, prNumber);
+  const { peakChangeRequestRounds: peak } = getPrReviewRoundCounts(state.prReviewRounds, repository, prNumber);
+  return { repository, prNumber, key, peak, ...slice.reviewCaps?.[key] };
+}
+
+export function reviewCapTargetMatches(cap: ReturnType<typeof activeReviewCap>, target: ReviewCapPr): boolean {
+  return cap?.key === reviewRoundKey(target.repository, target.prNumber);
 }
 
 /** True when an observed PR snapshot carries a query error — the transient
@@ -1020,7 +1057,10 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       // (#211) starts fresh — the ladder must be able to walk its rungs from zero,
       // and the nuke re-dispatches clean.
       if (event.rung === 3) {
-        state.slices[event.sliceId] = { sliceId: event.sliceId, recovered: true };
+        const reviewCaps = ownSlice(state, event.sliceId)?.reviewCaps;
+        state.slices[event.sliceId] = {
+          sliceId: event.sliceId, recovered: true, ...(reviewCaps ? { reviewCaps } : {}),
+        };
       } else {
         const slice = sliceOf(state, event.sliceId);
         slice.recoveryRung = event.rung ?? 0;
@@ -1062,7 +1102,27 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       delete slice.stewardReport;
       break;
     }
+    case "slice.review-cap.acknowledged": {
+      const slice = state.slices[event.sliceId];
+      const cap = activeReviewCap(state, slice);
+      if (slice?.reviewCaps && cap && reviewCapTargetMatches(cap, event) && cap.escalationSeq === event.escalationSeq) {
+        slice.reviewCaps[cap.key] = { acknowledgedPeak: cap.peak };
+      }
+      break;
+    }
     case "slice.escalated": {
+      if (event.reason === REVIEW_ROUNDS_EXHAUSTED) {
+        const slice = state.slices[event.sliceId];
+        const cap = activeReviewCap(state, slice);
+        if (slice && event.reviewCapPr && cap && reviewCapTargetMatches(cap, event.reviewCapPr) &&
+            cap.escalationSeq === undefined && cap.peak > (cap.acknowledgedPeak ?? 0)) {
+          (slice.reviewCaps ??= {})[cap.key] = {
+            ...slice.reviewCaps?.[cap.key],
+            escalationSeq: event.seq,
+          };
+        }
+        break;
+      }
       const slice = sliceOf(state, event.sliceId);
       slice.stage = "escalated";
       // The failure describes THIS escalation; a new reason without one drops

@@ -6,7 +6,7 @@ import { looseSessionMatch, summarizeWorkers } from "../pure/session.js";
 import { DISPATCH_RECOVERY_BACKOFF_FIELD, dispatchableReady, isTerminalSlice } from "../pure/slice.js";
 import { steeringUnconfirmed, withUnconfirmedSteeringHold } from "../../../shared/steering.js";
 import { actionableLayer0Items, queueDepth } from "../pure/smithy-graph.js";
-import { prSnapshotErrored, prSnapshotNumber, type ObservedSession, type SliceState, type SystemState } from "../../../herald/events.js";
+import { activeReviewCap, prSnapshotErrored, prSnapshotNumber, type ObservedSession, type SliceState, type SystemState } from "../../../herald/events.js";
 
 /**
  * Stage 1: gather every external read into one {@link LoopState} snapshot. Since
@@ -303,6 +303,8 @@ export function rebuildWorkingState(sys: SystemState, meta: LoopMeta): any {
       slice.review_fix_pr = { ...s.threadFixBudget.pr };
       slice.review_fix_rounds = { ...s.threadFixBudget.counts };
     }
+    const reviewCap = activeReviewCap(sys, s);
+    if (reviewCap?.escalationSeq !== undefined) slice.review_cap_hold = reviewCap;
     if (s.handledFeedback?.inline) slice.review_fix_seen_comment_ids = [...s.handledFeedback.inline];
     if (s.handledFeedback?.conversation) slice.comment_fix_seen_comment_ids = [...s.handledFeedback.conversation];
     // Restore the dispatch context `mark()` sets so a worker that parked after a
@@ -458,6 +460,13 @@ export async function senseFromHerald(deps: FoldDeps, herald: HeraldInbox, prevR
       }
     }
     const entry: SliceExternalState = {};
+    const reviewCap = activeReviewCap(sys, s);
+    if (reviewCap) entry.reviewCap = reviewCap;
+    const workingSlice = Object.hasOwn(slices, sliceId) ? slices[sliceId] : undefined;
+    if (workingSlice) {
+      if (reviewCap?.escalationSeq !== undefined) workingSlice.review_cap_hold = reviewCap;
+      else delete workingSlice.review_cap_hold;
+    }
     // A steering verdict holds the pull request until Herald recorded that the
     // Steward applied the hold; from then on the label decides.
     if (s.pr !== undefined) entry.pr = steeringUnconfirmed(s) ? withUnconfirmedSteeringHold(s.pr) : s.pr;

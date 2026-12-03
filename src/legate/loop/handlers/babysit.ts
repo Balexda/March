@@ -9,7 +9,8 @@ import { approvalSatisfied, changesRequestedSatisfied, eligibleReviewer, resolve
 import { awaitingSuccessfulIntegration, mergeBlocker, mergeReadiness, taskTypeForSlice } from "../pure/slice.js";
 import { NEEDS_STEERING_LABEL, prNeedsSteering } from "../../../shared/steering.js";
 import { parseMs } from "../pure/self-heal.js";
-import type { EventBody, StewardReviewVerdict } from "../../../herald/events.js";
+import { emitLoopSpan } from "../../../observability/loop-spans.js";
+import { REVIEW_ROUNDS_EXHAUSTED, type activeReviewCap, type EventBody, type ReviewCapPr, type StewardReviewVerdict } from "../../../herald/events.js";
 import {
   clearBackoff,
   coolingDown,
@@ -178,6 +179,7 @@ export interface JudgementInput {
 
 /** Side-effect seams (Castra send + the legate-judgement emitter from events). */
 export interface BabysitDeps {
+  recordReviewCapHold?: (sliceId: string, target: ReviewCapPr) => Promise<void>;
   /** Send a prompt to a worker session; rejects on transport failure. */
   /**
    * Send a prompt to a steward. `traceKey` (the slice id) forwards as the Castra
@@ -207,6 +209,7 @@ export interface BabysitDeps {
 }
 
 export type BabysitDecision =
+  | { kind: "review-cap-hold"; sliceId: string; target: ReviewCapPr }
   | { kind: "login-block"; sliceId: string; sessionId: string; outputHash: string; requestKey: string; detail: string }
   | { kind: "login-resume-unverifiable"; sliceId: string; sessionId: string; requestKey: string; detail: string }
   | { kind: "login-resume-send"; sliceId: string; sessionId: string; key: string; message: string }
@@ -361,17 +364,40 @@ function postDispatchNudge(slice: any, workerStatus: string, ts: string, key: st
 
 // ---- assess ---------------------------------------------------------------
 
+export function reviewCapBlocks(cap: ReturnType<typeof activeReviewCap>, policy: MergePolicy | undefined, verb: string | undefined): boolean {
+  if (!cap) return false;
+  if (cap.escalationSeq !== undefined) return true;
+  const threshold = resolveMergeRequirements(policy, verb).maxChangeRequestRounds;
+  return threshold !== undefined && cap.peak >= threshold && cap.peak > (cap.acknowledgedPeak ?? 0);
+}
+
 export function assess(state: LoopState): BabysitDecision[] {
   const out: BabysitDecision[] = [];
   const workers = workerBySessionId(state.sessions, state.workerGroup);
 
   for (const [sliceId, slice] of Object.entries(state.slices) as [string, any][]) {
-    if (!slice || typeof slice !== "object" || awaitingSuccessfulIntegration(slice)) continue;
-    if (slice.resume_pending === "selected") continue;
-    const sessionId = String(slice.worker_session_id || "");
-    if (!sessionId) continue;
-    const worker = workers.get(sessionId);
+    if (!slice || typeof slice !== "object") continue;
     const ext = state.perSlice[sliceId] || {};
+    const cap = ext.reviewCap;
+    if (reviewCapBlocks(cap, state.mergePolicy, taskTypeForSlice(sliceId, slice))) {
+      if (cap && cap.escalationSeq === undefined) {
+        out.push({ kind: "review-cap-hold", sliceId, target: { repository: cap.repository, prNumber: cap.prNumber } });
+      }
+      continue;
+    }
+    if (cap && state.blockedReviewCapPrs?.has(cap.key)) continue;
+    if (awaitingSuccessfulIntegration(slice) || slice.resume_pending === "selected") continue;
+    const sessionId = String(slice.worker_session_id || "");
+    const worker = workers.get(sessionId);
+    if (!worker && ext.reviewCap?.acknowledgedPeak !== undefined &&
+        (slice.stage === "implementing" || String(slice.stage).startsWith("pr-")) && !slice.steward_stuck_at &&
+        !slice.steward_awaiting_input_at && !slice.login_blocked_at) {
+      const decisions: BabysitDecision[] = [];
+      evaluatePr(state, sliceId, { ...slice, pr: ext.pr }, sessionId, "idle", ext, decisions);
+      out.push(...decisions.filter((decision) => decision.kind === "pr-auto-merge" || decision.kind === "pr-snapshot"));
+      continue;
+    }
+    if (!sessionId) continue;
     if (!worker) {
       // A review verdict is a fact about the work, so the failed-review hold is
       // raised and released whether or not the Steward that reported it is
@@ -934,6 +960,7 @@ function evaluatePr(
           // auto-merge key never matches a stale one.
           String(pr.needs_steering ?? ""),
           verdicts ? hashText(JSON.stringify(verdicts)) : pr.coderabbit?.decision_at ?? "",
+          ...(ext.reviewCap?.acknowledgedPeak === undefined ? [] : [ext.reviewCap.acknowledgedPeak]),
         ].join("|"),
       );
       if (!alreadyDispatched(slice, key)) {
@@ -1081,6 +1108,24 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
     if (!slice) continue;
 
     switch (d.kind) {
+      case "review-cap-hold": {
+        let outcome = "recorded";
+        try {
+          if (!deps.recordReviewCapHold) throw new Error("Review cap escalation writer is unavailable.");
+          await deps.recordReviewCapHold(d.sliceId, d.target);
+        } catch (error) {
+          outcome = "failed";
+          res.failures.push({ action: "review-cap-hold", sliceId: d.sliceId, detail: String(error) });
+        }
+        emitLoopSpan({
+          name: "legate.babysit.review-cap",
+          traceKey: d.sliceId,
+          root: false,
+          error: outcome === "failed",
+          attributes: { "march.reason": REVIEW_ROUNDS_EXHAUSTED, "march.outcome": outcome },
+        });
+        break;
+      }
       case "login-block": {
         if (!slice.login_blocked_at) slice.login_blocked_at = ts;
         slice.login_blocked_session_id = d.sessionId;

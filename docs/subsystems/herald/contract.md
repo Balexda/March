@@ -376,13 +376,21 @@ This follows the [March vision](../../vision.md) and
 - A sync failure that is not a Tessera failure is logged, and the tick observes
   the local checkout.
 
+## PR review cap projection
+
+`POST /events` accepts `slice.escalated` with reason `review-rounds-exhausted` and `reviewCapPr: {repository, prNumber}`. It returns 409 if the target differs from the active open PR, a hold already exists, or the peak has already been acknowledged. A successful append creates the hold at the event's sequence.
+
+The operator event `slice.review-cap.acknowledged` carries `sliceId`, `repository`, `prNumber`, `escalationSeq`, and operator attribution. Herald checks the operator bearer when configured and checks the active PR and outstanding sequence in the same synchronous operation as the append. A stale or duplicate acknowledgment returns 409. The reducer records the peak at the acknowledgment's stream position. The break-glass append route directs acknowledgments through `POST /events` so they receive the same target validation.
+
+The `GET /state` projection includes per-slice `reviewCaps`, keyed by repository and PR number. Each entry holds `escalationSeq` while the hold is outstanding and `acknowledgedPeak` once an acknowledgment exists. Head changes use the same entry. A replacement PR uses its own entry. Stage changes and recovery preserve this history, including through snapshot replay. Legacy state without an entry starts without an acknowledgment.
+
 ## Operator attribution
 
 When `MARCH_LEGATE_OPERATOR_TOKEN` is set on Herald (the same value Legate
 uses), `POST /events` requires `Authorization: Bearer <token>` (constant-time
 compare, read per request) for the event types that ask Legate to act:
 `slice.merge.requested`, `slice.relaunch.requested`, `slice.requeue.requested`,
-`slice.recovery.requested`, `dispatch.paused`, `dispatch.resumed` and
+`slice.recovery.requested`, `slice.review-cap.acknowledged`, `dispatch.paused`, `dispatch.resumed` and
 `legate.tick.requested`. Without it they return 401. Merge-now skips the review
 and CI gates, so a caller that can reach Herald must not be able to bypass
 Legate's operator gate by writing the request directly. Every other event type
