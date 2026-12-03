@@ -751,13 +751,13 @@ export function reviewCapRepository(pr: { review_repository?: unknown; url?: unk
 }
 
 /**
- * PR keys whose review-cap hold is still outstanding on a slice that no longer
- * tracks the PR (a rung-3 tombstone keeps `reviewCaps` but drops the snapshot).
- * The PR stays blocked from automatic landing until the slice observes it again
- * and the operator acknowledges the hold.
+ * PR keys with an outstanding review-cap hold on this slice, whether or not the
+ * slice currently tracks that PR. A rung-3 tombstone drops the PR snapshot, and
+ * a fresh dispatch clears the tombstone before the PR is observed again; through
+ * both the held PR stays blocked from automatic landing until it is acknowledged.
  */
-export function orphanedReviewCapHolds(slice: SliceState | undefined): string[] {
-  if (!slice?.recovered || !slice.reviewCaps) return [];
+export function outstandingReviewCapHolds(slice: SliceState | undefined): string[] {
+  if (!slice?.reviewCaps || slice.archived) return [];
   return Object.entries(slice.reviewCaps)
     .filter(([, history]) => history.escalationSeq !== undefined)
     .map(([key]) => key);

@@ -1,6 +1,6 @@
-import { activeReviewCap, orphanedReviewCapHolds, REVIEW_ROUNDS_EXHAUSTED, type ReviewCapPr } from "../../herald/events.js";
+import { REVIEW_ROUNDS_EXHAUSTED, type ReviewCapPr } from "../../herald/events.js";
 import { HeraldClientError } from "../../herald/service/client.js";
-import { reviewCapBlocks } from "./handlers/babysit.js";
+import { blockedReviewCapKeys } from "./handlers/babysit.js";
 import type { AcknowledgeReviewCapInput } from "./http.js";
 /**
  * Legate runtime — the wiring layer of the containerized, profile-agnostic legate
@@ -1525,19 +1525,7 @@ async function tickBody() {
 
   // A dependency update or second profile can see the same PR. Apply all
   // profile holds before any profile can land it.
-  const blockedReviewCapPrs = new Set<string>();
-  for (const profile of profiles) {
-    const sys = projection.byProfile[profile.profile];
-    if (!sys) continue;
-    for (const [sliceId, slice] of Object.entries(sys.slices)) {
-      const cap = activeReviewCap(sys, slice);
-      if (cap && reviewCapBlocks(cap, profile.mergePolicy, taskTypeForSlice(sliceId, slice))) {
-        blockedReviewCapPrs.add(cap.key);
-      }
-      // A rung-3 tombstone drops the PR snapshot but not an outstanding hold.
-      for (const key of orphanedReviewCapHolds(slice)) blockedReviewCapPrs.add(key);
-    }
-  }
+  const blockedReviewCapPrs = blockedReviewCapKeys(projection.byProfile, profiles);
 
   const agentHealth = { agentDown: 0, healthy: 0 };
   for (const rec of profiles) {

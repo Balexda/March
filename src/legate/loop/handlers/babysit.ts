@@ -10,7 +10,10 @@ import { awaitingSuccessfulIntegration, mergeBlocker, mergeReadiness, taskTypeFo
 import { NEEDS_STEERING_LABEL, prNeedsSteering } from "../../../shared/steering.js";
 import { parseMs } from "../pure/self-heal.js";
 import { emitLoopSpan } from "../../../observability/loop-spans.js";
-import { REVIEW_ROUNDS_EXHAUSTED, type activeReviewCap, type EventBody, type ReviewCapPr, type StewardReviewVerdict } from "../../../herald/events.js";
+import {
+  activeReviewCap, outstandingReviewCapHolds, REVIEW_ROUNDS_EXHAUSTED,
+  type EventBody, type ReviewCapPr, type StewardReviewVerdict, type SystemState,
+} from "../../../herald/events.js";
 import {
   clearBackoff,
   coolingDown,
@@ -369,6 +372,29 @@ export function reviewCapBlocks(cap: ReturnType<typeof activeReviewCap>, policy:
   if (cap.escalationSeq !== undefined) return true;
   const threshold = resolveMergeRequirements(policy, verb).maxChangeRequestRounds;
   return threshold !== undefined && cap.peak >= threshold && cap.peak > (cap.acknowledgedPeak ?? 0);
+}
+
+/**
+ * Every PR key that no profile may land automatically this tick: an active cap
+ * that blocks under its profile's policy, or an outstanding hold on any slice
+ * (including one that no longer tracks the PR). A dependency update or a second
+ * profile can see the same PR, so the set spans all profiles.
+ */
+export function blockedReviewCapKeys(
+  byProfile: Record<string, SystemState | undefined>,
+  profiles: readonly { profile: string; mergePolicy?: MergePolicy }[],
+): Set<string> {
+  const blocked = new Set<string>();
+  for (const { profile, mergePolicy } of profiles) {
+    const sys = byProfile[profile];
+    if (!sys) continue;
+    for (const [sliceId, slice] of Object.entries(sys.slices)) {
+      const cap = activeReviewCap(sys, slice);
+      if (cap && reviewCapBlocks(cap, mergePolicy, taskTypeForSlice(sliceId, slice))) blocked.add(cap.key);
+      for (const key of outstandingReviewCapHolds(slice)) blocked.add(key);
+    }
+  }
+  return blocked;
 }
 
 export function assess(state: LoopState): BabysitDecision[] {
