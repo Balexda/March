@@ -57,7 +57,7 @@ As an operator, I want a PR at its cap to wait for my decision so that a late ap
 | ID | Title | Depends On | Artifact |
 |----|-------|------------|----------|
 | US1 | Configure a PR Round Cap Per Verb | — | specs/2026-12-02-023-opt-in-pr-change-request-round-cap/01-configure-a-pr-round-cap-per-verb.tasks.md |
-| US2 | Hold an Exhausted PR for Operator Review | US1 | — |
+| US2 | Hold an Exhausted PR for Operator Review | US1 | specs/2026-12-02-023-opt-in-pr-change-request-round-cap/02-hold-an-exhausted-pr-for-operator-review.tasks.md |
 
 ## Requirements
 <!-- audience: builder+ai-input; mode: reference; length: short; diagram: optional -->
