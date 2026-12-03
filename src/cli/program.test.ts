@@ -208,10 +208,22 @@ describe("march CLI", () => {
       }
       await runPolicy("set", "--task-type", "forge", clearCap);
       expect(store.get("repo")?.mergePolicy).toEqual(uncapped);
+      // A new custom row created for a cap pins the fail-closed values the verb already had.
+      const failClosed = { approval: true, changesRequested: true, botApproval: false };
       await runPolicy("set", "--task-type", "solo", setCap, "2");
-      expect(store.get("repo")?.mergePolicy?.byTaskType?.solo).toEqual({ maxChangeRequestRounds: 2 });
+      expect(store.get("repo")?.mergePolicy?.byTaskType?.solo).toEqual({ ...failClosed, maxChangeRequestRounds: 2 });
+      // The row enrolls the verb, so a later reviewer edit takes effect.
+      await runPolicy("set", "--task-type", "solo", "--review-request", "copilot");
+      expect(JSON.parse((await runPolicy("show", "--json")).stdout).solo.reviewers).toEqual([{ id: "copilot" }]);
       await runPolicy("set", "--task-type", "solo", clearCap);
-      expect(store.get("repo")?.mergePolicy).toEqual(uncapped);
+      expect(store.get("repo")?.mergePolicy?.byTaskType?.solo).toEqual(failClosed);
+      // A cap added to an existing row keeps the row as it was.
+      await runPolicy("set", "--task-type", "open", "--review-request", "copilot");
+      await runPolicy("set", "--task-type", "open", setCap, "2");
+      expect(store.get("repo")?.mergePolicy?.byTaskType?.open).toEqual({ maxChangeRequestRounds: 2 });
+      expect(JSON.parse((await runPolicy("show", "--json")).stdout).open.reviewers).toEqual([{ id: "copilot" }]);
+      await runPolicy("set", "--task-type", "open", clearCap);
+      expect(store.get("repo")?.mergePolicy?.byTaskType?.open).toEqual({});
       const clearedTable = (await runPolicy("show")).stdout;
       expect(clearedTable.split("\n").find((line) => line.includes("'forge'"))).toMatch(/│\s+'—'\s+│/);
       const cleared = JSON.parse((await runPolicy("show", "--json")).stdout);

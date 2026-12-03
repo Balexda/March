@@ -313,7 +313,11 @@ Use `march profile merge-policy set <profile> --task-type <verb>
 --max-change-request-rounds <count>` to set a cap, or use
 `--clear-max-change-request-rounds` with `--task-type <verb>` to remove it.
 These edits preserve other settings and reject combinations with each other,
-`--json`, or `--clear`. Both policy views show the effective cap for each verb.
+`--json`, or `--clear`. Both policy views show the effective cap for each verb. A row
+enrolls a custom verb in the profile `defaults` and its reviewer requests, so
+when a cap creates a custom verb's first row, the command also writes the
+fail-closed `approval`, `changesRequested` and `botApproval` values the verb
+already had. Setting the cap then relaxes nothing.
 
 ## Invariants
 

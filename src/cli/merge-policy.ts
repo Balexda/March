@@ -1,5 +1,6 @@
 import {
   BOT_LOGIN_PATTERN,
+  DEFAULT_MERGE_REQUIREMENTS,
   KNOWN_TASK_TYPES,
   normalizeBotLogin,
   resolveMergeRequirements,
@@ -25,6 +26,15 @@ export function editVerbPolicy(
   const existing = Object.hasOwn(policy.byTaskType ?? {}, verb) ? policy.byTaskType?.[verb] : undefined;
   const row = { ...existing, ...override };
   if (edits.clearMaxChangeRequestRounds) delete row.maxChangeRequestRounds;
+  // Any row enrolls a custom verb in the profile defaults. A row created only
+  // to hold a cap pins the fail-closed values the verb already had, so setting
+  // the cap relaxes nothing.
+  const capOnly = Object.keys(row).length === 1 && row.maxChangeRequestRounds !== undefined;
+  if (!existing && capOnly && !KNOWN_TASK_TYPES.some((known) => known === verb) &&
+      !edits.botApprover && !edits.noBotApprover && !edits.reviewRequest && !edits.noReviewRequest) {
+    const { approval, changesRequested, botApproval } = DEFAULT_MERGE_REQUIREMENTS;
+    Object.assign(row, { approval, changesRequested, botApproval, ...override });
+  }
   let reviewRequests = policy.reviewRequests;
 
   if (edits.botApprover || edits.noBotApprover) {
@@ -73,14 +83,6 @@ export function editVerbPolicy(
     reviewRequests = { byTaskType: { ...requests, [verb]: { reviewers } } };
   }
 
-  // Clearing the cap from a cap-only row removes the row, so the verb returns
-  // to exactly the state it had before the cap was set.
-  if (edits.clearMaxChangeRequestRounds && existing?.maxChangeRequestRounds !== undefined &&
-      Object.keys(existing).length === 1 && Object.keys(row).length === 0 &&
-      reviewRequests === policy.reviewRequests) {
-    const { [verb]: _cleared, ...byTaskType } = policy.byTaskType ?? {};
-    return { ...policy, byTaskType, reviewRequests };
-  }
   return { ...policy, byTaskType: { ...policy.byTaskType, [verb]: row }, reviewRequests };
 }
 

@@ -106,11 +106,7 @@ export function resolveMergePolicyRow(policy: MergePolicy | undefined, taskType:
   const verb = taskType ?? "";
   const builtin = verbEntry(BUILTIN_ROWS, verb);
   const override = taskType ? verbEntry(policy?.byTaskType, verb) : undefined;
-  // A row holding only a round cap does not enroll a custom verb in profile
-  // defaults or reviewer requests: setting a cap changes nothing else.
-  const capOnly = !!override && Object.keys(override).length === 1 && override.maxChangeRequestRounds !== undefined;
-  const enrolled = !!override && !capOnly;
-  const defaults = !builtin && enrolled ? policy?.defaults : undefined;
+  const defaults = !builtin && override ? policy?.defaults : undefined;
   const base = builtin ?? DEFAULT_MERGE_REQUIREMENTS;
   const source = builtin ? "built-in" : "fail-closed";
   const profile = { ...defaults, ...override };
@@ -118,7 +114,7 @@ export function resolveMergePolicyRow(policy: MergePolicy | undefined, taskType:
   const configuredApprovers = effective.botApprovers?.map(normalizeBotLogin);
   const allowlist = configuredApprovers?.length ? configuredApprovers : BUILTIN_BOT_APPROVERS;
   const botApprovers = effective.botApproval ? allowlist : [];
-  const requests = builtin || enrolled ? verbEntry(policy?.reviewRequests?.byTaskType, verb) : undefined;
+  const requests = builtin || override ? verbEntry(policy?.reviewRequests?.byTaskType, verb) : undefined;
   return {
     requirements: {
       ...effective,
