@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import { sqliteAvailable } from "../service/sqlite.js";
+import { resolveMergeRequirements } from "./merge-policy.js";
 import { registerProfileRoutes, validateRegisterProfile } from "./routes.js";
 import { ProfileStore } from "./store.js";
 
@@ -120,14 +121,14 @@ describe.skipIf(!sqliteAvailable)("profile routes", () => {
       store.close();
     };
     const policy = {
-      byTaskType: { forge: { botApprovers: ["CodeRabbitAI[BOT]"] } },
+      byTaskType: { forge: { botApprovers: ["CodeRabbitAI[BOT]"], maxChangeRequestRounds: 3 } },
       reviewRequests: { byTaskType: { forge: { reviewers: [{ id: "coderabbit" }] } } },
       dependencyUpdates: { autoMerge: true },
       codeRabbit: { rereview: true, initialReview: true },
     };
     const normalized = {
       ...policy,
-      byTaskType: { forge: { botApprovers: ["coderabbitai"] } },
+      byTaskType: { forge: { botApprovers: ["coderabbitai"], maxChangeRequestRounds: 3 } },
       reviewRequests: { byTaskType: { forge: { reviewers: [{ id: "coderabbit", mode: "comment-trigger" }] } } },
     };
     const ok = await app.inject({ method: "POST", url: "/profiles", payload: body({ mergePolicy: policy }) });
@@ -136,6 +137,10 @@ describe.skipIf(!sqliteAvailable)("profile routes", () => {
 
     const fetched = await app.inject({ method: "GET", url: "/profiles/march" });
     expect(fetched.json().mergePolicy).toEqual(normalized);
+    const saved = store.get("march")?.mergePolicy;
+    expect(resolveMergeRequirements(saved, "forge").maxChangeRequestRounds).toBe(3);
+    expect(resolveMergeRequirements(saved, "cut")).not.toHaveProperty("maxChangeRequestRounds");
+    expect(resolveMergeRequirements(undefined, "forge")).not.toHaveProperty("maxChangeRequestRounds");
 
     const bad = await app.inject({
       method: "POST",
@@ -143,7 +148,17 @@ describe.skipIf(!sqliteAvailable)("profile routes", () => {
       payload: body({ mergePolicy: { byTaskType: { cut: { checks: false } } } }),
     });
     expect(bad.statusCode).toBe(400);
-    expect(store.get("march")?.mergePolicy).toEqual(normalized);
+    for (const mergePolicy of [
+      ...[0, -1, 1.5, "3", "three", null, true].map((maxChangeRequestRounds) => ({
+        byTaskType: { forge: { maxChangeRequestRounds } },
+      })),
+      { defaults: { maxChangeRequestRounds: 3 } },
+    ]) {
+      const rejected = await app.inject({ method: "POST", url: "/profiles", payload: body({ mergePolicy }) });
+      expect(rejected.statusCode).toBe(400);
+      expect(rejected.json()).toEqual({ error: expect.stringContaining("maxChangeRequestRounds") });
+      expect(store.get("march")?.mergePolicy).toEqual(normalized);
+    }
   });
 
   it("DELETE /profiles/:p soft-removes; ?all=1 still surfaces it", async () => {

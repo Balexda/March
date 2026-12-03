@@ -1790,6 +1790,8 @@ mergePolicyCmd
   .option("--task-type <verb>", "Apply the override to one smithy verb (e.g. cut); defaults apply only to profile-added verbs")
   .option("--no-approval", "Allow merge without an approving review")
   .option("--no-changes-requested", "Allow outstanding changes-requested reviews for this verb (use --task-type)")
+  .option("--max-change-request-rounds <count>", "Set a positive PR change-request round cap (use --task-type)")
+  .option("--clear-max-change-request-rounds", "Clear the PR change-request round cap (use --task-type)")
   .option("--bot-approval", "Accept approval from a trusted bot with an eligible review on the PR head")
   .option("--no-bot-approval", "Require human approval when approval is enabled")
   .addOption(collectPolicyOption("--bot-approver <login>", "Add a trusted bot login (repeatable)"))
@@ -1810,6 +1812,7 @@ mergePolicyCmd
     operator?: string;
     reason?: string;
     taskType?: string;
+    maxChangeRequestRounds?: string;
     approval: boolean;
     changesRequested: boolean;
     botApproval?: boolean;
@@ -1837,6 +1840,14 @@ mergePolicyCmd
       if (hasVerbEdits && (!taskType || opts.clear || opts.json !== undefined)) {
         throw new Error("Bot approver and reviewer edits require --task-type and cannot be combined with --json or --clear.");
       }
+      const cap = opts.maxChangeRequestRounds;
+      const hasCapEdit = cap !== undefined || opts.clearMaxChangeRequestRounds;
+      if (cap !== undefined && opts.clearMaxChangeRequestRounds) {
+        throw new Error("--max-change-request-rounds cannot be combined with --clear-max-change-request-rounds.");
+      }
+      if (hasCapEdit && (!taskType || opts.clear || opts.json !== undefined)) {
+        throw new Error("Round cap edits require --task-type and cannot be combined with --json or --clear.");
+      }
       if (opts.changesRequested === false && !taskType && !opts.clear && opts.json === undefined) {
         throw new Error("--no-changes-requested requires --task-type.");
       }
@@ -1863,19 +1874,20 @@ mergePolicyCmd
         // Build the override from the convenience flags. A negatable option is
         // only "set" when its value is false (the relax case).
         const override: { -readonly [K in keyof MergeRequirements]?: MergeRequirements[K] } = {};
+        if (cap !== undefined) override.maxChangeRequestRounds = /^[0-9]+$/.test(cap) ? Number(cap) : NaN;
         if (opts.approval === false) override.approval = false;
         if (opts.changesRequested === false) override.changesRequested = false;
         // Tri-state: undefined when neither --bot-approval nor --no-bot-approval
         // was passed, so an unrelated `set` leaves the stored value alone.
         if (opts.botApproval !== undefined) override.botApproval = opts.botApproval;
         if (
-          !hasVerbEdits && Object.keys(override).length === 0 &&
+          !hasVerbEdits && !hasCapEdit && Object.keys(override).length === 0 &&
           opts.dependabotAutoMerge === undefined &&
           opts.coderabbitRereview === undefined &&
           opts.coderabbitInitialReview === undefined
         ) {
           process.stderr.write(
-            "Nothing to set — pass --no-approval, --no-changes-requested, --bot-approval, --bot-approver, --review-request, --dependabot-auto-merge, --coderabbit-rereview, --coderabbit-initial-review, --json, or --clear.\n",
+            "Nothing to set — pass --no-approval, --no-changes-requested, --bot-approval, --bot-approver, --review-request, --max-change-request-rounds, --clear-max-change-request-rounds, --dependabot-auto-merge, --coderabbit-rereview, --coderabbit-initial-review, --json, or --clear.\n",
           );
           process.exitCode = ERROR;
           return;
@@ -1890,7 +1902,9 @@ mergePolicyCmd
         if (opts.coderabbitInitialReview !== undefined) {
           merged.codeRabbit = { ...(merged.codeRabbit ?? {}), initialReview: opts.coderabbitInitialReview };
         }
-        if (taskType && (hasVerbEdits || Object.keys(override).length > 0)) {
+        const clearsStoredCap = taskType && opts.clearMaxChangeRequestRounds &&
+          Object.hasOwn(merged.byTaskType ?? {}, taskType);
+        if (taskType && (hasVerbEdits || clearsStoredCap || Object.keys(override).length > 0)) {
           merged = editVerbPolicy(merged, taskType, override, opts);
         } else if (Object.keys(override).length > 0) {
           merged.defaults = { ...merged.defaults, ...override };

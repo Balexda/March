@@ -6,6 +6,7 @@ export interface MergeRequirements {
   readonly changesRequested: boolean;
   readonly botApproval: boolean;
   readonly botApprovers?: readonly string[];
+  readonly maxChangeRequestRounds?: number;
 }
 
 export interface ResolvedMergeRequirements extends MergeRequirements {
@@ -17,7 +18,7 @@ export type ReviewerConfig =
   | { readonly id: "copilot" };
 
 export interface MergePolicy {
-  readonly defaults?: Partial<MergeRequirements>;
+  readonly defaults?: Partial<Omit<MergeRequirements, "maxChangeRequestRounds">>;
   readonly byTaskType?: Readonly<Record<string, Partial<MergeRequirements>>>;
   readonly reviewRequests?: {
     readonly byTaskType: Readonly<Record<string, { readonly reviewers: readonly ReviewerConfig[] }>>;
@@ -99,7 +100,8 @@ type PolicySource = "built-in" | "profile" | "fail-closed";
 export function resolveMergePolicyRow(policy: MergePolicy | undefined, taskType: string | undefined): {
   requirements: ResolvedMergeRequirements;
   reviewers: readonly ReviewerConfig[];
-  provenance: Record<keyof MergeRequirements | "reviewers", PolicySource>;
+  provenance: Record<Exclude<keyof MergeRequirements, "maxChangeRequestRounds"> | "reviewers", PolicySource> &
+    { maxChangeRequestRounds?: "profile" };
 } {
   const verb = taskType ?? "";
   const builtin = verbEntry(BUILTIN_ROWS, verb);
@@ -131,6 +133,7 @@ export function resolveMergePolicyRow(policy: MergePolicy | undefined, taskType:
         ? profile.botApprovers?.length ? "profile" : "built-in"
         : profile.botApproval === false ? "profile" : source,
       reviewers: requests ? "profile" : source,
+      ...(override?.maxChangeRequestRounds !== undefined ? { maxChangeRequestRounds: "profile" } : {}),
     },
   };
 }
@@ -199,12 +202,21 @@ function validVerb(verb: string): boolean {
 function validateRequirements(
   value: unknown,
   where: string,
+  perVerb = false,
 ): { ok: true; requirements: Partial<MergeRequirements> } | { ok: false; error: string } {
   if (!isPlainObject(value)) {
     return { ok: false, error: `${where} must be an object.` };
   }
   const requirements: { -readonly [K in keyof MergeRequirements]?: MergeRequirements[K] } = {};
   for (const [key, raw] of Object.entries(value)) {
+    if (key === "maxChangeRequestRounds") {
+      if (!perVerb) return { ok: false, error: `${where} cannot set maxChangeRequestRounds; configure it per verb.` };
+      if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+        return { ok: false, error: `${where}.maxChangeRequestRounds must be a positive integer.` };
+      }
+      requirements.maxChangeRequestRounds = raw;
+      continue;
+    }
     if (key === "botApprovers") {
       if (!Array.isArray(raw) || raw.length < 1 || raw.length > 10 ||
           !Array.from(raw).every((login) => typeof login === "string" && BOT_LOGIN_PATTERN.test(login))) {
@@ -266,7 +278,7 @@ function validateReviewRequests(
 
 /**
  * Validate an untrusted value as a {@link MergePolicy}. Rejects unknown keys,
- * non-boolean requirement values, and non-object shapes. Returns a normalized
+ * invalid requirement values, and non-object shapes. Returns a normalized
  * policy (only known fields) on success.
  */
 export function validateMergePolicy(
@@ -343,7 +355,7 @@ export function validateMergePolicy(
       if (!validVerb(taskType)) {
         return { ok: false, error: `merge policy byTaskType has invalid or reserved key "${taskType}".` };
       }
-      const result = validateRequirements(requirements, `merge policy byTaskType.${taskType}`);
+      const result = validateRequirements(requirements, `merge policy byTaskType.${taskType}`, true);
       if (!result.ok) return result;
       byTaskType[taskType] = result.requirements;
     }

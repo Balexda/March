@@ -168,18 +168,50 @@ describe("march CLI", () => {
       await runPolicy("set", "--task-type", " Forge ", "--bot-approver", "Other[bot]", "--bot-approver", "Extras",
         "--review-request", "coderabbit:auto", "--review-request", "copilot");
       await runPolicy("set", "--task-type", "custom", "--no-approval");
+      const uncapped = store.get("repo")?.mergePolicy;
+      const setCap = "--max-change-request-rounds";
+      const clearCap = "--clear-max-change-request-rounds";
+      await runPolicy("set", "--task-type", " Forge ", setCap, "3");
       const table = await runPolicy("show");
       expect(table.stdout).toContain("coderabbit:auto, copilot");
       expect(table.stdout).toContain("custom");
+      expect(table.stdout).toContain("maxChangeRequestRounds");
+      expect(table.stdout.split("\n").find((line) => line.includes("'forge'"))).toMatch(/│\s+3\s+│/);
       const { stdout } = await runPolicy("show", "--json");
       const rows = JSON.parse(stdout);
       expect(rows.forge).toMatchObject({
-        requirements: { approval: true, botApprovers: ["other", "extras"] },
+        requirements: { approval: true, botApprovers: ["other", "extras"], maxChangeRequestRounds: 3 },
         reviewers: [{ id: "coderabbit", mode: "auto" }, { id: "copilot" }],
         provenance: { approval: "built-in", botApprovers: "profile", reviewers: "profile" },
       });
       expect(rows.custom).toMatchObject({ requirements: { approval: false }, provenance: { approval: "profile" } });
       expect(Object.keys(rows)).toHaveLength(9);
+      expect(rows.custom.requirements).not.toHaveProperty("maxChangeRequestRounds");
+
+      const capped = store.get("repo")?.mergePolicy;
+      for (const [flags, diagnostic] of [
+        [[setCap, "3"], "require --task-type"],
+        [[clearCap], "require --task-type"],
+        ...["0", "-1", "1.5", "bad"].map((value): [string[], string] => [[setCap, value], "positive integer"]),
+        [[setCap, "3", clearCap], "cannot be combined"],
+        [[setCap, "3", "--json", "{}"], "cannot be combined"],
+        [[setCap, "3", "--clear"], "cannot be combined"],
+        [[clearCap, "--json", "{}"], "cannot be combined"],
+        [[clearCap, "--clear"], "cannot be combined"],
+        [["--json", '{"byTaskType":{"forge":{"maxChangeRequestRounds":"3"}}}'], "positive integer"],
+        [["--json", '{"defaults":{"maxChangeRequestRounds":3}}'], "configure it per verb"],
+      ] satisfies [string[], string][]) {
+        const taskType = diagnostic === "require --task-type" ? [] : ["--task-type", "forge"];
+        await expect(runPolicy("set", ...taskType, ...flags))
+          .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining(diagnostic) });
+        expect(store.get("repo")?.mergePolicy).toEqual(capped);
+      }
+      await runPolicy("set", "--task-type", "forge", clearCap);
+      expect(store.get("repo")?.mergePolicy).toEqual(uncapped);
+      const clearedTable = (await runPolicy("show")).stdout;
+      expect(clearedTable.split("\n").find((line) => line.includes("'forge'"))).toMatch(/│\s+'—'\s+│/);
+      const cleared = JSON.parse((await runPolicy("show", "--json")).stdout);
+      expect(cleared.forge.requirements).not.toHaveProperty("maxChangeRequestRounds");
 
       await expect(runPolicy("set", "--task-type", "forge", "--bot-approver", "MARCH-BOT[bot]"))
         .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("own bot login") });
@@ -195,11 +227,16 @@ describe("march CLI", () => {
         reviewers: [],
       });
       expect(store.get("repo")?.mergePolicy).toMatchObject(legacy);
+      const replacement = { byTaskType: { cut: { maxChangeRequestRounds: 2 } } };
+      await runPolicy("set", "--json", JSON.stringify(replacement));
+      expect(store.get("repo")?.mergePolicy).toEqual(replacement);
+      await runPolicy("set", "--clear");
+      expect(store.get("repo")?.mergePolicy).toEqual({});
     } finally {
       await app.close();
       store.close();
     }
-  }, 15000);
+  }, 30000);
 
   it("prints a JSON error on stdout when merge-policy show --json cannot reach Herald", async () => {
     const result = await execFileAsync(process.execPath, [CLI_PATH, "profile", "merge-policy", "show", "repo", "--json"], {

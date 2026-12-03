@@ -13,6 +13,7 @@ export interface VerbPolicyEdits {
   noBotApprover?: string[];
   reviewRequest?: string[];
   noReviewRequest?: string[];
+  clearMaxChangeRequestRounds?: boolean;
 }
 
 export function editVerbPolicy(
@@ -23,6 +24,7 @@ export function editVerbPolicy(
 ): MergePolicy {
   const existing = Object.hasOwn(policy.byTaskType ?? {}, verb) ? policy.byTaskType?.[verb] : undefined;
   const row = { ...existing, ...override };
+  if (edits.clearMaxChangeRequestRounds) delete row.maxChangeRequestRounds;
   let reviewRequests = policy.reviewRequests;
 
   if (edits.botApprover || edits.noBotApprover) {
@@ -87,6 +89,7 @@ export function showMergePolicy(policy: MergePolicy | undefined, json: boolean):
     changesRequested: `${requirements.changesRequested} (${provenance.changesRequested})`,
     botApproval: `${requirements.botApproval} (${provenance.botApproval})`,
     botApprovers: `${requirements.botApprovers.join(", ") || "—"} (${provenance.botApprovers})`,
+    maxChangeRequestRounds: requirements.maxChangeRequestRounds ?? "—",
     reviewers: `${reviewers.map((r) => r.id === "coderabbit" ? `${r.id}:${r.mode}` : r.id).join(", ") || "—"} (${provenance.reviewers})`,
-  })), ["verb", "approval", "changesRequested", "botApproval", "botApprovers", "reviewers"]);
+  })), ["verb", "approval", "changesRequested", "botApproval", "botApprovers", "maxChangeRequestRounds", "reviewers"]);
 }
