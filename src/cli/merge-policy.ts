@@ -73,6 +73,14 @@ export function editVerbPolicy(
     reviewRequests = { byTaskType: { ...requests, [verb]: { reviewers } } };
   }
 
+  // Clearing the cap from a cap-only row removes the row, so the verb returns
+  // to exactly the state it had before the cap was set.
+  if (edits.clearMaxChangeRequestRounds && existing?.maxChangeRequestRounds !== undefined &&
+      Object.keys(existing).length === 1 && Object.keys(row).length === 0 &&
+      reviewRequests === policy.reviewRequests) {
+    const { [verb]: _cleared, ...byTaskType } = policy.byTaskType ?? {};
+    return { ...policy, byTaskType, reviewRequests };
+  }
   return { ...policy, byTaskType: { ...policy.byTaskType, [verb]: row }, reviewRequests };
 }
 

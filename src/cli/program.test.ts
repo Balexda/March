@@ -208,6 +208,10 @@ describe("march CLI", () => {
       }
       await runPolicy("set", "--task-type", "forge", clearCap);
       expect(store.get("repo")?.mergePolicy).toEqual(uncapped);
+      await runPolicy("set", "--task-type", "solo", setCap, "2");
+      expect(store.get("repo")?.mergePolicy?.byTaskType?.solo).toEqual({ maxChangeRequestRounds: 2 });
+      await runPolicy("set", "--task-type", "solo", clearCap);
+      expect(store.get("repo")?.mergePolicy).toEqual(uncapped);
       const clearedTable = (await runPolicy("show")).stdout;
       expect(clearedTable.split("\n").find((line) => line.includes("'forge'"))).toMatch(/│\s+'—'\s+│/);
       const cleared = JSON.parse((await runPolicy("show", "--json")).stdout);

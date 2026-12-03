@@ -46,6 +46,19 @@ describe("resolveMergeRequirements", () => {
     expect(resolveMergeRequirements(policy, "forge")).toEqual(required);
   });
 
+  it("keeps a cap-only custom row out of profile defaults and reviewer requests", () => {
+    const reviewRequests = { byTaskType: { custom: { reviewers: [{ id: "copilot" as const }] } } };
+    const capOnly: MergePolicy = { defaults, byTaskType: { custom: { maxChangeRequestRounds: 2 } }, reviewRequests };
+    expect(resolveMergeRequirements(capOnly, "custom")).toEqual({ ...required, maxChangeRequestRounds: 2 });
+    expect(resolveReviewRequests(capOnly, "custom")).toEqual([]);
+    const withOverride: MergePolicy = {
+      defaults, byTaskType: { custom: { approval: true, maxChangeRequestRounds: 2 } }, reviewRequests,
+    };
+    expect(resolveMergeRequirements(withOverride, "custom"))
+      .toEqual({ ...required, botApproval: true, botApprovers: ["coderabbitai"], maxChangeRequestRounds: 2 });
+    expect(resolveReviewRequests(withOverride, "custom")).toEqual([{ id: "copilot" }]);
+  });
+
   it("requests reviewers only for the opted-in verb and defaults CodeRabbit's mode", () => {
     const policy: MergePolicy = {
       reviewRequests: { byTaskType: { forge: { reviewers: [{ id: "coderabbit" }, { id: "copilot" }] } } },
