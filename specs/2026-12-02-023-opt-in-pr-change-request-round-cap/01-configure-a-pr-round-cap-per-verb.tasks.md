@@ -16,7 +16,7 @@
 
 ### Tasks
 
-- [ ] **Validate and resolve the per-verb cap**
+- [x] **Validate and resolve the per-verb cap**
 
   Extend the shared Herald merge-policy model, validation and resolution in `src/herald/profiles/merge-policy.ts`. Preserve the existing profile write path in `src/herald/profiles/routes.ts` and cover AS 1.1 and AS 1.3.
 
@@ -24,7 +24,7 @@
   - A valid positive integer persists through `POST /profiles` and profile readback. The effective value resolves only for its normalized verb. Legacy policies and built-in rows start with the cap unset.
   - Direct profile writes reject non-positive, fractional and nonnumeric values, including numeric strings, and reject caps in profile-wide defaults. Each invalid write uses the existing invalid-policy response and preserves the saved policy.
 
-- [ ] **Expose cap edits and effective values in the CLI**
+- [x] **Expose cap edits and effective values in the CLI**
 
   Extend the existing commands in `src/cli/program.ts` and the edit and display helpers in `src/cli/merge-policy.ts`. Exercise the CLI-to-Herald round trip for AS 1.1–1.3 and document the field, validation and CLI syntax in `docs/subsystems/herald/contract.md` per FR-006.
 

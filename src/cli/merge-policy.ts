@@ -1,5 +1,6 @@
 import {
   BOT_LOGIN_PATTERN,
+  DEFAULT_MERGE_REQUIREMENTS,
   KNOWN_TASK_TYPES,
   normalizeBotLogin,
   resolveMergeRequirements,
@@ -13,6 +14,7 @@ export interface VerbPolicyEdits {
   noBotApprover?: string[];
   reviewRequest?: string[];
   noReviewRequest?: string[];
+  clearMaxChangeRequestRounds?: boolean;
 }
 
 export function editVerbPolicy(
@@ -23,6 +25,16 @@ export function editVerbPolicy(
 ): MergePolicy {
   const existing = Object.hasOwn(policy.byTaskType ?? {}, verb) ? policy.byTaskType?.[verb] : undefined;
   const row = { ...existing, ...override };
+  if (edits.clearMaxChangeRequestRounds) delete row.maxChangeRequestRounds;
+  // Any row enrolls a custom verb in the profile defaults. A row created only
+  // to hold a cap pins the fail-closed values the verb already had, so setting
+  // the cap relaxes nothing.
+  const capOnly = Object.keys(row).length === 1 && row.maxChangeRequestRounds !== undefined;
+  if (!existing && capOnly && !KNOWN_TASK_TYPES.some((known) => known === verb) &&
+      !edits.botApprover && !edits.noBotApprover && !edits.reviewRequest && !edits.noReviewRequest) {
+    const { approval, changesRequested, botApproval } = DEFAULT_MERGE_REQUIREMENTS;
+    Object.assign(row, { approval, changesRequested, botApproval, ...override });
+  }
   let reviewRequests = policy.reviewRequests;
 
   if (edits.botApprover || edits.noBotApprover) {
@@ -87,6 +99,7 @@ export function showMergePolicy(policy: MergePolicy | undefined, json: boolean):
     changesRequested: `${requirements.changesRequested} (${provenance.changesRequested})`,
     botApproval: `${requirements.botApproval} (${provenance.botApproval})`,
     botApprovers: `${requirements.botApprovers.join(", ") || "—"} (${provenance.botApprovers})`,
+    maxChangeRequestRounds: requirements.maxChangeRequestRounds ?? "—",
     reviewers: `${reviewers.map((r) => r.id === "coderabbit" ? `${r.id}:${r.mode}` : r.id).join(", ") || "—"} (${provenance.reviewers})`,
-  })), ["verb", "approval", "changesRequested", "botApproval", "botApprovers", "reviewers"]);
+  })), ["verb", "approval", "changesRequested", "botApproval", "botApprovers", "maxChangeRequestRounds", "reviewers"]);
 }

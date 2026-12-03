@@ -46,6 +46,14 @@ describe("resolveMergeRequirements", () => {
     expect(resolveMergeRequirements(policy, "forge")).toEqual(required);
   });
 
+  it("treats a custom row holding only a cap like any other row", () => {
+    const reviewRequests = { byTaskType: { custom: { reviewers: [{ id: "copilot" as const }] } } };
+    const capOnly: MergePolicy = { defaults, byTaskType: { custom: { maxChangeRequestRounds: 2 } }, reviewRequests };
+    expect(resolveMergeRequirements(capOnly, "custom"))
+      .toEqual({ ...required, approval: false, botApproval: true, botApprovers: ["coderabbitai"], maxChangeRequestRounds: 2 });
+    expect(resolveReviewRequests(capOnly, "custom")).toEqual([{ id: "copilot" }]);
+  });
+
   it("requests reviewers only for the opted-in verb and defaults CodeRabbit's mode", () => {
     const policy: MergePolicy = {
       reviewRequests: { byTaskType: { forge: { reviewers: [{ id: "coderabbit" }, { id: "copilot" }] } } },

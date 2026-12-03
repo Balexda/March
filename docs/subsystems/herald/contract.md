@@ -304,6 +304,21 @@ values and their provenance. Pass `--task-type <verb>` to
 `--no-bot-approver` to edit bot logins. Use `--review-request` or
 `--no-review-request` to edit reviewers.
 
+Each `mergePolicy.byTaskType.<verb>` row accepts an optional positive integer
+`maxChangeRequestRounds`. Herald rejects numeric strings, fractional or
+non-positive values, and the field under `defaults`. Built-in and legacy rows
+have no cap unless configured for that verb.
+
+Use `march profile merge-policy set <profile> --task-type <verb>
+--max-change-request-rounds <count>` to set a cap, or use
+`--clear-max-change-request-rounds` with `--task-type <verb>` to remove it.
+These edits preserve other settings and reject combinations with each other,
+`--json`, or `--clear`. Both policy views show the effective cap for each verb. A row
+enrolls a custom verb in the profile `defaults` and its reviewer requests, so
+when a cap creates a custom verb's first row, the command also writes the
+fail-closed `approval`, `changesRequested` and `botApproval` values the verb
+already had. Setting the cap then relaxes nothing.
+
 ## Invariants
 
 - Each GitHub CLI invocation receives an isolated, initially empty
