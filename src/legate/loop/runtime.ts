@@ -1,4 +1,4 @@
-import { activeReviewCap, REVIEW_ROUNDS_EXHAUSTED, type ReviewCapPr } from "../../herald/events.js";
+import { activeReviewCap, orphanedReviewCapHolds, REVIEW_ROUNDS_EXHAUSTED, type ReviewCapPr } from "../../herald/events.js";
 import { HeraldClientError } from "../../herald/service/client.js";
 import { reviewCapBlocks } from "./handlers/babysit.js";
 import type { AcknowledgeReviewCapInput } from "./http.js";
@@ -1534,6 +1534,8 @@ async function tickBody() {
       if (cap && reviewCapBlocks(cap, profile.mergePolicy, taskTypeForSlice(sliceId, slice))) {
         blockedReviewCapPrs.add(cap.key);
       }
+      // A rung-3 tombstone drops the PR snapshot but not an outstanding hold.
+      for (const key of orphanedReviewCapHolds(slice)) blockedReviewCapPrs.add(key);
     }
   }
 

@@ -190,6 +190,7 @@ describe("review history validation", () => {
     expect(validReviewHistorySnapshot(BASE)).toBe(true);
     expect(validReviewHistorySnapshot({ review_history: [{ login: "x" }] })).toBe(false);
     expect(validReviewHistorySnapshot({ review_repository: "no-slash" })).toBe(false);
+    expect(validReviewHistorySnapshot({ number: 7, state: "OPEN", url: 42 })).toBe(false);
     expect(validReviewHistorySnapshot({ review_bot_approvers: [""] })).toBe(false);
     expect(validReviewHistorySnapshot({ review_excluded_logins: ["march-bot"] })).toBe(true);
     expect(validReviewHistorySnapshot({ review_excluded_logins: [""] })).toBe(false);

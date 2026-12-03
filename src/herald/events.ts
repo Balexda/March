@@ -742,8 +742,25 @@ export function prSnapshotNumber(pr: unknown): number | null {
   return null;
 }
 
-export function reviewCapRepository(pr: { review_repository?: string; url?: string }): string | undefined {
-  return (pr.review_repository ?? pr.url?.match(/^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\//i)?.[1])?.toLowerCase();
+export function reviewCapRepository(pr: { review_repository?: unknown; url?: unknown }): string | undefined {
+  // Guard a persisted snapshot with malformed fields: this runs before the
+  // per-profile error handlers, so a throw here would stop every profile.
+  if (typeof pr.review_repository === "string") return pr.review_repository.toLowerCase();
+  if (typeof pr.url !== "string") return undefined;
+  return pr.url.match(/^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\//i)?.[1]?.toLowerCase();
+}
+
+/**
+ * PR keys whose review-cap hold is still outstanding on a slice that no longer
+ * tracks the PR (a rung-3 tombstone keeps `reviewCaps` but drops the snapshot).
+ * The PR stays blocked from automatic landing until the slice observes it again
+ * and the operator acknowledges the hold.
+ */
+export function orphanedReviewCapHolds(slice: SliceState | undefined): string[] {
+  if (!slice?.recovered || !slice.reviewCaps) return [];
+  return Object.entries(slice.reviewCaps)
+    .filter(([, history]) => history.escalationSeq !== undefined)
+    .map(([key]) => key);
 }
 
 /** Resolve the open PR identity and cap history from the authoritative fold. */

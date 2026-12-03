@@ -391,7 +391,9 @@ export function assess(state: LoopState): BabysitDecision[] {
     const worker = workers.get(sessionId);
     if (!worker && ext.reviewCap?.acknowledgedPeak !== undefined &&
         (slice.stage === "implementing" || String(slice.stage).startsWith("pr-")) && !slice.steward_stuck_at &&
-        !slice.steward_awaiting_input_at && !slice.login_blocked_at) {
+        !slice.steward_awaiting_input_at && !slice.login_blocked_at &&
+        // The cap hold skipped the latch, so honor a current awaiting-input report here.
+        !(ext.stewardReport?.status === "awaiting_input" && !reviewVerdictPending(slice, ext))) {
       const decisions: BabysitDecision[] = [];
       evaluatePr(state, sliceId, { ...slice, pr: ext.pr }, sessionId, "idle", ext, decisions);
       out.push(...decisions.filter((decision) => decision.kind === "pr-auto-merge" || decision.kind === "pr-snapshot"));

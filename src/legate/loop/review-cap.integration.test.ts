@@ -4,7 +4,8 @@
 import { readFileSync } from "node:fs";
 import Fastify from "fastify";
 import { expect, it, vi } from "vitest";
-import { foldEvents, REVIEW_ROUNDS_EXHAUSTED } from "../../herald/events.js";
+import { foldEvents, orphanedReviewCapHolds, REVIEW_ROUNDS_EXHAUSTED } from "../../herald/events.js";
+import { reviewRoundKey } from "../../herald/review-rounds.js";
 import type { ReviewHistoryEntry } from "../../herald/review-rounds.js";
 import { ProfileClient } from "../../herald/profiles/client.js";
 import { registerRoutes } from "../../herald/service/routes.js";
@@ -194,6 +195,12 @@ it.skipIf(!sqliteAvailable)("replays capped and uncapped landings through failed
     observe(atClear);
     const clear = await decisions(["pr-snapshot", "pr-auto-merge"]);
     expect(clear.perSlice[sliceId].reviewCap?.acknowledgedPeak).toBe(2);
+    // The hold skipped babysit's awaiting-input latch, so workerless landing
+    // still honors a current awaiting-input report.
+    const asking = { ...clear, perSlice: { ...clear.perSlice, [sliceId]: {
+      ...clear.perSlice[sliceId], stewardReport: { status: "awaiting_input", summary: "Which option?" },
+    } } } as LoopState;
+    expect(assess(asking).map(({ kind }) => kind)).not.toContain("pr-auto-merge");
 
     const nextChanges = { ...changes, review_id: approval.review_id + 1, commit_sha: approval.commit_sha, submitted_at: "2026-12-02T00:00:00Z" };
     observe([...atClear, nextChanges]);
@@ -204,6 +211,23 @@ it.skipIf(!sqliteAvailable)("replays capped and uncapped landings through failed
     expect(emitLoopSpan).toHaveBeenLastCalledWith(expect.objectContaining({ root: false, error: false }));
     expect((await ack()).statusCode).toBe(409);
     await decisions([]);
+
+    // A rung-3 tombstone drops the PR snapshot but keeps the outstanding hold
+    // as a PR-level gate until the slice observes the PR again.
+    const capKey = reviewRoundKey(target.repository, target.prNumber);
+    const holdSeq = store.projectionFor(profile).slices[sliceId].reviewCaps?.[capKey]?.escalationSeq;
+    expect(holdSeq).toBeGreaterThan(escalationSeq!);
+    store.append({ type: "slice.recovery.requested", sliceId, profile, source: "legate", rung: 3 });
+    const tombstone = store.projectionFor(profile).slices[sliceId];
+    expect(tombstone.pr).toBeUndefined();
+    expect(orphanedReviewCapHolds(tombstone)).toEqual([capKey]);
+    // The fresh re-dispatch observes the same PR, and the hold resumes on the slice.
+    store.append({ type: "slice.dispatched", sliceId, profile, source: "legate" });
+    stage("pr-open");
+    observe([...atClear, nextChanges]);
+    const resumed = store.projectionFor(profile).slices[sliceId];
+    expect(orphanedReviewCapHolds(resumed)).toEqual([]);
+    expect((await read()).perSlice[sliceId].reviewCap?.escalationSeq).toBe(holdSeq);
   } finally {
     await legate.close();
     await herald.close();
