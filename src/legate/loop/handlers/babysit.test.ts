@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { emptyMultiProfileState, foldEventsMulti, reduceMulti, type EventBody, type HeraldEvent } from "../../../herald/events.js";
 import { validateEvent } from "../../../herald/service/routes.js";
-import { rebuildWorkingState } from "../state/sense.js";
+import { rebuildWorkingState, senseFromHerald, type FoldDeps } from "../state/sense.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   apply, assess, publishMessage, STRANDED_REVIEW_MESSAGE, strandedPublishMessage,
@@ -1777,16 +1777,26 @@ describe("restart-safe thread fix budgets", () => {
       const reject = async () => { throw new Error("Herald unavailable"); };
       append({ type: "slice.pr.changed", sliceId: "s", pr });
       append({ type: "slice.stage.changed", sliceId: "s", stage: "pr-open", sessionId: "w", branch: "feature/smithy/forge/review-fixes" });
-      return { log, record, reject, warm: cold(log) };
+      const warm = cold(log);
+      // The warm tick folds the same log, so restores use the produced events.
+      const sense = () => senseFromHerald(
+        { meta: ctx().meta, now: () => NOW, readSmithyStatus: async () => ({ records: [], graph: {} }) } as FoldDeps,
+        { consume: async () => foldEventsMulti(log).byProfile.p! },
+        { repo: { path: "/repo" }, slices: { s: warm }, archived_slices: {} },
+      );
+      return { log, record, reject, warm, sense };
     };
 
     it("keeps a rejected delivery record counted and pending, and replays it before the next fix", async () => {
-      const { log, record, reject, warm } = setup();
+      const { log, record, reject, warm, sense } = setup();
       const first = world(warm, observe(1));
       const rejected = await apply(assess(first), { ...ctx(), recordTransition: reject }, first, deps());
       expect(rejected.failures).toEqual([expect.objectContaining({ action: "review-fix", failure_stage: "record" })]);
       expect(warm.review_fix_rounds).toEqual({ [T]: 1 });
       expect(warm.review_fix_unrecorded).toHaveLength(1);
+      // Herald holds no budget yet; the warm tick keeps the delivered round.
+      await sense();
+      expect(warm.review_fix_rounds).toEqual({ [T]: 1 });
 
       // While Herald still rejects, the next comment waits: no extra round goes out.
       const next = world(warm, observe(2));
@@ -1803,6 +1813,32 @@ describe("restart-safe thread fix budgets", () => {
       expect(warm.review_fix_unrecorded).toBeUndefined();
       expect(warm.review_fix_rounds).toEqual({ [T]: 2 });
       expect(cold(log).review_fix_rounds).toEqual({ [T]: 2 });
+      await sense();
+      expect(warm.review_fix_rounds).toEqual({ [T]: 2 });
+    });
+
+    it("keeps a pending reset while an unrecorded delivery would recreate the budget", async () => {
+      const { log, record, reject, warm, sense } = setup();
+      const first = world(warm, observe(1));
+      await apply(assess(first), { ...ctx(), recordTransition: reject }, first, deps());
+      const clear = world(warm, observe(0));
+      await apply(assess(clear).filter((d) => d.kind === "pr-open-clear"), { ...ctx(), recordTransition: reject }, clear, deps());
+      expect(warm.review_fix_reset_pending).toBeDefined();
+      expect(foldEventsMulti(log).byProfile.p!.slices.s?.threadFixBudget).toBeUndefined();
+      await sense();
+      expect(warm.review_fix_reset_pending).toBeDefined();
+
+      // Recording recovers: the delivery replays first, then the reset.
+      const retry = world(warm, observe(0));
+      const decisions = assess(retry);
+      expect(kindsOf(decisions)).toContain("review-record-retry");
+      const result = await apply(decisions, { ...ctx(), recordTransition: record }, retry, deps());
+      expect(result.failures).toEqual([]);
+      expect(warm.review_fix_unrecorded).toBeUndefined();
+      expect(warm.review_fix_reset_pending).toBeUndefined();
+      expect(cold(log).review_fix_rounds).toBeUndefined();
+      await sense();
+      expect(warm.review_fix_rounds).toBeUndefined();
     });
 
     it("records a pending reset once when the same tick observes the all-clear", async () => {

@@ -76,7 +76,9 @@ the retry tick records the reset itself, once. If Herald rejects the record of
 a babysit fix the worker already received, that round stays counted and the
 record pending: Legate does not restore Herald's lower count, holds further
 automatic fixes, and replays the record (Herald counts each delivery identity
-once) at the same point it retries a reset, before the reset. An all-clear
+once) at the same point it retries a reset, before the reset. A pending reset
+stays pending while Herald holds no budget for the PR if a pending record for
+that PR would recreate one. An all-clear
 that Herald accepts makes those pending records moot. A failure to raise the
 judgement request for a rejected record is reported beside the record failure.
 These pending records live in Legate's working state, so a restart before

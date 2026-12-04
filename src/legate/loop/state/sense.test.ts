@@ -12,7 +12,7 @@ import {
   type SenseDeps,
 } from "./sense.js";
 import type { LoopMeta } from "../meta.js";
-import { emptySystemState, reduce, type EventBody, type HeraldEvent, type SliceState, type SystemState } from "../../../herald/events.js";
+import { emptySystemState, reduce, type HeraldEvent, type SliceState, type SystemState } from "../../../herald/events.js";
 import { dispatchableReady, liveSpawnCount } from "../pure/slice.js";
 
 const meta = { worker_group: "legate-workers", repo: { name: "march", path: "/repo" } } as unknown as LoopMeta;
@@ -102,32 +102,6 @@ describe("senseFromHerald (Stage 1, Herald-backed)", () => {
     await sense();
     expect(warm.review_fix_reset_pending).toBeUndefined();
     expect(warm.review_fix_rounds).toBeUndefined();
-  });
-
-  it("keeps a delivered round counted while Herald has not accepted its record", async () => {
-    const pr = { number: 7, review_repository: "acme/widgets" };
-    const identity = { repository: "acme/widgets", number: 7 };
-    const sys = foldedState({ slices: { s: slice({ sliceId: "s", pr }) } });
-    const envelope = { source: "legate", profile: "p", id: "e", ts: "2026-05-20T00:00:00Z" } as const;
-    const delivery = (ordinal: number): EventBody => ({
-      type: "slice.stage.changed", sliceId: "s", stage: "pr-in-fix",
-      handledFeedback: {
-        kind: "inline", commentIds: [`c${ordinal}`], threadFix: {
-          pr: identity, deliveryId: `d${ordinal}`, origin: "ordinary-review-response", threads: [{ threadId: "t", ordinal }],
-        },
-      },
-    });
-    reduce(sys, { ...envelope, seq: 1, ...delivery(1) } as HeraldEvent);
-    const warm: any = { stage: "pr-in-fix", review_fix_pr: identity, review_fix_rounds: { t: 2 }, review_fix_unrecorded: [delivery(2)] };
-    const raw = { ...prevRaw(), slices: { s: warm } };
-    const sense = () => senseFromHerald(deps(), { consume: async () => sys }, raw);
-    await sense();
-    expect(warm.review_fix_rounds).toEqual({ t: 2 });
-    // Herald accepts the retried record; the folded count now matches.
-    reduce(sys, { ...envelope, seq: 2, ...delivery(2) } as HeraldEvent);
-    delete warm.review_fix_unrecorded;
-    await sense();
-    expect(warm.review_fix_rounds).toEqual({ t: 2 });
   });
 
   it("maps the folded projection (sessions/workers/perSlice) into the LoopState", async () => {

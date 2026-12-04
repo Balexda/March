@@ -434,9 +434,13 @@ export async function senseFromHerald(deps: FoldDeps, herald: HeraldInbox, prevR
     if (s.mergeRequested && !s.recovered) mergeRequests.push({ sliceId, ...s.mergeRequested });
     if (s.relaunchRequested && !s.recovered) relaunchRequests.push({ sliceId, seq: s.relaunchRequested.seq });
     const warm = slices[sliceId];
-    // A pending reset is moot once Herald holds no spent budget for that PR.
-    if (warm?.review_fix_reset_pending &&
-        (!s.threadFixBudget || !sameThreadFixPr(warm.review_fix_reset_pending, s.threadFixBudget.pr))) {
+    // A pending reset is moot once Herald holds no spent budget for that PR,
+    // unless an unrecorded delivery for that PR will recreate one on replay.
+    const pendingReset = warm?.review_fix_reset_pending;
+    if (pendingReset && (s.threadFixBudget
+      ? !sameThreadFixPr(pendingReset, s.threadFixBudget.pr)
+      : !(warm.review_fix_unrecorded ?? []).some((transition: any) =>
+        transition?.handledFeedback?.threadFix && sameThreadFixPr(pendingReset, transition.handledFeedback.threadFix.pr)))) {
       delete warm.review_fix_reset_pending;
     }
     // A delivered round Herald has not accepted stays counted until it does.
