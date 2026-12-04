@@ -78,5 +78,21 @@
       "path": "examples/profiling/01_decode_profiling.py",
       "line": 41
     }
+  },
+  {
+    "severity": "major",
+    "url": "https://github.com/yorkie-team/codepair/pull/549#discussion_r2393376075",
+    "endpoint": "https://api.github.com/repos/yorkie-team/codepair/pulls/549/comments?per_page=100",
+    "node": {
+      "databaseId": 2393376075,
+      "author": {
+        "login": "coderabbitai[bot]",
+        "__typename": "Bot"
+      },
+      "body": "_🛠️ Refactor suggestion_ | _🟠 Major_\n\n**Tighten types: use FileExtension instead of string.**\n\nPrevents unsupported values and improves autocomplete.\n\n```diff\n-  async (exportType: string) => {\n+  async (exportType: FileExtension) => {\n```\n\n\nAlso applies to: 42-113\n\n<details>\n<summary>🤖 Prompt for AI Agents</summary>\n\n```\nIn frontend/src/hooks/useFileExport.ts around lines 29-31 (and also apply\nchanges through lines 42-113), the handleExportFile parameter is typed as a\nplain string; change its type to the FileExtension union/enum used across the\ncodebase. Import or reference the existing FileExtension type at the top of the\nfile, update the handleExportFile signature to use FileExtension instead of\nstring, and update any local variables, calls, and switch/conditional logic in\nlines 42-113 to expect FileExtension (adjust casts or validations where\nnecessary). Ensure any external callers pass a FileExtension value or\nmap/validate inputs to FileExtension before calling.\n```\n\n</details>\n\n<!-- fingerprinting:phantom:medusa:chinchilla -->\n\n<!-- This is an auto-generated comment by CodeRabbit -->",
+      "createdAt": "2025-10-01T03:38:30Z",
+      "path": "frontend/src/hooks/useFileExport.ts",
+      "line": 31
+    }
   }
 ]

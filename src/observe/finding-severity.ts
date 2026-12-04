@@ -18,7 +18,7 @@ const codeRabbitSeverities: ReadonlyMap<string, BotSeverity> = new Map([
 ]);
 
 function codeRabbitSeverity(body: string): BotSeverity {
-  const emojiHeaders = body.matchAll(/^_(?:⚠️ Potential issue|🧹 Nitpick)_ \| _([^_\r\n]+)_(?: \| [^\r\n]*)?\s*$/gm);
+  const emojiHeaders = body.matchAll(/^_(?:⚠️ Potential issue|🛠️ Refactor suggestion|🧹 Nitpick)_ \| _([^_\r\n]+)_(?: \| [^\r\n]*)?\s*$/gm);
   const iconHeaders = body.matchAll(/^\*\*<picture><img src="https:\/\/storage\.googleapis\.com\/coderabbit_public_assets\/review-comment-icons-v1\/[^"\r\n]+\.svg"[^>\r\n]*><\/picture> ([^*\r\n]+)\*\*(?: · [^\r\n]*)?\s*$/gm);
   const markers = [...emojiHeaders, ...iconHeaders];
   if (markers.length !== 1) return "unknown";
