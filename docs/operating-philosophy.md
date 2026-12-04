@@ -107,3 +107,5 @@ When you cite this document from a new spec, add the spec to this list with one 
 - `specs/2026-12-01-022-restart-safe-thread-fix-caps/restart-safe-thread-fix-caps.spec.md` — FR-003 applies rule 1 by restoring thread fix budgets before Legate resumes autonomous decisions.
 
 - `specs/2026-12-02-023-opt-in-pr-change-request-round-cap/opt-in-pr-change-request-round-cap.spec.md` — FR-004 applies rules 1 and 3 through a durable escalation and traceable failures that retry on later ticks.
+
+- `specs/2026-12-01-022-severity-aware-finding-observation/severity-aware-finding-observation.spec.md` — FR-004 and Assumptions apply the three rules to unattended, repository-scoped observation and bounded reads with explicit incomplete evidence.
