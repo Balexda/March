@@ -504,6 +504,24 @@ describe("queryPrForBabysit", () => {
         expect(diffObserved(emptySystemState(), loop)).toEqual([JSON.parse(fixture("pr-719-slice-pr-changed.json"))]);
       });
 
+      it("keeps the legacy unresolved thread preview and shape for a recorded severity header", async () => {
+        const { pr } = await observe({
+          edit: (page) => {
+            page.data.repository.pullRequest.reviewThreads.nodes[0].isResolved = false;
+          },
+        });
+        const first = recorded.page1.data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes[0];
+        expect(first.body.indexOf(" Minor**")).toBeGreaterThan(139);
+        expect(pr.thread_count).toBe(1);
+        expect(pr.unresolved_threads[0]).toMatchObject({
+          id: first.databaseId,
+          body_preview: first.body.slice(0, 140),
+        });
+        expect(pr.unresolved_threads[0]).not.toHaveProperty("classification");
+        expect(pr.unresolved_threads[0]).not.toHaveProperty("severity");
+        expect(pr.unresolved_threads[0]).not.toHaveProperty("body");
+      });
+
       it("recovers cross-page review rounds identically in live folding and replay", async () => {
         const live = emptySystemState();
         const events: HeraldEvent[] = [];
