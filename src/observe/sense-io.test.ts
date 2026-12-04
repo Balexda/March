@@ -475,21 +475,36 @@ describe("queryPrForBabysit", () => {
       const CHANGES_ON_A = "6040323663";
       const APPROVED_ON_B = "6040463816";
 
+      // The finding connection, recorded through the real observer with a
+      // finding page size of 1 (see the fixture README).
+      const findings = {
+        page1: JSON.parse(fixture("pr-719-findings-page-1.json")),
+        page2: JSON.parse(fixture("pr-719-findings-page-2.json")),
+        args: [1, 2].map((n) => JSON.parse(fixture(`pr-719-findings-page-${n}.args.json`)) as string[]),
+      };
+      const recordedFindings = findings.page1.data.repository.pullRequest.findingThreads;
+      const recordedFollowUp = findings.page2.data.repository.pullRequest.reviewThreads;
+      const THREAD_CURSOR: string = recordedFindings.pageInfo.endCursor;
+      const OUTDATED = "PRRT_kwDORw6i9867Y3U7"; // Page 1; legacy comment 4680893426.
+      const RESOLVED = "PRRT_kwDORw6i9867Y3U-"; // Page 2; legacy comment 4680893436.
+      const origin = "4e63f7fa059fd9445594a493ae703f3c59de34e3";
+
       /** Run the real observer against the recorded responses; `edit` names any derived variant. */
       const observe = async (opts: {
         failPage2?: boolean;
+        page1?: unknown;
         edit?: (page1: any) => void;
         threadPage?: () => unknown;
         traceParse?: typeof traceFindingParse;
       } = {}) => {
-        const page1 = structuredClone(recorded.page1);
+        const page1 = structuredClone(opts.page1 ?? recorded.page1);
         opts.edit?.(page1);
         const sent: string[][] = [];
         routeExec((_cmd, args) => {
           if (!args.includes("graphql")) return recorded.summary;
           sent.push(args);
           if (!args.some((arg) => arg.startsWith("cursor="))) return JSON.stringify(page1);
-          if (args.includes("cursor=thread-page")) return JSON.stringify(opts.threadPage?.());
+          if (args.includes(`cursor=${THREAD_CURSOR}`)) return JSON.stringify(opts.threadPage?.());
           if (opts.failPage2) throw new Error("recorded page unavailable");
           return JSON.stringify(recorded.page2);
         });
@@ -524,42 +539,48 @@ describe("queryPrForBabysit", () => {
         }]);
       });
 
-      // See the fixture README for the recorded openings and the fields
-      // deliberately varied to model a finding resolved between polls.
-      const origin = "4e63f7fa059fd9445594a493ae703f3c59de34e3";
-      const findingThread = (index: number) => {
-        const legacy = recorded.page1.data.repository.pullRequest.reviewThreads.nodes[index];
-        return {
-          id: `recorded-thread-${index}`,
-          isResolved: index === 0,
-          isOutdated: index === 1,
-          comments: { nodes: [{ ...legacy.comments.nodes[0], originalCommit: { oid: origin } }] },
-        };
-      };
+      it("matches the recorded finding queries apart from the finding page size", async () => {
+        const { pr, sent } = await observe({ page1: findings.page1, threadPage: () => findings.page2 });
+        const recordedSize = (args: string[]) => args.map((arg) => arg
+          .replace("findingThreads: reviewThreads(first: 100)", "findingThreads: reviewThreads(first: 1)")
+          .replace("reviewThreads(first: 100, after: $cursor)", "reviewThreads(first: 1, after: $cursor)"));
+        expect(sent.map(recordedSize)).toEqual(findings.args);
+        expect(pr.finding_evidence).toEqual({ complete: true, threads: [RESOLVED, OUTDATED].map((thread_id) => ({
+          thread_id, reviewer: "coderabbitai", classification: "bot", severity: "minor",
+          origin_sha: origin, raised_on_approved_head: false, resolved: true, outdated: true,
+        })) });
+      });
+
+      // See the fixture README for the fields deliberately varied to model a
+      // finding resolved between polls. The recording has both threads resolved.
+      const unresolvedOutdated = () => ({ ...structuredClone(recordedFindings.nodes[0]), isResolved: false });
+      const resolvedFinding = () => structuredClone(recordedFollowUp.nodes[0]);
       const withFindings = (hasNextPage: boolean) => (page: any) => {
         const pr = page.data.repository.pullRequest;
-        pr.reviewThreads.nodes[1].isResolved = false;
-        if (!hasNextPage) pr.reviewThreads.nodes.shift();
+        pr.reviewThreads.nodes[0].isResolved = false;
+        if (!hasNextPage) pr.reviewThreads.nodes.splice(1, 1);
         pr.findingThreads = {
-          nodes: [findingThread(1)],
-          totalCount: hasNextPage ? 2 : 1,
-          pageInfo: { hasNextPage, endCursor: "thread-page" },
+          ...structuredClone(recordedFindings),
+          nodes: [unresolvedOutdated()],
+          ...(hasNextPage ? {} : { totalCount: 1, pageInfo: { ...recordedFindings.pageInfo, hasNextPage: false } }),
         };
       };
-      const followUp = (nodes: unknown[], hasNextPage = false) => ({
-        data: { repository: { pullRequest: {
-          headRefOid: recorded.page1.data.repository.pullRequest.headRefOid,
-          reviewThreads: { nodes, totalCount: 2, pageInfo: { hasNextPage, endCursor: "thread-page" } },
-        } } },
-      });
+      const followUp = (nodes: unknown[], hasNextPage = false) => {
+        const page = structuredClone(findings.page2);
+        const threads = page.data.repository.pullRequest.reviewThreads;
+        threads.nodes = nodes;
+        threads.pageInfo.hasNextPage = hasNextPage;
+        if (hasNextPage) threads.pageInfo.endCursor = THREAD_CURSOR;
+        return page;
+      };
 
       it("publishes a first-seen resolved finding while retaining the outdated legacy response input", async () => {
         const { pr: before } = await observe({ edit: withFindings(false) });
         const { pr: after, sent } = await observe({
           edit: withFindings(true),
-          threadPage: () => followUp([findingThread(1), findingThread(0)]),
+          threadPage: () => followUp([unresolvedOutdated(), resolvedFinding()]),
         });
-        expect(sent.find((args) => args.includes("cursor=thread-page"))?.join(" ")).toContain(
+        expect(sent.find((args) => args.includes(`cursor=${THREAD_CURSOR}`))?.join(" ")).toContain(
           "reviewThreads(first: 100, after: $cursor)",
         );
         const loop = (pr: unknown) => ({
@@ -573,11 +594,11 @@ describe("queryPrForBabysit", () => {
           type: "slice.pr.changed",
           pr: {
             finding_evidence: { complete: true, threads: [
-              { thread_id: "recorded-thread-0", reviewer: "coderabbitai", classification: "bot", severity: "minor",
-                origin_sha: origin, raised_on_approved_head: false, resolved: true, outdated: false },
-              { thread_id: "recorded-thread-1", origin_sha: origin, resolved: false, outdated: true },
+              { thread_id: RESOLVED, reviewer: "coderabbitai", classification: "bot", severity: "minor",
+                origin_sha: origin, raised_on_approved_head: false, resolved: true, outdated: true },
+              { thread_id: OUTDATED, origin_sha: origin, resolved: false, outdated: true },
             ] },
-            unresolved_threads: [{ id: 4680893436, needs_response: false }],
+            unresolved_threads: [{ id: 4680893426, needs_response: false }],
             thread_count: 1,
             needs_response_count: 0,
           },
@@ -596,15 +617,15 @@ describe("queryPrForBabysit", () => {
         async (problem) => {
           const threadPage = () => {
             if (problem === "unavailable") throw new Error("follow-up unavailable");
-            const page = followUp(problem === "invalid state" ? [{ ...findingThread(0), isOutdated: null }] : [findingThread(1)],
+            const page = followUp(problem === "invalid state" ? [{ ...resolvedFinding(), isOutdated: null }] : [unresolvedOutdated()],
               problem === "repeated cursor");
             if (problem === "different head") page.data.repository.pullRequest.headRefOid = "moved";
             return page;
           };
           const { pr, sent } = await observe({ edit: withFindings(true), threadPage });
-          expect(sent.filter((args) => args.includes("cursor=thread-page"))).toHaveLength(1);
-          expect(pr.finding_evidence).toMatchObject({ complete: false, threads: [{ thread_id: "recorded-thread-1" }] });
-          expect(pr.unresolved_threads).toMatchObject([{ id: 4680893436 }]);
+          expect(sent.filter((args) => args.includes(`cursor=${THREAD_CURSOR}`))).toHaveLength(1);
+          expect(pr.finding_evidence).toMatchObject({ complete: false, threads: [{ thread_id: OUTDATED }] });
+          expect(pr.unresolved_threads).toMatchObject([{ id: 4680893426 }]);
         },
       );
 

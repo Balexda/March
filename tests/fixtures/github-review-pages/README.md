@@ -18,12 +18,20 @@ through the real observer to check review-round recovery across pages.
   is on page 1 and the approval on page 2. The recording predates the
   additive finding connection. The test checks that the rest of the live
   query still matches apart from the review page size.
+- **Finding connection:** captured on 2026-12-04 (UTC) with `gh` 2.92.0 by
+  the same harness, which shrank the observer's `findingThreads` page and its
+  `reviewThreads(… after: $cursor)` follow-up to `first: 1`. The two threads
+  therefore span two pages. On that date both threads were resolved and
+  outdated. The test checks that the live finding queries match apart from
+  the finding page size.
 
 | File | Command |
 | --- | --- |
 | `pr-719-summary.json` | `gh pr view 719 --json …` (`author.name` redacted) |
 | `pr-719-page-1.json` | First observer GraphQL query, review page 1 |
 | `pr-719-page-2.json` | Follow-up review page, `cursor` = page 1's `endCursor` |
+| `pr-719-findings-page-1.json` | First observer GraphQL query as of 2026-12-04, finding page 1 (`PRRT_kwDORw6i9867Y3U7`) |
+| `pr-719-findings-page-2.json` | Follow-up finding page, `cursor` = finding page 1's `endCursor` (`PRRT_kwDORw6i9867Y3U-`) |
 | `pr-719-slice-pr-changed.json` | Produced, not fetched: the `slice.pr.changed` body the observer and `diffObserved` emit from the pages above, with the forge allowlist `["coderabbitai"]` |
 
 `src/observe/sense-io.test.ts` checks the observer against the legacy fields in
@@ -32,16 +40,18 @@ fold cases from that event and names each field it changes.
 
 Refreshing these files is its own reviewed change.
 
-The finding observation sequence in `src/observe/sense-io.test.ts` replays
-these recordings with two derived thread pages. It uses the recorded opening
-bodies, actors, and creation timestamps. Both openings' original commit was
-verified on 2026-12-04 with Node.js v22.23.5 `fetch` against GitHub REST API
-version `2022-11-28`, at
-[`pulls/comments/4680893426`](https://api.github.com/repos/Balexda/March/pulls/comments/4680893426)
-and [`pulls/comments/4680893436`](https://api.github.com/repos/Balexda/March/pulls/comments/4680893436).
-The fixture test assigns deterministic stand-in GraphQL thread IDs and puts
-the second thread into the outdated, unresolved state in both polls. The
-baseline omits the first thread. The next poll
-introduces it in its recorded resolved state on page two and repeats the
-second thread to exercise deduplication. The legacy sample has the same
-unresolved comment in both polls.
+The finding observation sequence in `src/observe/sense-io.test.ts` splices
+the recorded finding pages into the review recordings above. Thread
+`PRRT_kwDORw6i9867Y3U7` opens with legacy comment 4680893426, and
+`PRRT_kwDORw6i9867Y3U-` opens with legacy comment 4680893436. The test varies
+only these fields to model a finding resolved between polls:
+
+- `…U7` and its legacy comment are made unresolved in both polls, so the
+  thread is outdated and unresolved.
+- The baseline poll omits `…U-` from both connections and has a finding
+  `totalCount` of 1 with no next page.
+- The next poll serves the recorded follow-up page, where `…U-` is first seen
+  in its recorded resolved state. One case repeats `…U7` on that page to
+  exercise deduplication.
+
+The failure cases vary the follow-up page's head, cursor, or thread state.

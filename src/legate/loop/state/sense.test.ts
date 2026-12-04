@@ -934,6 +934,25 @@ describe("senseObserved PR change-cursor (listOpenPrs gate)", () => {
   });
 
   it.each([
+    [false, 1],
+    [true, 0],
+  ])("re-fetches an idle-cursor PR only while finding evidence complete=%s is incomplete", async (complete, calls) => {
+    const queryPr = vi.fn(async () => ({ number: 7, state: "OPEN" }));
+    await senseObserved(
+      deps({
+        listSessions: async () => live,
+        queryPr,
+        listOpenPrs: async () => index([[7, { updatedAt: "T1" }]]),
+      }),
+      prevWithPr({
+        number: 7, updated_at: "T1", reviews: [], review_history: [], is_draft: false, needs_steering: false,
+        checks: "PASS", thread_count: 0, reviews_complete: true, finding_evidence: { complete, threads: [] },
+      }),
+    );
+    expect(queryPr).toHaveBeenCalledTimes(calls);
+  });
+
+  it.each([
     ["reviewer verdicts", {}],
     ["review history", { reviews: [], is_draft: false, needs_steering: false }],
   ])("refreshes a legacy snapshot that lacks %s at the same cursor", async (_label, fields) => {
