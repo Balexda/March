@@ -67,7 +67,7 @@ As a maintainer, I want Herald to observe resolved and outdated findings so that
 | ID | Title | Depends On | Artifact |
 |----|-------|------------|----------|
 | US1 | Capture Reviewer Severity | — | specs/2026-12-01-022-severity-aware-finding-observation/01-capture-reviewer-severity.tasks.md |
-| US2 | Observe Findings Across Thread State Changes | US1 | — |
+| US2 | Observe Findings Across Thread State Changes | US1 | specs/2026-12-01-022-severity-aware-finding-observation/02-observe-findings-across-thread-state-changes.tasks.md |
 
 ## Requirements
 <!-- audience: builder+ai-input; mode: reference; length: tables only; diagram: optional; examples: recommended -->
