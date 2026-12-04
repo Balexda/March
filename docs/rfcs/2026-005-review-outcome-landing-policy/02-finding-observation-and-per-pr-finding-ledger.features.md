@@ -52,7 +52,7 @@ _None — no specification debt was recorded._
 | ID | Title | Depends On | Artifact |
 |----|-------|------------|----------|
 | F1 | Severity-Aware Finding Observation | — | specs/2026-12-01-022-severity-aware-finding-observation/ |
-| F2 | Replayable Per-PR Finding Ledger | F1 | — |
+| F2 | Replayable Per-PR Finding Ledger | F1 | specs/2026-12-04-024-replayable-per-pr-finding-ledger/ |
 
 F2 consumes the enriched thread entries defined by F1.
 
