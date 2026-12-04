@@ -174,6 +174,8 @@ export interface HandlerContext {
    * Fire-and-forget so a Herald write never blocks or breaks a tick.
    */
   emitTransition?: (event: TransitionEvent) => void;
+  /** Ordered append for transitions whose recording failure the handler reports. */
+  recordTransition?: (event: Extract<TransitionEvent, { type: "slice.stage.changed" }>) => Promise<void>;
   /** Append a human-readable line to the action log. */
   log: (line: string) => void;
 }

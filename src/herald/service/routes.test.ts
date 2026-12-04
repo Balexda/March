@@ -135,6 +135,27 @@ describe("validateEvent", () => {
     expect(validateEvent({ ...stage, handledFeedback: { kind: "conversation", commentIds: ["1"], headSha: 1 } })).toMatchObject({ ok: false });
     expect(validateEvent({ ...stage, handledFeedback: { kind: "other", commentIds: ["1"] } })).toMatchObject({ ok: false });
   });
+  it("validates thread fix attribution and all-clear resets", () => {
+    const stage = { type: "slice.stage.changed", sliceId: "s1", stage: "pr-in-fix" };
+    const pr = { repository: "acme/widgets", number: 7 };
+    const thread = { threadId: "t1", ordinal: 1, reviewRound: { reviewer: "reviewer", reviewedHead: "abc" } };
+    const threadFix = { pr, deliveryId: "delivered-1", origin: "ordinary-review-response", threads: [thread] };
+    const inline = (fix: unknown) => validateEvent({ ...stage, handledFeedback: { kind: "inline", commentIds: ["1"], threadFix: fix } });
+    expect(inline(threadFix).ok).toBe(true);
+    for (const malformed of [
+      null, { ...threadFix, origin: "other" }, { ...threadFix, deliveryId: " " },
+      { ...threadFix, pr: { ...pr, number: 0 } }, { ...threadFix, threads: [] },
+      { ...threadFix, threads: [thread, thread] },
+      { ...threadFix, threads: [{ ...thread, ordinal: 0 }] },
+      { ...threadFix, threads: [{ ...thread, reviewRound: { reviewer: "reviewer" } }] },
+    ]) expect(inline(malformed).ok).toBe(false);
+    expect(validateEvent({ ...stage, handledFeedback: { kind: "conversation", commentIds: ["1"], threadFix } }).ok).toBe(false);
+    expect(validateEvent({ ...stage, stage: "pr-open", threadFixReset: pr }).ok).toBe(true);
+    // A retried reset rides the slice's current stage.
+    expect(validateEvent({ ...stage, threadFixReset: pr }).ok).toBe(true);
+    expect(validateEvent({ ...stage, threadFixReset: pr, handledFeedback: { kind: "inline", commentIds: ["1"] } }).ok).toBe(false);
+    expect(validateEvent({ ...stage, stage: "pr-open", threadFixReset: { ...pr, repository: "invalid" } }).ok).toBe(false);
+  });
   it("requires session.id for session.changed", () => {
     expect(validateEvent({ type: "session.changed", session: {} })).toMatchObject({ ok: false });
   });

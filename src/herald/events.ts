@@ -1,3 +1,7 @@
+import {
+  countThreadFix, sameThreadFixPr, threadFixPr,
+  type ThreadFixAttribution, type ThreadFixBudget, type ThreadFixPr,
+} from "./thread-fix-budget.js";
 import { applyReviewHistory, completeReviewHistory, reviewRoundKey, type PrReviewRounds } from "./review-rounds.js";
 /**
  * Herald's unified event log — taxonomy + fold.
@@ -160,7 +164,7 @@ export type EventBody =
    *  steward `sessionId` on the implementing handoff so the fold learns the
    *  slice→session link Herald's PR discovery is gated on (#210) and a restart's
    *  rebuild keeps it (the latent #210 regression). */
-  | { type: "slice.stage.changed"; sliceId: string; stage: string; sessionId?: string; branch?: string; worktreePath?: string; spawnId?: string; attemptId?: string; handledFeedback?: HandledFeedback }
+  | { type: "slice.stage.changed"; sliceId: string; stage: string; sessionId?: string; branch?: string; worktreePath?: string; spawnId?: string; attemptId?: string; handledFeedback?: HandledFeedback; threadFixReset?: ThreadFixPr }
   /** The slice reached a terminal state and was cleaned up. */
   | { type: "slice.archived"; sliceId: string }
   /** A partial-merge / branch-collision recovery dispatch. */
@@ -456,6 +460,7 @@ export type HandledFeedback = {
   commentIds: string[];
   dispatchKey?: string;
   headSha?: string;
+  threadFix?: ThreadFixAttribution;
 };
 
 /**
@@ -493,6 +498,7 @@ export interface SliceState extends SliceActionKey {
   integrationFailure?: Extract<PrIntegrationResult, { status: "failed" }>;
   /** Observed PR/CI/review state (the `queryPrForBabysit` shape). */
   pr?: unknown;
+  threadFixBudget?: ThreadFixBudget;
   handledFeedback?: Partial<Record<HandledFeedback["kind"], string[]>>;
   /** The latest feedback fix dispatch (kind, action key, event time). */
   lastFeedbackDispatch?: { kind: HandledFeedback["kind"]; key: string; at: string; headSha?: string };
@@ -584,6 +590,8 @@ export interface SliceState extends SliceActionKey {
 /** The folded system state — the projection both services read. */
 export interface SystemState {
   reviewRequests?: ReviewRequestRecord[];
+  /** Deduplication survives all-clear and replacement of the active budget. */
+  threadFixDeliveries?: Record<string, true>;
   /** Durable round evidence and counts keyed by repository and PR number. */
   prReviewRounds?: Record<string, PrReviewRounds>;
   /** seq of the last event folded in (0 = empty). */
@@ -809,6 +817,9 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
       if (!state.slices[event.sliceId]?.recovered) {
         const slice = sliceOf(state, event.sliceId);
         slice.pr = nextPrSnapshot(slice.pr, event.pr);
+        if (slice.threadFixBudget && !sameThreadFixPr(slice.threadFixBudget.pr, threadFixPr(slice.pr))) {
+          delete slice.threadFixBudget;
+        }
         const number = prSnapshotNumber(event.pr);
         if (number !== null && Number.isSafeInteger(number) && !prSnapshotErrored(event.pr)) {
           const evidence = completeReviewHistory(event.pr);
@@ -940,7 +951,18 @@ export function reduce(state: SystemState, event: HeraldEvent): SystemState {
           (!Object.hasOwn(state.slices, event.sliceId) ||
             state.slices[event.sliceId]?.attemptId !== event.attemptId ||
             state.slices[event.sliceId]?.integrationFailure)) break;
+      const fix = event.handledFeedback?.threadFix;
+      const budgetPr = fix?.pr ?? event.threadFixReset;
+      if (budgetPr && !sameThreadFixPr(threadFixPr(ownSlice(state, event.sliceId)?.pr), budgetPr)) break;
       const slice = sliceOf(state, event.sliceId);
+      if (fix) {
+        const deliveryKey = JSON.stringify([event.sliceId, fix.pr.repository.toLowerCase(), fix.pr.number, fix.deliveryId]);
+        const deliveries = (state.threadFixDeliveries ??= {});
+        if (Object.hasOwn(deliveries, deliveryKey)) break;
+        deliveries[deliveryKey] = true;
+        slice.threadFixBudget = { pr: fix.pr, counts: countThreadFix(slice.threadFixBudget?.counts, fix) };
+      }
+      if (event.threadFixReset) delete slice.threadFixBudget;
       if (event.branch !== undefined) slice.branch = event.branch;
       if (event.worktreePath !== undefined) slice.worktreePath = event.worktreePath;
       if (event.spawnId !== undefined) slice.spawnId = event.spawnId;

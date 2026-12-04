@@ -1,6 +1,10 @@
 /**
  * @l0 @deterministic @ci
  */
+import { readFileSync } from "node:fs";
+import { emptyMultiProfileState, foldEventsMulti, reduceMulti, type EventBody, type HeraldEvent } from "../../../herald/events.js";
+import { validateEvent } from "../../../herald/service/routes.js";
+import { rebuildWorkingState, senseFromHerald, type FoldDeps } from "../state/sense.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   apply, assess, publishMessage, STRANDED_REVIEW_MESSAGE, strandedPublishMessage,
@@ -655,7 +659,7 @@ describe("babysit apply", () => {
         throw new Error("down");
       }),
     });
-    const res = await apply([{ kind: "ci-fix", sliceId: "s", sessionId: "w", pr: { number: 5 }, key: "k", message: "M", detail: "x", attempt: 1, notify: false }], ctx(), state, d);
+    const res = await apply([{ kind: "ci-fix", sliceId: "s", sessionId: "w", pr: { number: 5, review_repository: "acme/widgets" }, key: "k", message: "M", detail: "x", attempt: 1, notify: false }], ctx(), state, d);
     expect(slice.stage).toBe("pr-open"); // not advanced
     expect(state.raw.transient_retry_counts?.["ci-recovery:s"]).toBeUndefined(); // attempt not counted
     expect(res.requests).toHaveLength(1);
@@ -709,7 +713,7 @@ describe("babysit apply", () => {
       reactToComment,
     });
     const res = await apply(
-      [{ kind: "comment-fix", sliceId: "s", sessionId: "w", pr: { number: 5 }, key: "k", message: "M", detail: "x", commentIds: ["11"] }],
+      [{ kind: "comment-fix", sliceId: "s", sessionId: "w", pr: { number: 5, review_repository: "acme/widgets" }, key: "k", message: "M", detail: "x", commentIds: ["11"] }],
       ctx(),
       state,
       d,
@@ -795,7 +799,7 @@ describe("babysit apply", () => {
         throw new Error("down");
       }),
     });
-    const res = await apply([{ kind: "review-fix", sliceId: "s", sessionId: "w", pr: { number: 5 }, key: "k", message: "M", detail: "x", threadIds: ["t1"], commentIds: ["c1"] }], ctx(), state, d);
+    const res = await apply([{ kind: "review-fix", sliceId: "s", sessionId: "w", pr: { number: 5, review_repository: "acme/widgets" }, key: "k", message: "M", detail: "x", threadIds: ["t1"], commentIds: ["c1"] }], ctx(), state, d);
     expect(slice.stage).toBe("pr-open"); // not advanced
     expect(res.requests).toHaveLength(1);
     expect(res.actions).toHaveLength(0);
@@ -936,7 +940,7 @@ describe("babysit review-fix comment-id dedup (#224)", () => {
     const slice: any = { worker_session_id: "w", stage: "pr-open", review_fix_seen_comment_ids: ["c0"] };
     const state = loopState({ slices: { s: slice } });
     await apply(
-      [{ kind: "review-fix", sliceId: "s", sessionId: "w", pr: { number: 5 }, key: "k", message: "M", detail: "x", threadIds: ["t1"], commentIds: ["c1", "c2"] }],
+      [{ kind: "review-fix", sliceId: "s", sessionId: "w", pr: { number: 5, review_repository: "acme/widgets" }, key: "k", message: "M", detail: "x", threadIds: ["t1"], commentIds: ["c1", "c2"] }],
       ctx(),
       state,
       deps(),
@@ -953,7 +957,7 @@ describe("babysit review-fix comment-id dedup (#224)", () => {
       }),
     });
     const res = await apply(
-      [{ kind: "review-fix", sliceId: "s", sessionId: "w", pr: { number: 5 }, key: "k", message: "M", detail: "x", threadIds: ["t1"], commentIds: ["c1", "c2"] }],
+      [{ kind: "review-fix", sliceId: "s", sessionId: "w", pr: { number: 5, review_repository: "acme/widgets" }, key: "k", message: "M", detail: "x", threadIds: ["t1"], commentIds: ["c1", "c2"] }],
       ctx(),
       state,
       d,
@@ -969,7 +973,7 @@ describe("babysit review-fix comment-id dedup (#224)", () => {
     const slice: any = { worker_session_id: "w", stage: "pr-open", review_fix_rounds: { t1: 1 } };
     const state = loopState({ slices: { s: slice } });
     await apply(
-      [{ kind: "review-fix", sliceId: "s", sessionId: "w", pr: { number: 5 }, key: "k", message: "M", detail: "x", threadIds: ["t1", "t2"], commentIds: ["c1", "c2"] }],
+      [{ kind: "review-fix", sliceId: "s", sessionId: "w", pr: { number: 5, review_repository: "acme/widgets" }, key: "k", message: "M", detail: "x", threadIds: ["t1", "t2"], commentIds: ["c1", "c2"] }],
       ctx(),
       state,
       deps(),
@@ -1031,7 +1035,7 @@ describe("babysit review-fix comment-id dedup (#224)", () => {
   it("pr-open-clear resets the per-thread round budget and clears the escalation latch", async () => {
     const slice: any = { worker_session_id: "w", stage: "pr-in-fix", review_fix_rounds: { t1: 3 }, review_fix_escalated_at: T_30M_AGO };
     const state = loopState({ slices: { s: slice } });
-    await apply([{ kind: "pr-open-clear", sliceId: "s", sessionId: "w", pr: { number: 5 } }], ctx(), state, deps());
+    await apply([{ kind: "pr-open-clear", sliceId: "s", sessionId: "w", pr: { number: 5, review_repository: "acme/widgets" } }], ctx(), state, deps());
     expect(slice.review_fix_rounds).toBeUndefined();
     expect(slice.review_fix_escalated_at).toBeUndefined();
   });
@@ -1571,6 +1575,304 @@ describe("Steward publication (review verdict → publish prompt → reported PR
       expect(d).toMatchObject({ kind: "steward-nudge", nudge: true, alert: true });
       expect(d.alertRequestKey).toContain("alert-publish");
       expect(d.alertDetail).toContain("asked to open the pull request");
+    });
+  });
+});
+
+describe("restart-safe thread fix budgets", () => {
+  // Replay samples produced by the real observer from the recorded GitHub pages
+  // for PR #719 (tests/fixtures/github-review-pages/README.md): the all-clear
+  // snapshot, and the same pages with the first recorded CodeRabbit thread
+  // reopened, which keeps its recorded link to the change request on head A.
+  // Derived edits: a landing-ready state, and on each round one new reviewer
+  // comment on that thread, so it needs a response again.
+  const produced = (name: string) => JSON.parse(readFileSync(
+    new URL(`../../../../tests/fixtures/github-review-pages/${name}`, import.meta.url), "utf8",
+  )).pr;
+  const landing = { state: "OPEN", mergeable: "MERGEABLE", merge_state_status: "clean" };
+  const pr = { ...produced("pr-719-slice-pr-changed.json"), ...landing };
+  const reopened = { ...produced("pr-719-reopened-thread-slice-pr-changed.json"), ...landing };
+  const thread = reopened.unresolved_threads[0];
+  const T = String(thread.id);
+  const source = reopened.review_history.find((review: any) => review.review_id === thread.source_review_id);
+  const observe = (round: number) => round === 0 ? pr : {
+    ...reopened,
+    unresolved_threads: [{ ...thread, needs_response: true, comment_ids: [...thread.comment_ids, `${T}-round-${round}`] }],
+    needs_response_count: 1,
+  };
+  const world = (slice: any, observed: any) => loopState({
+    raw: { slices: { s: slice } },
+    slices: { s: slice },
+    sessions: [session("w", "idle")],
+    perSlice: { s: { pr: observed } },
+    mergePolicy: { byTaskType: { forge: { botApprovers: ["coderabbitai"] } } },
+  });
+  const cold = (events: HeraldEvent[]) => rebuildWorkingState(foldEventsMulti(events).byProfile.p!, ctx().meta).slices.s;
+
+  it.each([
+    { history: "post-change", delivered: 3, legacy: 0, restored: 3 },
+    { history: "mixed", delivered: 3, legacy: 2, restored: 1 },
+    { history: "legacy-only", delivered: 3, legacy: 3, restored: 0 },
+    { history: "unaffected", delivered: 0, legacy: 0, restored: 0 },
+  ])("compares uncapped-profile decisions for $history history", async ({ delivered, legacy, restored }) => {
+    const log: HeraldEvent[] = [];
+    const live = emptyMultiProfileState();
+    function append(body: EventBody, profile = "p") {
+      const seq = log.length + 1;
+      const event: HeraldEvent = { ...body, seq, ts: NOW, profile, source: "legate", id: String(seq) };
+      log.push(event);
+      reduceMulti(live, event);
+      return event;
+    }
+    append({ type: "slice.pr.changed", sliceId: "s", pr });
+    append({ type: "slice.stage.changed", sliceId: "s", stage: "pr-open", sessionId: "w", branch: "feature/smithy/forge/review-fixes" });
+    const warm = cold(log);
+    const outputs: HeraldEvent[] = [];
+    let oldWarmRounds = 0;
+    const fix = async (slice: any, round: number, oldFormat = false) => {
+      const state = world(slice, observe(round));
+      const io = deps();
+      await apply(assess(state), {
+        ...ctx(),
+        recordTransition: async (event) => {
+          expect(validateEvent(event).ok).toBe(true);
+          if (event.type !== "slice.stage.changed" || !event.handledFeedback) throw new Error("expected a fix record");
+          const { threadFix, ...legacyFeedback } = event.handledFeedback;
+          expect(threadFix).toMatchObject({
+            origin: "ordinary-review-response",
+            threads: [{ threadId: T, reviewRound: { reviewer: source.login, reviewedHead: source.commit_sha } }],
+          });
+          outputs.push(append(oldFormat ? { ...event, handledFeedback: legacyFeedback } : event));
+        },
+      }, state, io);
+      expect(io.sendMessage).toHaveBeenCalledTimes(1);
+    };
+    for (let i = 1; i <= delivered; i++) {
+      await fix(warm, i, i <= legacy);
+      oldWarmRounds++;
+    }
+
+    const resumed = cold(log);
+    expect(resumed.review_fix_rounds?.[T] ?? 0).toBe(restored);
+    expect(resumed.review_fix_seen_comment_ids ?? []).toEqual(warm.review_fix_seen_comment_ids ?? []);
+    expect(resumed.last_processor_action_key).toBe(warm.last_processor_action_key);
+
+    const decisions = (slice: any, observed: any) => kindsOf(assess(world(slice, observed)))
+      .filter((kind) => kind === "review-fix" || kind === "review-fix-exhausted" || kind === "pr-auto-merge");
+    const next = observe(delivered + 1);
+    // The previous loop's warm counter counted every successful delivery and
+    // its cold rebuild supplied no counter. All other decision inputs match.
+    const oldWarm = { ...resumed, review_fix_rounds: { [T]: oldWarmRounds } };
+    const oldCold = { ...resumed, review_fix_rounds: undefined };
+    const expected = (rounds: number) => [rounds >= 3 ? "review-fix-exhausted" : "review-fix"];
+    expect(decisions(oldWarm, next)).toEqual(expected(oldWarmRounds));
+    expect(decisions(warm, next)).toEqual(decisions(oldWarm, next));
+    expect(decisions(oldCold, next)).toEqual(["review-fix"]);
+    expect(decisions(resumed, next)).toEqual(expected(restored));
+    for (const slice of [oldWarm, oldCold, warm, resumed]) {
+      expect(decisions(slice, observe(0))).toEqual(["pr-auto-merge"]);
+    }
+
+    if (legacy === 2) {
+      // The mixed history can deliver exactly two additional automatic fixes.
+      await fix(resumed, delivered + 1);
+      await fix(resumed, delivered + 2);
+      expect(decisions(cold(log), observe(delivered + 3))).toEqual(["review-fix-exhausted"]);
+    }
+    if (legacy === 0 && delivered > 0) {
+      // A plain stage change is not a reset. A different slice, repository, or
+      // profile cannot contribute a round, even with the same PR and thread ID.
+      append({ type: "slice.stage.changed", sliceId: "s", stage: "pr-open" });
+      expect(cold(log).review_fix_rounds).toEqual({ [T]: 3 });
+      const first = outputs[0]!;
+      if (first.type !== "slice.stage.changed" || !first.handledFeedback?.threadFix) throw new Error("missing fix");
+      append({ ...first, sliceId: "other" });
+      append({ type: "slice.pr.changed", sliceId: "s", pr }, "other-profile");
+      append(first, "other-profile");
+      expect(live.byProfile["other-profile"]?.slices.s?.threadFixBudget?.counts).toEqual({ [T]: 1 });
+      append({ ...first, handledFeedback: {
+        ...first.handledFeedback, threadFix: { ...first.handledFeedback.threadFix, pr: { repository: "other/repo", number: pr.number } },
+      } });
+      expect(cold(log).review_fix_rounds).toEqual({ [T]: 3 });
+
+      const clear = observe(0);
+      const clearState = world(resumed, clear);
+      const savedAt = log.length;
+      const actions = assess(clearState).filter((decision) => decision.kind === "pr-open-clear");
+      expect(actions).toHaveLength(1);
+      await apply(actions, { ...ctx(), recordTransition: async (event) => { append(event); } }, clearState, deps());
+      append(first); // Even an append retry after all-clear leaves the budget empty.
+      expect(cold(log).review_fix_rounds).toBeUndefined();
+      expect(cold(log).stage).toBe("pr-open");
+      await fix(cold(log), 4);
+      expect(cold(log).review_fix_rounds).toEqual({ [T]: 1 });
+      append({ type: "slice.pr.changed", sliceId: "s", pr: { ...pr, number: pr.number + 1 } });
+      append(first);
+      expect(cold(log).review_fix_rounds).toBeUndefined();
+      const saved = JSON.parse(JSON.stringify(foldEventsMulti(log.slice(0, savedAt))));
+      expect(foldEventsMulti(log.slice(savedAt), saved)).toEqual(live);
+    }
+    expect(foldEventsMulti(log)).toEqual(live);
+  });
+
+  it("surfaces a rejected append after one successful send and retains seen IDs", async () => {
+    const state = world({ stage: "pr-open", worker_session_id: "w", pr }, observe(1));
+    const io = deps();
+    const recordTransition = vi.fn(async () => { throw new Error("Herald unavailable"); });
+    const result = await apply(assess(state), { ...ctx(), recordTransition }, state, io);
+    expect(result.failures).toEqual([expect.objectContaining({ failure_stage: "record" })]);
+    expect(result.requests).toHaveLength(1);
+    expect(recordTransition).toHaveBeenCalledTimes(1);
+    await apply(assess(state), { ...ctx(), recordTransition }, state, io);
+    expect(io.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a rejected all-clear reset pending and retries it before the next thread fix", async () => {
+    const log: HeraldEvent[] = [];
+    const append = (body: EventBody) => {
+      log.push({ ...body, seq: log.length + 1, ts: NOW, profile: "p", source: "legate", id: String(log.length + 1) });
+    };
+    const record = async (event: EventBody) => { expect(validateEvent({ ...event }).ok).toBe(true); append(event); };
+    const reject = async () => { throw new Error("Herald unavailable"); };
+    append({ type: "slice.pr.changed", sliceId: "s", pr });
+    append({ type: "slice.stage.changed", sliceId: "s", stage: "pr-open", sessionId: "w", branch: "feature/smithy/forge/review-fixes" });
+    const warm = cold(log);
+    for (let round = 1; round <= 3; round++) {
+      const state = world(warm, observe(round));
+      await apply(assess(state), { ...ctx(), recordTransition: record }, state, deps());
+    }
+    expect(cold(log).review_fix_rounds).toEqual({ [T]: 3 });
+
+    // The all-clear reset is rejected: the warm budget stays clear, the reset pending.
+    const clear = world(warm, observe(0));
+    const cleared = await apply(assess(clear).filter((d) => d.kind === "pr-open-clear"), { ...ctx(), recordTransition: reject }, clear, deps());
+    expect(cleared.failures).toEqual([expect.objectContaining({ action: "pr-open", failure_stage: "record" })]);
+    expect(warm.review_fix_reset_pending).toEqual({ repository: "balexda/march", number: pr.number });
+    expect(warm.review_fix_rounds).toBeUndefined();
+
+    // New feedback arrives while Herald still rejects: no fix goes out.
+    const next = world(warm, observe(4));
+    expect(kindsOf(assess(next))).toEqual(expect.arrayContaining(["review-record-retry", "review-fix"]));
+    const held = deps();
+    await apply(assess(next), { ...ctx(), recordTransition: reject }, next, held);
+    expect(held.sendMessage).not.toHaveBeenCalled();
+    expect(warm.review_fix_reset_pending).toBeDefined();
+
+    // Herald accepts the retried reset, then the fix counts from an empty budget.
+    const delivered = deps();
+    await apply(assess(next), { ...ctx(), recordTransition: record }, next, delivered);
+    expect(delivered.sendMessage).toHaveBeenCalledTimes(1);
+    expect(warm.review_fix_reset_pending).toBeUndefined();
+    expect(log.at(-2)).toMatchObject({ stage: "pr-open", threadFixReset: { number: pr.number } });
+    expect(cold(log).review_fix_rounds).toEqual({ [T]: 1 });
+  });
+
+  describe("pending thread-fix records", () => {
+    const setup = () => {
+      const log: HeraldEvent[] = [];
+      const append = (body: EventBody) => {
+        log.push({ ...body, seq: log.length + 1, ts: NOW, profile: "p", source: "legate", id: String(log.length + 1) });
+      };
+      const record = async (event: EventBody) => { expect(validateEvent({ ...event }).ok).toBe(true); append(event); };
+      const reject = async () => { throw new Error("Herald unavailable"); };
+      append({ type: "slice.pr.changed", sliceId: "s", pr });
+      append({ type: "slice.stage.changed", sliceId: "s", stage: "pr-open", sessionId: "w", branch: "feature/smithy/forge/review-fixes" });
+      const warm = cold(log);
+      // The warm tick folds the same log, so restores use the produced events.
+      const sense = () => senseFromHerald(
+        { meta: ctx().meta, now: () => NOW, readSmithyStatus: async () => ({ records: [], graph: {} }) } as FoldDeps,
+        { consume: async () => foldEventsMulti(log).byProfile.p! },
+        { repo: { path: "/repo" }, slices: { s: warm }, archived_slices: {} },
+      );
+      return { log, record, reject, warm, sense };
+    };
+
+    it("keeps a rejected delivery record counted and pending, and replays it before the next fix", async () => {
+      const { log, record, reject, warm, sense } = setup();
+      const first = world(warm, observe(1));
+      const rejected = await apply(assess(first), { ...ctx(), recordTransition: reject }, first, deps());
+      expect(rejected.failures).toEqual([expect.objectContaining({ action: "review-fix", failure_stage: "record" })]);
+      expect(warm.review_fix_rounds).toEqual({ [T]: 1 });
+      expect(warm.review_fix_unrecorded).toHaveLength(1);
+      // Herald holds no budget yet; the warm tick keeps the delivered round.
+      await sense();
+      expect(warm.review_fix_rounds).toEqual({ [T]: 1 });
+
+      // While Herald still rejects, the next comment waits: no extra round goes out.
+      const next = world(warm, observe(2));
+      expect(kindsOf(assess(next))).toEqual(expect.arrayContaining(["review-record-retry", "review-fix"]));
+      const held = deps();
+      await apply(assess(next), { ...ctx(), recordTransition: reject }, next, held);
+      expect(held.sendMessage).not.toHaveBeenCalled();
+      expect(warm.review_fix_rounds).toEqual({ [T]: 1 });
+
+      // Herald accepts the replay; the next round counts from it.
+      const delivered = deps();
+      await apply(assess(next), { ...ctx(), recordTransition: record }, next, delivered);
+      expect(delivered.sendMessage).toHaveBeenCalledTimes(1);
+      expect(warm.review_fix_unrecorded).toBeUndefined();
+      expect(warm.review_fix_rounds).toEqual({ [T]: 2 });
+      expect(cold(log).review_fix_rounds).toEqual({ [T]: 2 });
+      await sense();
+      expect(warm.review_fix_rounds).toEqual({ [T]: 2 });
+    });
+
+    it("keeps a pending reset while an unrecorded delivery would recreate the budget", async () => {
+      const { log, record, reject, warm, sense } = setup();
+      const first = world(warm, observe(1));
+      await apply(assess(first), { ...ctx(), recordTransition: reject }, first, deps());
+      const clear = world(warm, observe(0));
+      await apply(assess(clear).filter((d) => d.kind === "pr-open-clear"), { ...ctx(), recordTransition: reject }, clear, deps());
+      expect(warm.review_fix_reset_pending).toBeDefined();
+      expect(foldEventsMulti(log).byProfile.p!.slices.s?.threadFixBudget).toBeUndefined();
+      await sense();
+      expect(warm.review_fix_reset_pending).toBeDefined();
+
+      // Recording recovers: the delivery replays first, then the reset.
+      const retry = world(warm, observe(0));
+      const decisions = assess(retry);
+      expect(kindsOf(decisions)).toContain("review-record-retry");
+      const result = await apply(decisions, { ...ctx(), recordTransition: record }, retry, deps());
+      expect(result.failures).toEqual([]);
+      expect(warm.review_fix_unrecorded).toBeUndefined();
+      expect(warm.review_fix_reset_pending).toBeUndefined();
+      expect(cold(log).review_fix_rounds).toBeUndefined();
+      await sense();
+      expect(warm.review_fix_rounds).toBeUndefined();
+    });
+
+    it("records a pending reset once when the same tick observes the all-clear", async () => {
+      const { log, record, reject, warm } = setup();
+      for (let round = 1; round <= 2; round++) {
+        const state = world(warm, observe(round));
+        await apply(assess(state), { ...ctx(), recordTransition: record }, state, deps());
+      }
+      const clear = world(warm, observe(0));
+      await apply(assess(clear).filter((d) => d.kind === "pr-open-clear"), { ...ctx(), recordTransition: reject }, clear, deps());
+      expect(warm.review_fix_reset_pending).toBeDefined();
+      warm.stage = "pr-in-rerun";
+      const again = world(warm, observe(0));
+      const decisions = assess(again);
+      expect(kindsOf(decisions)).toEqual(expect.arrayContaining(["review-record-retry", "pr-open-clear"]));
+      const result = await apply(decisions, { ...ctx(), recordTransition: record }, again, deps());
+      expect(result.failures).toEqual([]);
+      expect(log.filter((event) => event.type === "slice.stage.changed" && event.threadFixReset)).toHaveLength(1);
+      expect(warm.review_fix_reset_pending).toBeUndefined();
+      expect(cold(log).review_fix_rounds).toBeUndefined();
+    });
+
+    it("returns the record failure when the judgement request for it also fails", async () => {
+      const { reject, warm } = setup();
+      const state = world(warm, observe(1));
+      const io = deps({ requestJudgement: vi.fn(async () => { throw new Error("judgement unavailable"); }) });
+      const result = await apply(assess(state), { ...ctx(), recordTransition: reject }, state, io);
+      expect(io.sendMessage).toHaveBeenCalledTimes(1);
+      expect(result.failures).toEqual([
+        expect.objectContaining({ action: "review-fix", failure_stage: "record", error: expect.stringContaining("Herald unavailable") }),
+        expect.objectContaining({ action: "review-fix", failure_stage: "request", error: expect.stringContaining("judgement unavailable") }),
+      ]);
+      expect(warm.review_fix_unrecorded).toHaveLength(1);
+      expect(warm.review_fix_seen_comment_ids).toEqual(observe(1).unresolved_threads[0].comment_ids.map(String));
     });
   });
 });

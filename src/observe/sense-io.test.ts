@@ -524,6 +524,35 @@ describe("queryPrForBabysit", () => {
         });
       });
 
+      it("carries a thread's source review ID without using the current head", async () => {
+        // Both recorded threads came from the change request on head A and are
+        // resolved. The only derived edit reopens the first one.
+        const { pr } = await observe({ edit: (page) => {
+          page.data.repository.pullRequest.reviewThreads.nodes[0].isResolved = false;
+        } });
+        const thread = recorded.page1.data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes[0];
+        expect(thread.pullRequestReview.fullDatabaseId).toBe(CHANGES_ON_A);
+        const source = recorded.page1.data.repository.pullRequest.reviews.nodes
+          .find((review: any) => review.fullDatabaseId === CHANGES_ON_A);
+        expect(source.commit.oid).not.toBe(recorded.page1.data.repository.pullRequest.headRefOid);
+        expect(pr.unresolved_threads).toEqual([expect.objectContaining({ id: thread.databaseId, source_review_id: Number(CHANGES_ON_A) })]);
+      });
+
+      it("produces the reopened-thread slice.pr.changed body the thread budget tests consume", async () => {
+        const { pr } = await observe({ edit: (page) => {
+          page.data.repository.pullRequest.reviewThreads.nodes[0].isResolved = false;
+        } });
+        const loop = {
+          perSlice: { "test-forge": { pr } }, sessions: [],
+          mergePolicy: { byTaskType: { forge: { botApprovers: ["coderabbitai"] } } },
+        } as unknown as LoopState;
+        const reopened = JSON.parse(fixture("pr-719-reopened-thread-slice-pr-changed.json"));
+        expect(diffObserved(emptySystemState(), loop)).toEqual([{
+          ...reopened,
+          pr: { ...reopened.pr, finding_evidence: { complete: false, threads: [] } },
+        }]);
+      });
+
       it("preserves replay of the recorded event and signals missing finding coverage in a new event", async () => {
         const { pr } = await observe();
         const loop = {
@@ -541,9 +570,12 @@ describe("queryPrForBabysit", () => {
 
       it("matches the recorded finding queries apart from the finding page size", async () => {
         const { pr, sent } = await observe({ page1: findings.page1, threadPage: () => findings.page2 });
+        // The finding recording predates the legacy connection's review link,
+        // which is additive; the review-page recordings above carry it.
         const recordedSize = (args: string[]) => args.map((arg) => arg
           .replace("findingThreads: reviewThreads(first: 100)", "findingThreads: reviewThreads(first: 1)")
-          .replace("reviewThreads(first: 100, after: $cursor)", "reviewThreads(first: 1, after: $cursor)"));
+          .replace("reviewThreads(first: 100, after: $cursor)", "reviewThreads(first: 1, after: $cursor)")
+          .replace(/^ *pullRequestReview \{ fullDatabaseId \}\n/m, ""));
         expect(sent.map(recordedSize)).toEqual(findings.args);
         expect(pr.finding_evidence).toEqual({ complete: true, threads: [RESOLVED, OUTDATED].map((thread_id) => ({
           thread_id, reviewer: "coderabbitai", classification: "bot", severity: "minor",

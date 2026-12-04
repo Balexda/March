@@ -1,3 +1,5 @@
+import { sameThreadFixPr, threadFixCount, threadFixPr } from "../../../herald/thread-fix-budget.js";
+import { inlineFixFeedback } from "../pure/thread-fix.js";
 import type { HandlerContext, HandlerResult, LoopState, SliceExternalState } from "../state/types.js";
 import { emptyHandlerResult } from "../state/types.js";
 import { prNumber, workerBySessionId } from "../pure/session.js";
@@ -7,7 +9,7 @@ import { approvalSatisfied, changesRequestedSatisfied, eligibleReviewer, resolve
 import { awaitingSuccessfulIntegration, mergeBlocker, mergeReadiness, taskTypeForSlice } from "../pure/slice.js";
 import { NEEDS_STEERING_LABEL, prNeedsSteering } from "../../../shared/steering.js";
 import { parseMs } from "../pure/self-heal.js";
-import type { StewardReviewVerdict } from "../../../herald/events.js";
+import type { EventBody, StewardReviewVerdict } from "../../../herald/events.js";
 import {
   clearBackoff,
   coolingDown,
@@ -230,6 +232,7 @@ export type BabysitDecision =
   | { kind: "steward-awaiting-clear"; sliceId: string; sessionId: string; cause?: "verdict" }
   | { kind: "ci-fix"; sliceId: string; sessionId: string; pr: any; key: string; message: string; detail: string; attempt: number; notify: boolean }
   | { kind: "pr-open-clear"; sliceId: string; sessionId: string; pr: any }
+  | { kind: "review-record-retry"; sliceId: string; sessionId: string; pr: any }
   | { kind: "pr-auto-merge"; sliceId: string; sessionId: string; pr: any; key: string }
   | { kind: "pr-steering-hold"; sliceId: string; sessionId: string; pr: any; key: string };
 
@@ -667,6 +670,14 @@ function evaluatePr(
     }
   }
 
+  // A rejected thread-fix delivery record or all-clear reset stays pending
+  // until Herald accepts it. Retry it before anything else this tick; automatic
+  // thread fixes wait for it. An all-clear this tick records the reset itself.
+  if (slice.review_fix_unrecorded?.length ||
+      (slice.review_fix_reset_pending && sameThreadFixPr(slice.review_fix_reset_pending, threadFixPr(pr)))) {
+    out.push({ kind: "review-record-retry", sliceId, sessionId, pr });
+  }
+
   // Evaluate threads/stage as the worker would see them post-discovery.
   const evalSlice = discovered ? { ...slice, stage: "pr-open", pr_open_at: ts } : slice;
 
@@ -745,9 +756,10 @@ function evaluatePr(
     // New, unseen comments exist. Bound distinct /smithy.fix rounds per thread
     // (#224): beyond REVIEW_FIX_MAX_ROUNDS, a thread that won't clear is a
     // genuine dispute or a stuck worker — escalate instead of re-dispatching.
-    const rounds: Record<string, number> = slice.review_fix_rounds || {};
-    const dispatchable = threadsWithNew.filter((thread: any) => (rounds[String(thread.id)] || 0) < REVIEW_FIX_MAX_ROUNDS);
-    const exhausted = threadsWithNew.filter((thread: any) => (rounds[String(thread.id)] || 0) >= REVIEW_FIX_MAX_ROUNDS);
+    const rounds: Record<string, number> | undefined = slice.review_fix_pr &&
+      !sameThreadFixPr(slice.review_fix_pr, threadFixPr(pr)) ? undefined : slice.review_fix_rounds;
+    const dispatchable = threadsWithNew.filter((thread: any) => threadFixCount(rounds, String(thread.id)) < REVIEW_FIX_MAX_ROUNDS);
+    const exhausted = threadsWithNew.filter((thread: any) => threadFixCount(rounds, String(thread.id)) >= REVIEW_FIX_MAX_ROUNDS);
 
     if (exhausted.length > 0) {
       out.push({
@@ -981,6 +993,69 @@ function clearLoginBlocked(slice: any): void {
   delete slice.login_blocked_output_hash;
 }
 
+/**
+ * Record the all-clear budget reset at the slice's current stage. A rejected
+ * append keeps the reset pending, so sense does not restore the spent budget
+ * from Herald and babysit retries it before the next automatic thread fix.
+ * Returns whether Herald accepted it.
+ */
+async function recordThreadFixReset(
+  d: { sliceId: string; sessionId: string; pr: any },
+  slice: any,
+  ctx: HandlerContext,
+  res: HandlerResult,
+  requestAfterFailure: (action: string, input: JudgementInput) => Promise<void>,
+  ts: string,
+): Promise<boolean> {
+  const threadFixReset = threadFixPr(d.pr);
+  try {
+    // Herald builds no budget for a PR without an identity, so nothing is spent.
+    if (!threadFixReset) throw new Error("observed PR is missing its repository identity");
+    const transition = { type: "slice.stage.changed", sliceId: d.sliceId, stage: String(slice.stage), threadFixReset } as const;
+    if (ctx.recordTransition) await ctx.recordTransition(transition);
+    else ctx.emitTransition?.(transition);
+    delete slice.review_fix_reset_pending;
+    // Unrecorded deliveries counted against the budget this reset clears.
+    delete slice.review_fix_unrecorded;
+    return true;
+  } catch (err) {
+    if (threadFixReset) slice.review_fix_reset_pending = threadFixReset;
+    res.failures.push({ action: "pr-open", slice_id: d.sliceId, failure_stage: "record", error: String(err) });
+    await requestAfterFailure("pr-open", { ts, slice, requestKey: actionKey("review-reset-record-failed", d.pr), sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, reason: "processor failed to record the review-thread budget reset", detail: String(err) });
+    return false;
+  }
+}
+
+/**
+ * Replay delivered thread fixes Herald rejected, in order and at the slice's
+ * current stage, then any pending all-clear reset. Herald counts each delivery
+ * identity once, so a replay of an accepted record changes nothing. Stops at
+ * the first rejection and keeps the rest pending. Returns whether all landed.
+ */
+async function retryThreadFixRecords(
+  d: { sliceId: string; sessionId: string; pr: any },
+  slice: any,
+  ctx: HandlerContext,
+  res: HandlerResult,
+  requestAfterFailure: (action: string, input: JudgementInput) => Promise<void>,
+  ts: string,
+): Promise<boolean> {
+  while (slice.review_fix_unrecorded?.length) {
+    const transition = { ...slice.review_fix_unrecorded[0], stage: String(slice.stage) };
+    try {
+      if (ctx.recordTransition) await ctx.recordTransition(transition);
+      else ctx.emitTransition?.(transition);
+    } catch (err) {
+      res.failures.push({ action: "review-fix", slice_id: d.sliceId, failure_stage: "record", error: String(err) });
+      await requestAfterFailure("review-fix", { ts, slice, requestKey: actionKey("review-record-failed", d.pr, transition.handledFeedback?.dispatchKey), sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, reason: "processor failed to record delivered review-thread /smithy.fix", detail: String(err) });
+      return false;
+    }
+    slice.review_fix_unrecorded.shift();
+  }
+  delete slice.review_fix_unrecorded;
+  return !slice.review_fix_reset_pending || await recordThreadFixReset(d, slice, ctx, res, requestAfterFailure, ts);
+}
+
 export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, state: LoopState, deps: BabysitDeps): Promise<HandlerResult> {
   const res = emptyHandlerResult();
   const ts = ctx.ts;
@@ -989,6 +1064,15 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
     if (event) {
       res.requests.push(event);
       res.mutated = true;
+    }
+  };
+  // After a failed record, the failure is already in res.failures; a failing
+  // judgement request is reported beside it instead of aborting the tick.
+  const requestAfterFailure = async (action: string, input: JudgementInput): Promise<void> => {
+    try {
+      await fireRequest(input);
+    } catch (err) {
+      res.failures.push({ action, slice_id: input.sliceId, failure_stage: "request", error: String(err) });
     }
   };
 
@@ -1213,6 +1297,9 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         res.mutated = true;
         break;
       case "review-fix": {
+        // An earlier delivery or the budget reset this fix would count against
+        // is not on record yet.
+        if (slice.review_fix_reset_pending || slice.review_fix_unrecorded?.length) break;
         try {
           await deps.sendMessage(d.sessionId, d.message, d.sliceId);
         } catch (err: any) {
@@ -1225,14 +1312,25 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         // silently dropped (#224). Count this distinct round against each
         // dispatched thread's safety cap and clear any prior exhaustion marker.
         markCommentsSeen(slice, d.commentIds || []);
-        const rounds: Record<string, number> = slice.review_fix_rounds || (slice.review_fix_rounds = {});
-        for (const threadId of d.threadIds || []) rounds[threadId] = (rounds[threadId] || 0) + 1;
         delete slice.review_fix_escalated_at;
         mark(slice, "review-fix", d.key, "processor sent review-thread /smithy.fix", ts);
-        ctx.emitTransition?.({
-          type: "slice.stage.changed", sliceId: d.sliceId, stage: "pr-in-fix",
-          handledFeedback: { kind: "inline", commentIds: d.commentIds || [], dispatchKey: d.key },
-        });
+        let transition: Extract<EventBody, { type: "slice.stage.changed" }> | undefined;
+        try {
+          const observedThreads = new Map<string, { id: string | number; source_review_id?: number }>(
+            d.pr.unresolved_threads?.map((thread: { id: string | number }) => [String(thread.id), thread]),
+          );
+          const threads = d.threadIds.map((id) => observedThreads.get(id) ?? { id });
+          const handledFeedback = inlineFixFeedback(slice, d.pr, threads, d.commentIds, d.key);
+          transition = { type: "slice.stage.changed", sliceId: d.sliceId, stage: "pr-in-fix", handledFeedback };
+          if (ctx.recordTransition) await ctx.recordTransition(transition);
+          else ctx.emitTransition?.(transition);
+        } catch (err) {
+          // The worker has this round: keep it counted, and the record pending
+          // for retry, until Herald accepts it.
+          if (transition) slice.review_fix_unrecorded = [...(slice.review_fix_unrecorded ?? []), transition];
+          res.failures.push({ action: "review-fix", slice_id: d.sliceId, failure_stage: "record", error: String(err) });
+          await requestAfterFailure("review-fix", { ts, slice, requestKey: actionKey("review-record-failed", d.pr, d.key), sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, reason: "processor failed to record delivered review-thread /smithy.fix", detail: String(err) });
+        }
         res.actions.push({ action: "review-fix", sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, detail: d.detail });
         res.mutated = true;
         break;
@@ -1395,7 +1493,7 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         }
         break;
       }
-      case "pr-open-clear":
+      case "pr-open-clear": {
         slice.stage = "pr-open";
         slice.pr_open_at = ts;
         // PR is all-clear: reset the per-thread round counters and clear the
@@ -1417,8 +1515,18 @@ export async function apply(decisions: BabysitDecision[], ctx: HandlerContext, s
         }
         clearBackoff(state.raw, CONFLICT_RECOVERY_DOMAIN, d.sliceId);
         mark(slice, "pr-open", actionKey("pr-open", d.pr), "processor observed PR all clear", ts);
-        ctx.emitTransition?.({ type: "slice.stage.changed", sliceId: d.sliceId, stage: "pr-open" });
+        await recordThreadFixReset(d, slice, ctx, res, requestAfterFailure, ts);
         res.actions.push({ action: "pr-open", sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, detail: "observed PR all clear" });
+        res.mutated = true;
+        break;
+      }
+      case "review-record-retry":
+        // An all-clear this tick records the reset and supersedes the
+        // unrecorded deliveries it clears; do not record the reset twice.
+        if (decisions.some((other) => other.kind === "pr-open-clear" && other.sliceId === d.sliceId)) break;
+        if (await retryThreadFixRecords(d, slice, ctx, res, requestAfterFailure, ts)) {
+          res.actions.push({ action: "review-record-retry", sliceId: d.sliceId, sessionId: d.sessionId, pr: d.pr, detail: "recorded the pending review-thread fix records" });
+        }
         res.mutated = true;
         break;
       case "pr-steering-hold": {

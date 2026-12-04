@@ -62,6 +62,33 @@ Every non-GET route on the legate service is an operator lever (#593). When `MAR
 - `POST /slices/:sliceId/merge` (`march legate merge`): returns 409 when the slice has no PR or its PR is merged or closed. Otherwise it appends `slice.merge.requested` and starts a tick (202). The merge-now handler, which runs right after requeue, re-reads the PR from GitHub. It refuses a PR that is not OPEN or is CONFLICTING, and squash-merges pinned to the live head SHA, bypassing the review and CI gates. Success transitions the slice to `merged`. A refusal or a failed merge appends `slice.operator.refused {action:"merge"}` and is not retried.
 - `POST /slices/:sliceId/relaunch` (`march legate relaunch`): returns 409 for a merged, `hatchery-pending` or PR-less slice. For a merged or PR-less slice, use requeue to start it over. A `hatchery-pending` slice refuses requeue too, so wait for its spawn to settle before retrying. Otherwise it appends `slice.relaunch.requested` and starts a tick (202). The relaunch handler gives the request a `mode:"operator"` decision that bypasses the liveness skip, self-heal backoff and AIMD rate. It removes a still-live steward session (keeping the worktree), un-escalates an escalated slice, and then follows the normal relaunch path through `steward.relaunched`. A failure appends `slice.operator.refused {action:"relaunch"}` and spends no retry budget. An errored session can also be restarted in place by castra-recover.
 - `POST /slices/:sliceId/review-threads/resend` (`march legate resend-threads [--thread <id>...]`): delivers `/smithy.fix` for the named unresolved review threads, or all of them when `threadIds` is omitted, straight into the live steward session. It includes threads the dedup seen-set or `needs_response` would otherwise skip. The call is synchronous: 200 once delivered, 400 for an unknown or resolved thread id (a runtime refusal, traced on the `legate.operator.resend_threads` span, unlike a malformed `threadIds` body, which the HTTP layer rejects with 400 and no span), 409 for a merged slice, no PR, no unresolved threads or no steward session, and 502 when the send fails. On delivery it records the dispatch like babysit's review-fix (seen comment ids, per-thread round, post-dispatch nudge context) and appends an attributed `slice.stage.changed {handledFeedback}`. It also returns 409 up front while the slice's steward is being relaunched. If the tick requeued the slice (replacing its warm entry) or made any relaunch attempt on its steward while the send was in flight, including one that removed the session and then failed to launch, it returns 409 with `delivered:true` and records nothing, so feedback the new steward never received is not marked handled; re-send to reach it.
+
+Legate restores the active PR's per-thread fix budget from Herald before making
+dispatch decisions for every profile. Automatic inline fixes are eligible below
+three rounds and follow the existing exhaustion path at three. The all-clear
+transition explicitly resets the budget, and a replacement PR starts with zero
+rounds. If Herald rejects the reset, it stays pending: Legate keeps the cleared
+budget instead of restoring Herald's spent counts and holds automatic thread
+fixes. It retries the reset when babysit next assesses that open PR: a tick
+with a running steward, or a steward-stuck hold on an unchanged head, does not
+reach that assessment and leaves the reset pending. An all-clear observed on
+the retry tick records the reset itself, once. If Herald rejects the record of
+a babysit fix the worker already received, that round stays counted and the
+record pending: Legate does not restore Herald's lower count, holds further
+automatic fixes, and replays the record (Herald counts each delivery identity
+once) at the same point it retries a reset, before the reset. A pending reset
+stays pending while Herald holds no budget for the PR if a pending record for
+that PR would recreate one. An all-clear
+that Herald accepts makes those pending records moot. A failure to raise the
+judgement request for a rejected record is reported beside the record failure.
+These pending records live in Legate's working state, so a restart before
+Herald accepts them falls back to what Herald holds. An operator resend can
+override the cap and consumes a round on delivery, with a fresh delivery
+identity even for previously handled comments. A resend whose PR changed during
+delivery also returns 409 with `delivered:true`. If recording fails after
+delivery, the operator receives 502 with `delivered:true`. Cold recovery reflects what Herald accepted. Legacy feedback restores seen
+comments and the last dispatch context and contributes zero rounds. See the
+[March vision](../../vision.md) and [operating philosophy](../../operating-philosophy.md).
 - `POST /tick` (`march legate tick`): starts a tick now and appends `legate.tick.requested` per target profile (202). Returns 409 while a tick is already in flight. If a scheduled tick started while the request was being recorded, it still returns 202 with `started:false` and a `note`. On an all-profile request where only some appends succeed, it still starts a tick and returns the 502 partial-failure body (`targets`, `failed`) with `started`; when none succeed it returns the failure without ticking.
 - `POST /dispatch/pause` and `POST /dispatch/resume` (`march legate pause|resume`): append `dispatch.paused` / `dispatch.resumed` per target profile (202). While the fold's durable `dispatchPaused` is set, the dispatch handler still drains in-flight Hatchery spawns but launches nothing new, neither fresh dispatch nor recovery re-dispatch. Relaunch, babysit, merge and recovery keep running. `/status` reports `dispatch_paused` (plus `dispatch_paused_since` and `dispatch_paused_reason`), and the `march.legate.dispatch.paused` gauge is 1.
 

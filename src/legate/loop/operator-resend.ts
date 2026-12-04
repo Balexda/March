@@ -1,3 +1,5 @@
+import { sameThreadFixPr, threadFixPr } from "../../herald/thread-fix-budget.js";
+import { inlineFixFeedback } from "./pure/thread-fix.js";
 /**
  * Operator RESEND of review threads (#593): the decision + record logic behind
  * `POST /slices/:sliceId/review-threads/resend`, with its I/O injected so the
@@ -23,6 +25,7 @@ export interface ResendDeps {
   /** Append the attributed record event; a refusal result when Herald rejects it. */
   record: (event: Parameters<LegateHerald["append"]>[1]) => Promise<OperatorActionResult | null>;
   now: () => string;
+  currentPr?: () => unknown;
 }
 
 export interface ResendOutcome {
@@ -48,6 +51,10 @@ export async function resendWithDeps(
   }
   const { pr, prNumber, threads, threadIds, commentIds, sessionId } = resolved;
   const generation = relaunchGeneration(slice);
+  const identity = threadFixPr(pr);
+  if (!identity) {
+    return { result: { ok: false, status: 409, profile: input.profile, sliceId: input.sliceId, error: "observed PR is missing its repository identity" } };
+  }
   try {
     await deps.send(sessionId, reviewFixMessage(pr, threads));
   } catch (err: any) {
@@ -68,7 +75,8 @@ export async function resendWithDeps(
   // even if that attempt removed the session and then failed to launch).
   // Recording now would mark the old comment ids handled for a steward that never
   // got them, so refuse to record.
-  if (!resendStillCurrent(deps.currentSlice(), slice, sessionId, generation)) {
+  if (!resendStillCurrent(deps.currentSlice(), slice, sessionId, generation) ||
+      (deps.currentPr && !sameThreadFixPr(identity, threadFixPr(deps.currentPr())))) {
     return {
       result: {
         ok: false,
@@ -78,7 +86,7 @@ export async function resendWithDeps(
         delivered: true,
         threadIds,
         commentIds,
-        error: `delivered to session ${sessionId}, but the slice was requeued or its steward relaunched while sending — not recorded; re-send to reach the new steward.`,
+        error: `delivered to session ${sessionId}, but the slice changed PR, was requeued or its steward relaunched while sending — not recorded; re-send to reach the new steward.`,
       },
       attributes: { "march.failure_stage": "incarnation" },
     };
@@ -91,8 +99,7 @@ export async function resendWithDeps(
   const seen = new Set<string>((slice.review_fix_seen_comment_ids || []).map((id: any) => String(id)));
   for (const id of commentIds) seen.add(id);
   slice.review_fix_seen_comment_ids = [...seen];
-  const rounds: Record<string, number> = slice.review_fix_rounds || (slice.review_fix_rounds = {});
-  for (const id of threadIds) rounds[id] = (rounds[id] || 0) + 1;
+  const handledFeedback = inlineFixFeedback(slice, pr, threads, commentIds, key);
   delete slice.review_fix_escalated_at;
   if (slice.stage === "pr-open") slice.stage = "pr-in-fix";
   slice.last_processor_action = "review-fix";
@@ -105,7 +112,7 @@ export async function resendWithDeps(
     type: "slice.stage.changed",
     sliceId: input.sliceId,
     stage: String(slice.stage),
-    handledFeedback: { kind: "inline", commentIds, dispatchKey: key },
+    handledFeedback,
   });
   const base = { profile: input.profile, sliceId: input.sliceId, delivered: true, threadIds, commentIds };
   if (recorded) {

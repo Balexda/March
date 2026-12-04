@@ -1,3 +1,4 @@
+import { sameThreadFixPr } from "../../../herald/thread-fix-budget.js";
 import { TesseraClientError } from "../../../tessera/client.js";
 import type { LoopMeta } from "../meta.js";
 import type { LoopState, MergeRequest, RequeueRequest, SliceExternalState, SmithyView } from "./types.js";
@@ -298,6 +299,10 @@ export function rebuildWorkingState(sys: SystemState, meta: LoopMeta): any {
       pr: pr ?? null,
       ...restoredActionKey(s),
     };
+    if (s.threadFixBudget) {
+      slice.review_fix_pr = { ...s.threadFixBudget.pr };
+      slice.review_fix_rounds = { ...s.threadFixBudget.counts };
+    }
     if (s.handledFeedback?.inline) slice.review_fix_seen_comment_ids = [...s.handledFeedback.inline];
     if (s.handledFeedback?.conversation) slice.comment_fix_seen_comment_ids = [...s.handledFeedback.conversation];
     // Restore the dispatch context `mark()` sets so a worker that parked after a
@@ -428,6 +433,30 @@ export async function senseFromHerald(deps: FoldDeps, herald: HeraldInbox, prevR
     // Operator merge-now (#593): same durable read-every-tick shape.
     if (s.mergeRequested && !s.recovered) mergeRequests.push({ sliceId, ...s.mergeRequested });
     if (s.relaunchRequested && !s.recovered) relaunchRequests.push({ sliceId, seq: s.relaunchRequested.seq });
+    const warm = slices[sliceId];
+    // A pending reset is moot once Herald holds no spent budget for that PR,
+    // unless an unrecorded delivery for that PR will recreate one on replay.
+    const pendingReset = warm?.review_fix_reset_pending;
+    if (pendingReset && (s.threadFixBudget
+      ? !sameThreadFixPr(pendingReset, s.threadFixBudget.pr)
+      : !(warm.review_fix_unrecorded ?? []).some((transition: any) =>
+        transition?.handledFeedback?.threadFix && sameThreadFixPr(pendingReset, transition.handledFeedback.threadFix.pr)))) {
+      delete warm.review_fix_reset_pending;
+    }
+    // A delivered round Herald has not accepted stays counted until it does.
+    if (warm && !warm.review_fix_recording && !warm.review_fix_reset_pending && !warm.review_fix_unrecorded?.length &&
+        (warm.review_fix_recorded_through ?? 0) <= sys.seq) {
+      if (warm.review_fix_pr && (!s.threadFixBudget || !sameThreadFixPr(warm.review_fix_pr, s.threadFixBudget.pr))) {
+        delete warm.review_fix_escalated_at;
+      }
+      if (s.threadFixBudget) {
+        warm.review_fix_pr = { ...s.threadFixBudget.pr };
+        warm.review_fix_rounds = { ...s.threadFixBudget.counts };
+      } else {
+        delete warm.review_fix_pr;
+        delete warm.review_fix_rounds;
+      }
+    }
     const entry: SliceExternalState = {};
     // A steering verdict holds the pull request until Herald recorded that the
     // Steward applied the hold; from then on the label decides.
