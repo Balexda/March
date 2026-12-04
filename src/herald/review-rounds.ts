@@ -55,7 +55,10 @@ export function validReviewHistorySnapshot(pr: unknown): boolean {
     (snapshot?.review_repository === undefined ||
       (typeof snapshot.review_repository === "string" && /^[^/\s]+\/[^/\s]+$/.test(snapshot.review_repository))) &&
     (snapshot?.review_bot_approvers === undefined || isLoginList(snapshot.review_bot_approvers)) &&
-    (snapshot?.review_excluded_logins === undefined || isLoginList(snapshot.review_excluded_logins));
+    (snapshot?.review_excluded_logins === undefined || isLoginList(snapshot.review_excluded_logins)) &&
+    // Review-cap matching reads the repository from the PR url.
+    ((snapshot as { url?: unknown } | null | undefined)?.url === undefined ||
+      typeof (snapshot as { url?: unknown }).url === "string");
 }
 
 export function reviewRoundKey(repository: string, number: number): string {

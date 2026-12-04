@@ -1,3 +1,7 @@
+import { reviewCapRepository } from "../../../herald/events.js";
+import { reviewRoundKey } from "../../../herald/review-rounds.js";
+import { taskTypeForSlice } from "../../../herald/profiles/slice-verb.js";
+import { reviewCapBlocks } from "./babysit.js";
 import type { HandlerContext, HandlerResult, LoopState } from "../state/types.js";
 import { emptyHandlerResult } from "../state/types.js";
 import { NEEDS_HUMAN_LABEL } from "../pure/pr-labels.js";
@@ -323,8 +327,19 @@ export async function apply(
   const open = new Set(prs.map((pr) => String(pr.number)));
   for (const key of Object.keys(attempted)) if (!open.has(key)) delete attempted[key];
 
+  const blockedNumbers = new Set<number>();
+  const blockedPrs = new Set(state.blockedReviewCapPrs);
+  for (const [sliceId, { reviewCap }] of Object.entries(state.perSlice ?? {})) {
+    if (reviewCap && reviewCapBlocks(reviewCap, state.mergePolicy, taskTypeForSlice(sliceId, state.slices?.[sliceId]))) {
+      blockedNumbers.add(reviewCap.prNumber);
+      blockedPrs.add(reviewCap.key);
+    }
+  }
+
   // Oldest first: the lowest PR number is the bump that has waited longest.
   for (const pr of [...prs].sort((a, b) => a.number - b.number)) {
+    const repository = reviewCapRepository(pr);
+    if (repository ? blockedPrs.has(reviewRoundKey(repository, pr.number)) : blockedNumbers.has(pr.number)) continue;
     if (!dependencyPrVerdict(pr).eligible) continue;
     const sha = String(pr.headRefOid);
     if (attempted[String(pr.number)] === sha) continue;

@@ -16,7 +16,7 @@
 
 ### Tasks
 
-- [ ] **Fold PR-scoped holds and acknowledgments in Herald**
+- [x] **Fold PR-scoped holds and acknowledgments in Herald**
 
   Extend `slice.escalated` and add the explicit clear to the event union, ingress validator and reducer in `src/herald/events.ts` and `src/herald/service/routes.ts`. Use F1's `getPrReviewRoundCounts` for AS 2.4.
 
@@ -25,7 +25,7 @@
   - The same PR retains its cap history across head changes. A replacement PR uses its own state. Approval, policy edits and unrelated stage or recovery transitions cannot release a hold.
   - Live folding, full replay and saved-fold replay with a tail agree. Legacy folds start with no acknowledged peak. Update the Herald contract for the event ingress and projection.
 
-- [ ] **Gate automatic landing and record exhaustion**
+- [x] **Gate automatic landing and record exhaustion**
 
   Read the active PR’s peak and hold in `src/legate/loop/state/sense.ts`. Apply the gate in `src/legate/loop/handlers/babysit.ts` before other landing blockers. Observe the append outcome for AS 2.1–2.3 and AS 2.5.
 
@@ -34,7 +34,7 @@
   - Each attempt emits a deterministic slice child span with the cap reason and outcome. Failed attempts have error status. Document the gate in the Legate contract and the spans in the observability guide.
   - Replay verifies AS 2.1–2.5 and SC-002–SC-004, including both warm and rebuilt decisions and the uncapped baseline with only the allowed F2 and bounded legacy-history differences.
 
-- [ ] **Expose an explicit cap acknowledgment to the operator**
+- [x] **Expose an explicit cap acknowledgment to the operator**
 
   Follow the Legate operator-action pattern in `src/legate/loop/runtime.ts` and its service and CLI wiring for AS 2.4. Report success after Herald records the applicable clear.
 

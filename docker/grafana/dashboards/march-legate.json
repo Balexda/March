@@ -3631,7 +3631,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Operator levers requested through the Legate API (#593) \u2014 recover, respond, requeue, merge, relaunch, resend_threads, tick, pause, resume \u2014 split accepted vs refused. Who asked is in the Herald event envelope and the legate.operator.<action> span. Counter march.legate.operator.actions.",
+      "description": "Operator levers requested through the Legate API (#593) \u2014 recover, respond, requeue, merge, relaunch, resend_threads, acknowledge_review_cap, tick, pause, resume \u2014 split accepted vs refused. Who asked is in the Herald event envelope and the legate.operator.<action> span. Counter march.legate.operator.actions.",
       "fieldConfig": {
         "defaults": {
           "color": {

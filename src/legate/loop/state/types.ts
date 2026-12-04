@@ -1,3 +1,4 @@
+import type { activeReviewCap } from "../../../herald/events.js";
 import type { LoopMeta } from "../meta.js";
 import type { WorkerSummary } from "../pure/session.js";
 import type { CastraClient } from "../../../castra/client.js";
@@ -27,6 +28,7 @@ import type { DispatchDecisionRow, SpawnBudget } from "../pure/slice.js";
 export interface SliceExternalState {
   /** queryPrForBabysit result (number/state/checks/threads/…) or a skip marker. */
   pr?: any;
+  reviewCap?: ReturnType<typeof activeReviewCap>;
   /** Recent session output (for login/error detection). */
   recentOutput?: { output: string; error?: string };
   /** The steward's self-report (#steward-self-report): its own classified state +
@@ -71,6 +73,7 @@ export interface LoopState {
   /** The profile's per-task-type merge policy (undefined = all requirements
    *  enforced). Read by babysit's auto-merge gate; set per-profile each tick. */
   mergePolicy?: MergePolicy;
+  blockedReviewCapPrs?: ReadonlySet<string>;
   /** Agent-deck-shaped sessions (mapped from Castra). */
   sessions: any[];
   sessionsById: Map<string, any>;
