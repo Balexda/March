@@ -570,9 +570,12 @@ describe("queryPrForBabysit", () => {
 
       it("matches the recorded finding queries apart from the finding page size", async () => {
         const { pr, sent } = await observe({ page1: findings.page1, threadPage: () => findings.page2 });
+        // The finding recording predates the legacy connection's review link,
+        // which is additive; the review-page recordings above carry it.
         const recordedSize = (args: string[]) => args.map((arg) => arg
           .replace("findingThreads: reviewThreads(first: 100)", "findingThreads: reviewThreads(first: 1)")
-          .replace("reviewThreads(first: 100, after: $cursor)", "reviewThreads(first: 1, after: $cursor)"));
+          .replace("reviewThreads(first: 100, after: $cursor)", "reviewThreads(first: 1, after: $cursor)")
+          .replace(/^ *pullRequestReview \{ fullDatabaseId \}\n/m, ""));
         expect(sent.map(recordedSize)).toEqual(findings.args);
         expect(pr.finding_evidence).toEqual({ complete: true, threads: [RESOLVED, OUTDATED].map((thread_id) => ({
           thread_id, reviewer: "coderabbitai", classification: "bot", severity: "minor",
