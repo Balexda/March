@@ -439,7 +439,8 @@ export async function senseFromHerald(deps: FoldDeps, herald: HeraldInbox, prevR
         (!s.threadFixBudget || !sameThreadFixPr(warm.review_fix_reset_pending, s.threadFixBudget.pr))) {
       delete warm.review_fix_reset_pending;
     }
-    if (warm && !warm.review_fix_recording && !warm.review_fix_reset_pending &&
+    // A delivered round Herald has not accepted stays counted until it does.
+    if (warm && !warm.review_fix_recording && !warm.review_fix_reset_pending && !warm.review_fix_unrecorded?.length &&
         (warm.review_fix_recorded_through ?? 0) <= sys.seq) {
       if (warm.review_fix_pr && (!s.threadFixBudget || !sameThreadFixPr(warm.review_fix_pr, s.threadFixBudget.pr))) {
         delete warm.review_fix_escalated_at;

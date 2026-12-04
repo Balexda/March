@@ -68,13 +68,23 @@ dispatch decisions for every profile. Automatic inline fixes are eligible below
 three rounds and follow the existing exhaustion path at three. The all-clear
 transition explicitly resets the budget, and a replacement PR starts with zero
 rounds. If Herald rejects the reset, it stays pending: Legate keeps the cleared
-budget instead of restoring Herald's spent counts, holds automatic thread fixes
-and retries the reset each tick until Herald accepts it. An operator resend can override the cap and consumes a round on
-delivery, with a fresh delivery identity even for previously handled comments.
-A resend whose PR changed during delivery also returns 409 with `delivered:true`.
-If recording fails after delivery, the operator receives 502 with
-`delivered:true`, or babysit reports the failure through its existing error
-path. Cold recovery reflects what Herald accepted. Legacy feedback restores seen
+budget instead of restoring Herald's spent counts and holds automatic thread
+fixes. It retries the reset when babysit next assesses that open PR: a tick
+with a running steward, or a steward-stuck hold on an unchanged head, does not
+reach that assessment and leaves the reset pending. An all-clear observed on
+the retry tick records the reset itself, once. If Herald rejects the record of
+a babysit fix the worker already received, that round stays counted and the
+record pending: Legate does not restore Herald's lower count, holds further
+automatic fixes, and replays the record (Herald counts each delivery identity
+once) at the same point it retries a reset, before the reset. An all-clear
+that Herald accepts makes those pending records moot. A failure to raise the
+judgement request for a rejected record is reported beside the record failure.
+These pending records live in Legate's working state, so a restart before
+Herald accepts them falls back to what Herald holds. An operator resend can
+override the cap and consumes a round on delivery, with a fresh delivery
+identity even for previously handled comments. A resend whose PR changed during
+delivery also returns 409 with `delivered:true`. If recording fails after
+delivery, the operator receives 502 with `delivered:true`. Cold recovery reflects what Herald accepted. Legacy feedback restores seen
 comments and the last dispatch context and contributes zero rounds. See the
 [March vision](../../vision.md) and [operating philosophy](../../operating-philosophy.md).
 - `POST /tick` (`march legate tick`): starts a tick now and appends `legate.tick.requested` per target profile (202). Returns 409 while a tick is already in flight. If a scheduled tick started while the request was being recorded, it still returns 202 with `started:false` and a `note`. On an all-profile request where only some appends succeed, it still starts a tick and returns the 502 partial-failure body (`targets`, `failed`) with `started`; when none succeed it returns the failure without ticking.

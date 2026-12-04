@@ -1752,7 +1752,7 @@ describe("restart-safe thread fix budgets", () => {
 
     // New feedback arrives while Herald still rejects: no fix goes out.
     const next = world(warm, observe(4));
-    expect(kindsOf(assess(next))).toEqual(expect.arrayContaining(["review-reset-retry", "review-fix"]));
+    expect(kindsOf(assess(next))).toEqual(expect.arrayContaining(["review-record-retry", "review-fix"]));
     const held = deps();
     await apply(assess(next), { ...ctx(), recordTransition: reject }, next, held);
     expect(held.sendMessage).not.toHaveBeenCalled();
@@ -1765,5 +1765,78 @@ describe("restart-safe thread fix budgets", () => {
     expect(warm.review_fix_reset_pending).toBeUndefined();
     expect(log.at(-2)).toMatchObject({ stage: "pr-open", threadFixReset: { number: pr.number } });
     expect(cold(log).review_fix_rounds).toEqual({ [T]: 1 });
+  });
+
+  describe("pending thread-fix records", () => {
+    const setup = () => {
+      const log: HeraldEvent[] = [];
+      const append = (body: EventBody) => {
+        log.push({ ...body, seq: log.length + 1, ts: NOW, profile: "p", source: "legate", id: String(log.length + 1) });
+      };
+      const record = async (event: EventBody) => { expect(validateEvent({ ...event }).ok).toBe(true); append(event); };
+      const reject = async () => { throw new Error("Herald unavailable"); };
+      append({ type: "slice.pr.changed", sliceId: "s", pr });
+      append({ type: "slice.stage.changed", sliceId: "s", stage: "pr-open", sessionId: "w", branch: "feature/smithy/forge/review-fixes" });
+      return { log, record, reject, warm: cold(log) };
+    };
+
+    it("keeps a rejected delivery record counted and pending, and replays it before the next fix", async () => {
+      const { log, record, reject, warm } = setup();
+      const first = world(warm, observe(1));
+      const rejected = await apply(assess(first), { ...ctx(), recordTransition: reject }, first, deps());
+      expect(rejected.failures).toEqual([expect.objectContaining({ action: "review-fix", failure_stage: "record" })]);
+      expect(warm.review_fix_rounds).toEqual({ [T]: 1 });
+      expect(warm.review_fix_unrecorded).toHaveLength(1);
+
+      // While Herald still rejects, the next comment waits: no extra round goes out.
+      const next = world(warm, observe(2));
+      expect(kindsOf(assess(next))).toEqual(expect.arrayContaining(["review-record-retry", "review-fix"]));
+      const held = deps();
+      await apply(assess(next), { ...ctx(), recordTransition: reject }, next, held);
+      expect(held.sendMessage).not.toHaveBeenCalled();
+      expect(warm.review_fix_rounds).toEqual({ [T]: 1 });
+
+      // Herald accepts the replay; the next round counts from it.
+      const delivered = deps();
+      await apply(assess(next), { ...ctx(), recordTransition: record }, next, delivered);
+      expect(delivered.sendMessage).toHaveBeenCalledTimes(1);
+      expect(warm.review_fix_unrecorded).toBeUndefined();
+      expect(warm.review_fix_rounds).toEqual({ [T]: 2 });
+      expect(cold(log).review_fix_rounds).toEqual({ [T]: 2 });
+    });
+
+    it("records a pending reset once when the same tick observes the all-clear", async () => {
+      const { log, record, reject, warm } = setup();
+      for (let round = 1; round <= 2; round++) {
+        const state = world(warm, observe(round));
+        await apply(assess(state), { ...ctx(), recordTransition: record }, state, deps());
+      }
+      const clear = world(warm, observe(0));
+      await apply(assess(clear).filter((d) => d.kind === "pr-open-clear"), { ...ctx(), recordTransition: reject }, clear, deps());
+      expect(warm.review_fix_reset_pending).toBeDefined();
+      warm.stage = "pr-in-rerun";
+      const again = world(warm, observe(0));
+      const decisions = assess(again);
+      expect(kindsOf(decisions)).toEqual(expect.arrayContaining(["review-record-retry", "pr-open-clear"]));
+      const result = await apply(decisions, { ...ctx(), recordTransition: record }, again, deps());
+      expect(result.failures).toEqual([]);
+      expect(log.filter((event) => event.type === "slice.stage.changed" && event.threadFixReset)).toHaveLength(1);
+      expect(warm.review_fix_reset_pending).toBeUndefined();
+      expect(cold(log).review_fix_rounds).toBeUndefined();
+    });
+
+    it("returns the record failure when the judgement request for it also fails", async () => {
+      const { reject, warm } = setup();
+      const state = world(warm, observe(1));
+      const io = deps({ requestJudgement: vi.fn(async () => { throw new Error("judgement unavailable"); }) });
+      const result = await apply(assess(state), { ...ctx(), recordTransition: reject }, state, io);
+      expect(io.sendMessage).toHaveBeenCalledTimes(1);
+      expect(result.failures).toEqual([
+        expect.objectContaining({ action: "review-fix", failure_stage: "record", error: expect.stringContaining("Herald unavailable") }),
+        expect.objectContaining({ action: "review-fix", failure_stage: "request", error: expect.stringContaining("judgement unavailable") }),
+      ]);
+      expect(warm.review_fix_unrecorded).toHaveLength(1);
+      expect(warm.review_fix_seen_comment_ids).toEqual(observe(1).unresolved_threads[0].comment_ids.map(String));
+    });
   });
 });
