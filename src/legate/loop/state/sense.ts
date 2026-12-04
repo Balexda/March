@@ -539,6 +539,10 @@ export function shouldRefetchKnownPr(priorPr: any, live: OpenPrEntry | undefined
   // Incomplete review evidence (a failed or cut-short review page walk) fails the
   // merge gate closed, so re-read it rather than wait for unrelated activity.
   if (priorPr?.reviews_complete === false) return true;
+  // Incomplete finding evidence (a failed or cut-short thread page walk) would
+  // otherwise stay partial until unrelated activity, since resolving a thread
+  // need not bump updatedAt.
+  if (priorPr?.finding_evidence?.complete === false) return true;
   // Refresh stored snapshots from before Herald began recording reviewer verdicts.
   if (!Array.isArray(priorPr?.reviews) || typeof priorPr?.is_draft !== "boolean") return true;
   // Refresh stored snapshots from before Herald began recording the steering hold.

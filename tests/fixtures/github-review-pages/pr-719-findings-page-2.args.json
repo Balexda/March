@@ -1,0 +1,14 @@
+[
+  "api",
+  "graphql",
+  "-F",
+  "owner=Balexda",
+  "-F",
+  "name=March",
+  "-F",
+  "pr=719",
+  "-f",
+  "cursor=Y3Vyc29yOnYyOpK0MjAyNi0xMS0yNFQxMzo0Njo1MVrOu2N1Ow==",
+  "-f",
+  "query=query($owner: String!, $name: String!, $pr: Int!, $cursor: String!) {\n  repository(owner: $owner, name: $name) {\n    pullRequest(number: $pr) {\n      headRefOid\n      reviewThreads(first: 1, after: $cursor) {\n        totalCount\n        pageInfo { hasNextPage endCursor }\n        nodes {\n          id\n          isResolved\n          isOutdated\n          comments(first: 1) {\n            nodes {\n              body\n              author { login __typename }\n              createdAt\n              originalCommit { oid }\n              replyTo { id }\n            }\n          }\n        }\n      }\n    }\n  }\n}"
+]

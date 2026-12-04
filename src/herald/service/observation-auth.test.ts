@@ -271,6 +271,9 @@ it.skipIf(!sqliteAvailable)("observes independent profiles with scoped credentia
     expect(ended).toContainEqual({
       name: "herald.github.read", dispatchKey: undefined, error: true,
     });
+    expect(ended).toContainEqual({
+      name: "herald.pr.severity_parse", dispatchKey: "legacy", error: false,
+    });
     expect(ended).toContainEqual(expect.objectContaining({ name: "herald.observe.failed", error: true }));
     expect([...directories].every((dir) => !existsSync(dir))).toBe(true);
     expect(process.env.GH_TOKEN).toBeUndefined();

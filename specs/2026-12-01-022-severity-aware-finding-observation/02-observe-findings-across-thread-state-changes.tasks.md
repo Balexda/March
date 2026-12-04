@@ -18,7 +18,7 @@
 
 ### Tasks
 
-- [ ] **Collect bounded thread and origin evidence**
+- [x] **Collect bounded thread and origin evidence**
 
   Extend PR detail observation in `src/observe` using the [PR Observation contract](severity-aware-finding-observation.contracts.md#pr-observation) and the [data model](severity-aware-finding-observation.data-model.md). Reuse the US1 opening-comment adapter and existing repository-scoped access. Cover AS 2.1–2.3 and AS 2.6.
 
@@ -27,7 +27,7 @@
   - Bound pagination and represent unavailable or inconsistent pages and unusable identity or state as incomplete evidence. Preserve the existing failure path for unsuccessful PR detail reads.
   - Evaluate approval standing from decisive reviews on the opening comment's original commit strictly before creation. Keep each available origin field when the other is unknown.
 
-- [ ] **Publish additive evidence through Herald**
+- [x] **Publish additive evidence through Herald**
 
   Carry findings through Herald's snapshot comparison and existing `slice.pr.changed` event. Update the [Herald contract](../../docs/subsystems/herald/contract.md) and cover AS 2.1, AS 2.2, AS 2.5, AS 2.6, and SC-002.
 
@@ -36,7 +36,7 @@
   - A provenance-recorded observation sequence covers a first-seen resolved finding and an outdated unresolved finding. Compare legacy thread IDs, thread count, and needs-response count against the same baseline observation.
   - The event type set and the landing and fix inputs retain their existing behavior.
 
-- [ ] **Trace finding severity parsing**
+- [x] **Trace finding severity parsing**
 
   Instrument severity parsing on the Herald observation path using the existing Herald span helper. Document the span in the [observability guide](../../docs/Observability.md) and cover AS 2.4 and SC-003.
 

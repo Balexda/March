@@ -3,7 +3,7 @@ import { hasMarchReplyMarker } from "./march-bot.js";
 import { createGitHubRead, type GitHubReadClient } from "./github-read.js";
 import { TesseraClientError } from "../tessera/client.js";
 import { isBotActor, summarizeCodeRabbit, type CodeRabbitStanding } from "./coderabbit-review.js";
-import { observeReviewThreadOpening } from "./finding-severity.js";
+import { observeFindings, type FindingEvidence } from "./finding-evidence.js";
 import { resolveOriginRepo, sameGitHubRepo } from "../shared/github-remote.js";
 import { execFile } from "node:child_process";
 import { execTextInGroup } from "../shared/exec-group.js";
@@ -82,6 +82,8 @@ export interface SenseIoContext {
   readonly now?: () => string;
   /** Non-fatal warning sink (sync/sense warnings); defaults to a no-op. */
   readonly warn?: (message: string) => void;
+  /** Wrap finding classification for slice-scoped observation telemetry. */
+  readonly traceFindingParse?: (sliceId: string, parse: () => FindingEvidence) => FindingEvidence;
 }
 
 /** Local-vs-origin position of the checkout's default branch (#592). */
@@ -364,6 +366,25 @@ const REVIEW_PAGE_FIELDS = `pageInfo { hasNextPage endCursor }
           author { login __typename }
         }`;
 
+const THREAD_PAGE_FIELDS = `totalCount
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isResolved
+          isOutdated
+          comments(first: 1) {
+            nodes {
+              body
+              author { login __typename }
+              createdAt
+              originalCommit { oid }
+              replyTo { id }
+            }
+          }
+        }`;
+
+const MAX_EXTRA_THREAD_PAGES = 10;
+
 /** Timeout for an ambient `gh` read: `gh api graphql` and `gh pr view` (the Tessera path sets its own). */
 const GRAPHQL_EXEC_OPTIONS = { timeout: 30_000, killSignal: "SIGKILL" } as const;
 
@@ -372,7 +393,7 @@ const GRAPHQL_EXEC_OPTIONS = { timeout: 30_000, killSignal: "SIGKILL" } as const
  *  marked incomplete and the review gates fail closed. */
 const MAX_EXTRA_REVIEW_PAGES = 100;
 
-function reviewPageArgs(owner: string, name: string, pr: unknown, cursor: string): string[] {
+function observationPageArgs(owner: string, name: string, pr: unknown, cursor: string, connection: "reviews" | "reviewThreads"): string[] {
   return [
     "api",
     "graphql",
@@ -389,8 +410,8 @@ function reviewPageArgs(owner: string, name: string, pr: unknown, cursor: string
   repository(owner: $owner, name: $name) {
     pullRequest(number: $pr) {
       headRefOid
-      reviews(first: 100, after: $cursor) {
-        ${REVIEW_PAGE_FIELDS}
+      ${connection}(first: 100, after: $cursor) {
+        ${connection === "reviews" ? REVIEW_PAGE_FIELDS : THREAD_PAGE_FIELDS}
       }
     }
   }
@@ -507,6 +528,7 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
     prAuthor: string,
   ): Promise<{
     threads: any[];
+    findingEvidence?: FindingEvidence;
     reviews: any[];
     reviewObservations: ReviewObservation[];
     reviewHistory?: ReviewHistoryEntry[];
@@ -569,6 +591,9 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
           reactionGroups { content viewerHasReacted }
         }
       }
+      findingThreads: reviewThreads(first: 100) {
+        ${THREAD_PAGE_FIELDS}
+      }
       reviewThreads(first: 100) {
         nodes {
           isResolved
@@ -603,7 +628,8 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
     };
     const isMarchReply = (comment: any) => isApp(comment.author) || hasMarchReplyMarker(comment.body);
     const parsed = JSON.parse(output);
-    const pr = parsed?.data?.repository?.pullRequest || {};
+    const pr = parsed?.data?.repository?.pullRequest;
+    if (!pr) throw new Error("PR detail response is missing the pull request");
     // Follow the review cursor so >100-review PRs still yield complete evidence.
     // Each extra page re-reads headRefOid: if the head moved mid-walk the pages
     // describe different heads, so the evidence stays marked incomplete.
@@ -611,14 +637,18 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
     const reviewNodes: any[] = hasFirstPage ? [...pr.reviews.nodes] : [];
     let reviewPage = hasFirstPage ? pr.reviews.pageInfo : undefined;
     let reviewsComplete = reviewPage?.hasNextPage === false;
+    let reviewHistoryUsable = !parsed.errors?.length;
     const seenCursors = new Set<string>();
     for (let page = 0; reviewPage?.hasNextPage === true && page < MAX_EXTRA_REVIEW_PAGES; page++) {
       const cursor = reviewPage.endCursor;
       if (typeof cursor !== "string" || !cursor || seenCursors.has(cursor)) break;
       seenCursors.add(cursor);
       try {
-        const next = JSON.parse((await runGraphql(reviewPageArgs(repoOwnerName, repoName, prNumberValue, cursor))).output)
-          ?.data?.repository?.pullRequest;
+        const result = JSON.parse((await runGraphql(
+          observationPageArgs(repoOwnerName, repoName, prNumberValue, cursor, "reviews"),
+        )).output);
+        const next = result?.data?.repository?.pullRequest;
+        if (result?.errors?.length || !pr.headRefOid) reviewHistoryUsable = false;
         if (!next || next.headRefOid !== pr?.headRefOid) break;
         if (!Array.isArray(next.reviews?.nodes)) break;
         reviewNodes.push(...next.reviews.nodes);
@@ -630,6 +660,43 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
         break;
       }
     }
+    // Walk only the opening-comment connection. The legacy response sample
+    // below still uses the first 100 threads and up to 50 comments per thread.
+    const firstFindingPage = pr.findingThreads;
+    const findingNodes: unknown[] = Array.isArray(firstFindingPage?.nodes) ? [...firstFindingPage.nodes] : [];
+    let findingPage = firstFindingPage?.pageInfo;
+    const findingCursors = new Set<string>();
+    let findingsComplete = Array.isArray(firstFindingPage?.nodes) && !parsed.errors?.length;
+    for (let page = 0; findingsComplete && findingPage?.hasNextPage === true; page++) {
+      findingsComplete = false;
+      const cursor = findingPage.endCursor;
+      if (page >= MAX_EXTRA_THREAD_PAGES || typeof cursor !== "string" || !cursor || findingCursors.has(cursor)) break;
+      findingCursors.add(cursor);
+      try {
+        const nextResult = JSON.parse((await runGraphql(
+          observationPageArgs(repoOwnerName, repoName, prNumberValue, cursor, "reviewThreads"),
+        )).output);
+        const nextPr = nextResult?.data?.repository?.pullRequest;
+        const next = nextPr?.reviewThreads;
+        if (nextResult?.errors?.length || !pr.headRefOid || nextPr?.headRefOid !== pr.headRefOid ||
+            next?.totalCount !== firstFindingPage.totalCount || !Array.isArray(next?.nodes) || !next.nodes.length) break;
+        findingNodes.push(...next.nodes);
+        findingPage = next.pageInfo;
+        findingsComplete = true;
+      } catch {
+        // Preserve the evidence already collected and the untouched legacy sample.
+        break;
+      }
+    }
+    const parseFindings = () => observeFindings(
+      findingNodes,
+      findingsComplete && findingPage?.hasNextPage === false,
+      firstFindingPage?.totalCount,
+      reviewsComplete && reviewHistoryUsable ? reviewNodes : undefined,
+    );
+    const findingEvidence = sliceId && ctx.traceFindingParse
+      ? ctx.traceFindingParse(sliceId, parseFindings)
+      : parseFindings();
     const nodes = pr?.reviewThreads?.nodes || [];
     const threads = nodes
       .filter((thread: any) => thread && thread.isResolved === false)
@@ -640,13 +707,12 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
         const first = comments[0] || {};
         const last = comments[comments.length - 1] || first;
         const lastIsMarch = isMarchReply(last);
-        const opening = observeReviewThreadOpening(comments);
         return {
           id: first.databaseId,
           path: first.path,
           line: first.line,
           author: first.author?.login,
-          body_preview: opening.body_preview,
+          body_preview: String(first.body || "").slice(0, 140),
           last_author: last.author?.login,
           last_comment_at: last.createdAt,
           comment_count: comments.length,
@@ -724,6 +790,7 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
     if (!observed.complete) reviewsComplete = false;
     return {
       threads,
+      findingEvidence,
       reviews: reviewNodes.filter((review: any) => !isApp(review?.author)),
       reviewObservations: observed.observations,
       reviewHistory: observed.history,
@@ -774,6 +841,7 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
       review_decision: summary.reviewDecision,
       checks: checksSummary(summary.statusCheckRollup),
       failed_checks: failedChecks(summary.statusCheckRollup),
+      ...(graphql.findingEvidence ? { finding_evidence: graphql.findingEvidence } : {}),
       unresolved_threads: annotated,
       thread_count: annotated.length,
       needs_response_count: annotated.filter((thread: any) => thread.needs_response).length,
