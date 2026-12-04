@@ -1,13 +1,18 @@
 /**
  * @l1 @deterministic @ci
  */
+import { SpanStatusCode } from "@opentelemetry/api";
+import type { Span } from "@opentelemetry/sdk-trace-base";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { foldEvents, reduce, emptySystemState, type HeraldEvent } from "../herald/events.js";
 import { diffObserved } from "../herald/observe/diff.js";
+import { traceFindingParse } from "../herald/observe/severity-trace.js";
 import { getPrReviewRoundCounts } from "../herald/review-rounds.js";
 import type { LoopMeta } from "../legate/loop/meta.js";
 import type { LoopState } from "../legate/loop/state/types.js";
+import { initOtel } from "../observability/otel.js";
+import { spanIdForDispatch, traceIdForDispatch } from "../observability/trace-ids.js";
 
 // vi.mock is hoisted; close over a mutable handle so each test can route
 // execFile(command,args,…) output. sense-io's execText is the only execFile user.
@@ -471,7 +476,12 @@ describe("queryPrForBabysit", () => {
       const APPROVED_ON_B = "6040463816";
 
       /** Run the real observer against the recorded responses; `edit` names any derived variant. */
-      const observe = async (opts: { failPage2?: boolean; edit?: (page1: any) => void } = {}) => {
+      const observe = async (opts: {
+        failPage2?: boolean;
+        edit?: (page1: any) => void;
+        threadPage?: () => unknown;
+        traceParse?: typeof traceFindingParse;
+      } = {}) => {
         const page1 = structuredClone(recorded.page1);
         opts.edit?.(page1);
         const sent: string[][] = [];
@@ -479,29 +489,180 @@ describe("queryPrForBabysit", () => {
           if (!args.includes("graphql")) return recorded.summary;
           sent.push(args);
           if (!args.some((arg) => arg.startsWith("cursor="))) return JSON.stringify(page1);
+          if (args.includes("cursor=thread-page")) return JSON.stringify(opts.threadPage?.());
           if (opts.failPage2) throw new Error("recorded page unavailable");
           return JSON.stringify(recorded.page2);
         });
-        const io = createSenseIo({ meta: meta(), castra: fakeCastra(), env: {} });
-        const pr = await io.queryPrForBabysit({ pr: { number: 719 } }, { repo: { path: "/repo", owner_with_name: "Balexda/March" } });
+        const io = createSenseIo({ meta: meta(), castra: fakeCastra(), env: {}, traceFindingParse: opts.traceParse });
+        const pr = await io.queryPrForBabysit({ id: "test-forge", pr: { number: 719 } }, { repo: { path: "/repo", owner_with_name: "Balexda/March" } });
         return { pr, sent };
       };
 
-      it("matches the production query apart from the recorded page size", async () => {
+      it("retains the recorded queries with additive finding fields and the production page size", async () => {
         const { sent } = await observe();
         expect(sent).toHaveLength(2);
         sent.forEach((args, i) => {
-          expect(args.map((arg) => arg.replace("reviews(first: 100", "reviews(first: 2"))).toEqual(recorded.args[i]);
+          expect(args.map((arg) => arg
+            .replace("reviews(first: 100", "reviews(first: 2")
+            .replace(/      findingThreads: reviewThreads\(first: 100\) \{[\s\S]*?^      \}\n/gm, ""),
+          )).toEqual(recorded.args[i]);
         });
       });
 
-      it("produces the slice.pr.changed body the fold tests consume", async () => {
+      it("preserves replay of the recorded event and signals missing finding coverage in a new event", async () => {
         const { pr } = await observe();
         const loop = {
           perSlice: { "test-forge": { pr } }, sessions: [],
           mergePolicy: { byTaskType: { forge: { botApprovers: ["coderabbitai"] } } },
         } as unknown as LoopState;
-        expect(diffObserved(emptySystemState(), loop)).toEqual([JSON.parse(fixture("pr-719-slice-pr-changed.json"))]);
+        const legacy = JSON.parse(fixture("pr-719-slice-pr-changed.json"));
+        expect(foldEvents([{ ...legacy, source: "herald", ts: "2026-12-01T00:00:00Z", seq: 1 }])
+          .slices["test-forge"].pr).not.toHaveProperty("finding_evidence");
+        expect(diffObserved(emptySystemState(), loop)).toEqual([{
+          ...legacy,
+          pr: { ...legacy.pr, finding_evidence: { complete: false, threads: [] } },
+        }]);
+      });
+
+      // See the fixture README for the recorded openings and the fields
+      // deliberately varied to model a finding resolved between polls.
+      const origin = "4e63f7fa059fd9445594a493ae703f3c59de34e3";
+      const findingThread = (index: number) => {
+        const legacy = recorded.page1.data.repository.pullRequest.reviewThreads.nodes[index];
+        return {
+          id: `recorded-thread-${index}`,
+          isResolved: index === 0,
+          isOutdated: index === 1,
+          comments: { nodes: [{ ...legacy.comments.nodes[0], originalCommit: { oid: origin } }] },
+        };
+      };
+      const withFindings = (hasNextPage: boolean) => (page: any) => {
+        const pr = page.data.repository.pullRequest;
+        pr.reviewThreads.nodes[1].isResolved = false;
+        if (!hasNextPage) pr.reviewThreads.nodes.shift();
+        pr.findingThreads = {
+          nodes: [findingThread(1)],
+          totalCount: hasNextPage ? 2 : 1,
+          pageInfo: { hasNextPage, endCursor: "thread-page" },
+        };
+      };
+      const followUp = (nodes: unknown[], hasNextPage = false) => ({
+        data: { repository: { pullRequest: {
+          headRefOid: recorded.page1.data.repository.pullRequest.headRefOid,
+          reviewThreads: { nodes, totalCount: 2, pageInfo: { hasNextPage, endCursor: "thread-page" } },
+        } } },
+      });
+
+      it("publishes a first-seen resolved finding while retaining the outdated legacy response input", async () => {
+        const { pr: before } = await observe({ edit: withFindings(false) });
+        const { pr: after, sent } = await observe({
+          edit: withFindings(true),
+          threadPage: () => followUp([findingThread(1), findingThread(0)]),
+        });
+        expect(sent.find((args) => args.includes("cursor=thread-page"))?.join(" ")).toContain(
+          "reviewThreads(first: 100, after: $cursor)",
+        );
+        const loop = (pr: unknown) => ({
+          perSlice: { "test-forge": { pr } }, sessions: [],
+          mergePolicy: { byTaskType: { forge: { botApprovers: ["coderabbitai"] } } },
+        }) as unknown as LoopState;
+        const [baseline] = diffObserved(emptySystemState(), loop(before));
+        const prior = foldEvents([{ ...baseline, source: "herald", ts: "2026-12-01T00:00:00Z", seq: 1 } as HeraldEvent]);
+        const [change] = diffObserved(prior, loop(after));
+        expect(change).toMatchObject({
+          type: "slice.pr.changed",
+          pr: {
+            finding_evidence: { complete: true, threads: [
+              { thread_id: "recorded-thread-0", reviewer: "coderabbitai", classification: "bot", severity: "minor",
+                origin_sha: origin, raised_on_approved_head: false, resolved: true, outdated: false },
+              { thread_id: "recorded-thread-1", origin_sha: origin, resolved: false, outdated: true },
+            ] },
+            unresolved_threads: [{ id: 4680893436, needs_response: false }],
+            thread_count: 1,
+            needs_response_count: 0,
+          },
+        });
+        const { finding_evidence: evidence, ...legacyAfter } = after;
+        expect(evidence).not.toEqual(before.finding_evidence);
+        const { finding_evidence: baselineEvidence, ...legacyBefore } = before;
+        expect(baselineEvidence.threads).toHaveLength(1);
+        expect(legacyAfter).toEqual(legacyBefore);
+        reduce(prior, { ...change, source: "herald", ts: "2026-12-01T00:00:01Z", seq: 2 } as HeraldEvent);
+        expect(diffObserved(prior, loop(after))).toEqual([]);
+      });
+
+      it.each(["unavailable", "repeated cursor", "invalid state", "different head"] as const)(
+        "retains partial evidence on %s",
+        async (problem) => {
+          const threadPage = () => {
+            if (problem === "unavailable") throw new Error("follow-up unavailable");
+            const page = followUp(problem === "invalid state" ? [{ ...findingThread(0), isOutdated: null }] : [findingThread(1)],
+              problem === "repeated cursor");
+            if (problem === "different head") page.data.repository.pullRequest.headRefOid = "moved";
+            return page;
+          };
+          const { pr, sent } = await observe({ edit: withFindings(true), threadPage });
+          expect(sent.filter((args) => args.includes("cursor=thread-page"))).toHaveLength(1);
+          expect(pr.finding_evidence).toMatchObject({ complete: false, threads: [{ thread_id: "recorded-thread-1" }] });
+          expect(pr.unresolved_threads).toMatchObject([{ id: 4680893436 }]);
+        },
+      );
+
+      it("distinguishes a complete empty finding connection", async () => {
+        const { pr } = await observe({ edit: (page) => {
+          page.data.repository.pullRequest.findingThreads = { nodes: [], totalCount: 0, pageInfo: { hasNextPage: false } };
+        } });
+        expect(pr.finding_evidence).toEqual({ complete: true, threads: [] });
+      });
+
+      it("uses only the last decisive review per reviewer on the original head before creation", async () => {
+        const { pr } = await observe({
+          edit: (page) => {
+            withFindings(false)(page);
+            const details = page.data.repository.pullRequest;
+            const change = details.reviews.nodes[0];
+            details.reviews.nodes.push(
+              { ...change, state: "APPROVED", submittedAt: "2026-11-24T13:46:50Z" },
+              { ...change, submittedAt: "2026-11-24T13:46:51Z" }, // At creation, excluded.
+            );
+          },
+        });
+        expect(pr.finding_evidence.threads[0]).toMatchObject({ origin_sha: origin, raised_on_approved_head: true });
+        const { pr: partial } = await observe({ edit: withFindings(false), failPage2: true });
+        expect(partial.finding_evidence.threads[0]).toMatchObject({ origin_sha: origin, raised_on_approved_head: null });
+      });
+
+      it("traces normal fallbacks and propagates a parse exception through the detail read", async () => {
+        const tracer = initOtel({ MARCH_OTEL: "1" }).getTracer();
+        const start = tracer.startSpan.bind(tracer);
+        const spans: Span[] = [];
+        const spy = vi.spyOn(tracer, "startSpan").mockImplementation((...args) => {
+          const span = start(...args) as Span;
+          spans.push(span);
+          return span;
+        });
+        try {
+          const observeBody = (body: unknown) => observe({
+            traceParse: traceFindingParse,
+            edit: (page) => {
+              withFindings(false)(page);
+              page.data.repository.pullRequest.findingThreads.nodes[0].comments.nodes[0].body = body;
+            },
+          });
+          const { pr } = await observeBody("");
+          expect(pr.finding_evidence.threads[0]).toMatchObject({ classification: "bot", severity: "unknown" });
+          await expect(observeBody({ toString: null })).rejects.toThrow(TypeError);
+          expect(spans.map((span) => span.status.code)).toEqual([SpanStatusCode.UNSET, SpanStatusCode.ERROR]);
+          for (const span of spans) {
+            expect(span.ended).toBe(true);
+            expect(span.name).toBe("herald.pr.severity_parse");
+            expect(span.spanContext().traceId).toBe(traceIdForDispatch("test-forge"));
+            expect(span.parentSpanContext?.spanId).toBe(spanIdForDispatch("test-forge"));
+          }
+        } finally {
+          spy.mockRestore();
+          initOtel({});
+        }
       });
 
       it("keeps the legacy unresolved thread preview and shape for a recorded severity header", async () => {

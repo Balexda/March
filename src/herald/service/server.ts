@@ -25,6 +25,7 @@ import type {
   RegisterProfileInput,
 } from "../profiles/types.js";
 import { runObservation } from "../observe/observer.js";
+import { traceFindingParse } from "../observe/severity-trace.js";
 import { EventStore } from "./store.js";
 import type { EventStoreOptions } from "./types.js";
 
@@ -125,6 +126,7 @@ export function buildObserveDeps(meta: LoopMeta, app: FastifyInstance, tessera: 
   const io = createSenseIo({
     meta,
     tessera,
+    traceFindingParse,
     warn: (message: string) => app.log.warn({ component: "observe" }, message),
   });
   return {

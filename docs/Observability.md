@@ -148,6 +148,7 @@ you nothing):
 | span | when |
 |---|---|
 | `herald.pr.opened` / `herald.pr.merged` / `herald.pr.closed` / `herald.pr.changed` | a slice's PR state changed (name picked from the new state vs. the prior projection) |
+| `herald.pr.severity_parse` | Herald classifies opening comments for a slice PR detail read. A parse exception ends the span in error and surfaces as an observation error. Expected `unknown` and `unclassified` fallbacks end normally. |
 | `herald.output.changed` | a slice's recent session output changed (`march.output_error=true` when it carries a login/error) |
 | `herald.session.changed` | a worker session appeared / changed status / disappeared |
 | `herald.workers.changed` / `herald.queue.changed` | worker bucket counts or the smithy readiness queue moved |
@@ -174,10 +175,16 @@ so a single slice's trace reads end-to-end across `legate.dispatch → hatchery.
 name→event mapping lives in `describeChangeSpan`
 ([`src/herald/observe/observer.ts`](../src/herald/observe/observer.ts)).
 
+For a local check, enable `MARCH_OTEL=1` in Herald and open the slice trace
+in Grafana Explore using the local `otel-lgtm` Tempo source. The
+`herald.pr.severity_parse` trace ID equals `traceIdForDispatch(sliceId)`
+and its parent span ID equals `spanIdForDispatch(sliceId)`, the span ID of
+`legate.dispatch`.
+
 Two deliberate properties:
 
-- **Change-driven, like the event log itself.** A no-change tick emits *nothing*;
-  Herald spans appear only on activity. The high-frequency `GET /events` drain and
+- **Change-driven, like the event log itself.** A no-change tick emits no change spans.
+  A detail read still emits its severity parse span. The high-frequency `GET /events` drain and
   health polls are likewise left to the RED metrics, not traced. (Liveness is the
   heartbeat metric, not a per-tick span.)
 - **Herald never originates a dispatch trace.** Its slice spans are always

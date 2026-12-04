@@ -22,6 +22,20 @@ whose latest reply is from March has no response due. The existing CodeRabbit
 standing records `decision_is_bot: true` when the review list is complete and
 GitHub identifies the decisive review's author as a bot.
 
+PR snapshots in `slice.pr.changed` can include `finding_evidence` with
+`complete` and `threads`. Threads are sorted by stable GitHub thread ID and
+include `thread_id`, `reviewer`, `classification`, bot `severity`, `origin_sha`,
+`raised_on_approved_head`, `resolved`, and `outdated`. The approval field
+describes the latest decisive reviews on the original commit strictly before
+the opening comment. Unknown origin fields are independently nullable.
+A successful empty traversal has `complete: true` and an empty list. An
+unavailable, incomplete, or inconsistent traversal has `complete: false` and
+retains usable entries. Historical events and unsuccessful detail reads can
+omit the field. Evidence changes alone can emit the event.
+`unresolved_threads`, `thread_count`, and `needs_response_count` continue to
+use the first 100 threads and first 50 comments per thread, with outdated
+unresolved threads included in the same response calculation.
+
 PR snapshots in `slice.pr.changed` include a `reviews` array with one entry
 per reviewer identity. A human and a bot with matching normalized logins have
 separate entries. Each entry includes `login` (lowercase with the
