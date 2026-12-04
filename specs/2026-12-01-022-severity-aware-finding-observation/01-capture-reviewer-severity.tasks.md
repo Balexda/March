@@ -18,7 +18,7 @@
 
 ### Tasks
 
-- [ ] **Classify findings during PR observation**
+- [x] **Classify findings during PR observation**
 
   In `src/observe`, reuse bot identity recognition and apply the CodeRabbit severity adapter to full opening comments before preview projection. Make the classification available to US2 at the observation boundary and preserve the legacy unresolved view. Cover AS 1.1 and AS 1.2.
 
@@ -27,7 +27,7 @@
   - Recognized CodeRabbit markers map to `critical`, `major`, `minor`, or `nit` according to recorded evidence. Missing, unrecognized, or ambiguous markers and unsupported bot reviewers yield `unknown`. Replies supply neither the actor nor the marker.
   - Observation tests agree with provenance-recorded original CodeRabbit opening comments for every supported marker class, including a marker beyond the excerpt boundary. Verify fallback cases and the existing 140-character preview limit. Full bodies remain transient.
 
-- [ ] **Document how to add reviewer severity adapters**
+- [x] **Document how to add reviewer severity adapters**
 
   Document the registration and verification steps next to the observation source. Cover AS 1.3.
 

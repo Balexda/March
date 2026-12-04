@@ -3,6 +3,7 @@ import { hasMarchReplyMarker } from "./march-bot.js";
 import { createGitHubRead, type GitHubReadClient } from "./github-read.js";
 import { TesseraClientError } from "../tessera/client.js";
 import { isBotActor, summarizeCodeRabbit, type CodeRabbitStanding } from "./coderabbit-review.js";
+import { observeReviewThreadOpening } from "./finding-severity.js";
 import { resolveOriginRepo, sameGitHubRepo } from "../shared/github-remote.js";
 import { execFile } from "node:child_process";
 import { execTextInGroup } from "../shared/exec-group.js";
@@ -639,12 +640,13 @@ export function createSenseIo(ctx: SenseIoContext): SenseIo {
         const first = comments[0] || {};
         const last = comments[comments.length - 1] || first;
         const lastIsMarch = isMarchReply(last);
+        const opening = observeReviewThreadOpening(comments);
         return {
           id: first.databaseId,
           path: first.path,
           line: first.line,
           author: first.author?.login,
-          body_preview: String(first.body || "").slice(0, 140),
+          body_preview: opening.body_preview,
           last_author: last.author?.login,
           last_comment_at: last.createdAt,
           comment_count: comments.length,
