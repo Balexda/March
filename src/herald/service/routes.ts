@@ -26,7 +26,7 @@ import { projectReviewStates } from "./state-projection.js";
 import { buildInfo } from "../../shared/build-info.js";
 import type { AppendAttribution, EventStore } from "./store.js";
 import {
-  emptySystemState, REVIEW_BACKOFF_CAUSES, REVIEW_REQUEST_REASONS, sliceBranchVariants, stewardAttemptSuperseded,
+  activeReviewCap, reviewCapTargetMatches, REVIEW_ROUNDS_EXHAUSTED, emptySystemState, REVIEW_BACKOFF_CAUSES, REVIEW_REQUEST_REASONS, sliceBranchVariants, stewardAttemptSuperseded,
   STEWARD_QUESTION_CHARS, STEWARD_QUESTION_LIMIT, STEWARD_REVIEW_VERDICTS, STEWARD_SUMMARY_CHARS,
   type AppendEventInput, type EventType, type OperatorSliceAction, type SliceState, type StewardReviewVerdict,
 } from "../events.js";
@@ -76,6 +76,7 @@ export const OPERATOR_TOKEN_ENV = "MARCH_LEGATE_OPERATOR_TOKEN";
  * when configured. The Legate client sends the token on each append.
  */
 export const OPERATOR_REQUEST_TYPES: ReadonlySet<string> = new Set([
+  "slice.review-cap.acknowledged",
   "slice.merge.requested",
   "slice.relaunch.requested",
   "slice.requeue.requested",
@@ -133,6 +134,7 @@ const EVENT_TYPES: ReadonlySet<EventType> = new Set<EventType>([
   "slice.recovery.requested",
   "steward.relaunched",
   "slice.escalated",
+  "slice.review-cap.acknowledged",
   "slice.steward.review",
   "slice.steward.published",
   "slice.requeue.requested",
@@ -160,6 +162,7 @@ const SLICE_TYPES: ReadonlySet<string> = new Set([
   "slice.recovery.requested",
   "steward.relaunched",
   "slice.escalated",
+  "slice.review-cap.acknowledged",
   "slice.steward.review",
   "slice.steward.published",
   "slice.requeue.requested",
@@ -406,6 +409,24 @@ export function validateEvent(rawBody: Record<string, unknown>): EventValidation
       }
       body.outcome = outcome;
     }
+  }
+  const capEscalation = type === "slice.escalated" && body.reason === REVIEW_ROUNDS_EXHAUSTED;
+  if (capEscalation || type === "slice.review-cap.acknowledged") {
+    const target = capEscalation ? body.reviewCapPr as Record<string, unknown> | undefined : body;
+    if (typeof target?.repository !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(target.repository) ||
+        typeof target.prNumber !== "number" || !Number.isSafeInteger(target.prNumber) || target.prNumber < 1 ||
+        (type === "slice.review-cap.acknowledged" &&
+          (typeof body.escalationSeq !== "number" || !Number.isSafeInteger(body.escalationSeq) || body.escalationSeq < 1))) {
+      return { ok: false, error: "invalid review cap PR or escalation sequence." };
+    }
+    if (body.profile !== undefined && (typeof body.profile !== "string" || !body.profile.trim())) {
+      return { ok: false, error: "review cap profile must be a non-empty string." };
+    }
+    if (capEscalation) body.reviewCapPr = { repository: target.repository, prNumber: target.prNumber };
+    // Herald assigns the identity so a successful response represents this
+    // write and the escalation sequence refers to its real stream position.
+    delete body.id;
+    delete body.seq;
   }
   // A launch-failure class on an escalation (step 2) must be a known class and
   // policy with bounded evidence; normalize it so only the bounded copy is stored.
@@ -708,6 +729,26 @@ export async function registerRoutes(
         return { error: `event "${String(validation.input.type)}" requires the operator bearer token.` };
       }
     }
+    const input = validation.input;
+    if (input.type === "slice.review-cap.acknowledged" ||
+        (input.type === "slice.escalated" && input.reason === REVIEW_ROUNDS_EXHAUSTED)) {
+      if (input.type === "slice.review-cap.acknowledged" && !validation.attribution?.operator) {
+        reply.code(400);
+        return { error: "review cap acknowledgment requires operator attribution." };
+      }
+      // Read and append synchronously in Herald's owning EventStore.
+      const sys = store.projectionFor(input.profile || store.defaultProfile);
+      const cap = activeReviewCap(sys, Object.hasOwn(sys.slices, input.sliceId) ? sys.slices[input.sliceId] : undefined);
+      const target = input.type === "slice.review-cap.acknowledged" ? input : input.reviewCapPr;
+      if (!target || !cap || !reviewCapTargetMatches(cap, target) || (
+        input.type === "slice.review-cap.acknowledged"
+          ? cap.escalationSeq !== input.escalationSeq
+          : cap.escalationSeq !== undefined || cap.peak <= (cap.acknowledgedPeak ?? 0)
+      )) {
+        reply.code(409);
+        return { error: "review cap target is stale or has no applicable escalation." };
+      }
+    }
     const event = store.append(validation.input, undefined, validation.attribution);
     if (event.type === "slice.integration.failed") {
       startHeraldSpan({
@@ -971,6 +1012,10 @@ export async function registerRoutes(
     if (!validation.ok) {
       reply.code(422);
       return { error: validation.error };
+    }
+    if (validation.input.type === "slice.review-cap.acknowledged") {
+      reply.code(422);
+      return { error: "use POST /events to acknowledge the active PR review cap." };
     }
     // Stamp the corrective event with the audit attributes (admin/operator/note)
     // and the operator-chosen profile; it folds by its own type, identically to a

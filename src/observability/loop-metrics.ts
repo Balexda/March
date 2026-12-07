@@ -719,6 +719,7 @@ export const OPERATOR_ACTIONS = [
   "merge",
   "relaunch",
   "resend_threads",
+  "acknowledge_review_cap",
   "tick",
   "pause",
   "resume",

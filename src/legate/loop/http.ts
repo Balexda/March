@@ -1,3 +1,4 @@
+import { REVIEW_ROUNDS_EXHAUSTED, type ReviewCapPr } from "../../herald/events.js";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { bearerMatches } from "../../shared/bearer.js";
 import { threadCommentIds } from "./handlers/babysit.js";
@@ -74,6 +75,11 @@ export interface ProfileLeverResult extends OperatorActionResult {
 export interface SliceLeverInput extends OperatorFields {
   profile: string;
   sliceId: string;
+}
+
+/** Operator input to the PR review-cap acknowledgment endpoint. */
+export interface AcknowledgeReviewCapInput extends SliceLeverInput, ReviewCapPr {
+  escalationSeq: number;
 }
 
 /** Operator input to the review-thread resend endpoint (#593). */
@@ -179,6 +185,8 @@ export interface LoopHttpContext {
   readonly requeueSlice?: (input: RequeueInput) => Promise<RequeueResult>;
   /** Request the graduated recovery ladder for a slice (#593). */
   readonly requestRecovery?: (input: RecoverInput) => Promise<OperatorActionResult>;
+  /** Record an operator acknowledgment of an outstanding PR review cap. */
+  readonly acknowledgeReviewCap?: (input: AcknowledgeReviewCapInput) => Promise<OperatorActionResult>;
   /** Request an operator merge-now (#593). */
   readonly requestMerge?: (input: SliceLeverInput) => Promise<OperatorActionResult>;
   /** Request an operator steward relaunch (#593). */
@@ -378,6 +386,7 @@ export interface EscalationEntry {
    * console renders it and never derives its own.
    */
   remediation: Remediation | null;
+  review_cap?: ReviewCapPr & { escalationSeq: number; peak: number };
 }
 
 /** Extract the escalated slices from a profile's working state (pure; testable) —
@@ -388,13 +397,15 @@ export function escalationsForWorkingState(workingState: any): EscalationEntry[]
   if (!slices || typeof slices !== "object") return [];
   const out: EscalationEntry[] = [];
   for (const [sliceId, s] of Object.entries(slices as Record<string, any>)) {
-    if (!s || typeof s !== "object" || s.stage !== "escalated") continue;
-    const pr = s.pr;
+    if (!s || typeof s !== "object" || (s.stage !== "escalated" && !s.review_cap_hold)) continue;
+    const cap = s.review_cap_hold;
+    const pr = cap && s.pr?.number !== cap.prNumber ? { number: cap.prNumber } : s.pr;
     out.push({
       task: sliceId,
       branch: s.actual_branch ?? s.branch ?? null,
       pr: pr && (pr.number != null || pr.url != null) ? { number: pr.number ?? null, url: pr.url ?? null } : null,
-      reason: typeof s.escalated_reason === "string" ? s.escalated_reason : null,
+      reason: s.stage === "escalated" ? s.escalated_reason ?? null : REVIEW_ROUNDS_EXHAUSTED,
+      ...(cap ? { review_cap: { repository: cap.repository, prNumber: cap.prNumber, escalationSeq: cap.escalationSeq, peak: cap.peak } } : {}),
       session_id: s.worker_session_id ?? null,
       worktree_path: s.worktree_path ?? null,
       detail: typeof s.last_action_note === "string" ? s.last_action_note : null,
@@ -771,6 +782,18 @@ export function buildLoopServer(ctx: LoopHttpContext): FastifyInstance {
   // the head SHA re-read from GitHub. 409 for no PR / already merged / closed.
   // Replaces running `gh pr merge` out of band, so the merge is in the log.
   registerSliceLever(app, "/slices/:sliceId/merge", "merge", ctx.requestMerge);
+  registerSliceLever<AcknowledgeReviewCapInput>(
+    app, "/slices/:sliceId/acknowledge-review-cap", "acknowledge-review-cap", ctx.acknowledgeReviewCap,
+    ({ repository, prNumber, escalationSeq }) => {
+      if (typeof repository !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(repository) ||
+          typeof prNumber !== "number" || !Number.isSafeInteger(prNumber) || prNumber < 1 ||
+          typeof escalationSeq !== "number" || !Number.isSafeInteger(escalationSeq) || escalationSeq < 1) {
+        return { ok: false, error: "repository, positive integer prNumber and escalationSeq are required." };
+      }
+      return { ok: true, fields: { repository, prNumber, escalationSeq } };
+    },
+    200,
+  );
 
   // Operator RELAUNCH (#593): replace the slice's steward — remove a still-live
   // session (worktree kept) and attach a fresh one to the preserved PR/branch,

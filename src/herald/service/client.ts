@@ -7,7 +7,7 @@ import type { AdminEventRequest } from "./admin.js";
 import type { EventsPage } from "./types.js";
 
 export class HeraldClientError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly status?: number) {
     super(message);
     this.name = "HeraldClientError";
   }
@@ -178,7 +178,7 @@ export class HeraldClient {
       this.operatorToken ? { authorization: `Bearer ${this.operatorToken}` } : undefined,
     );
     if (status !== 201) {
-      throw new HeraldClientError(bodyError(body, `herald POST /events failed (${status})`));
+      throw new HeraldClientError(bodyError(body, `herald POST /events failed (${status})`), status);
     }
     return body as HeraldEvent;
   }

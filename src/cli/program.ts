@@ -1418,6 +1418,30 @@ leverOptions(
 });
 
 leverOptions(
+  legate.command("acknowledge-review-cap <sliceId> <repository> <prNumber> <escalationSeq>")
+    .description("Acknowledge the active PR review-round hold listed by the Legate escalations API."),
+).action(async (sliceId: string, repository: string, prNumber: string, escalationSeq: string, opts: LeverOpts) => {
+  commandHandled = true;
+  const id = requireSliceId(sliceId, "acknowledge-review-cap");
+  if (!id) return;
+  try {
+    const profile = await resolveSliceProfile(opts.profile, "acknowledge-review-cap");
+    if (!profile) return;
+    const result = await postLever(
+      "/slices/" + encodeURIComponent(id) + "/acknowledge-review-cap",
+      { profile, repository, prNumber: Number(prNumber), escalationSeq: Number(escalationSeq), ...leverAttribution(opts) },
+      "acknowledge-review-cap",
+    );
+    if (!result) return;
+    console.log("Review cap acknowledged for " + id + " (" + repository + " #" + prNumber + ").");
+    process.exitCode = SUCCESS;
+  } catch (err) {
+    process.stderr.write((err as Error).message + "\n");
+    process.exitCode = ERROR;
+  }
+});
+
+leverOptions(
   legate
     .command("merge <sliceId>")
     .description(
