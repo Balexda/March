@@ -301,8 +301,17 @@ export function queueForEntry(entry: { lastHeartbeat: any; lastDispatch?: any } 
       dispatchable: r?.dispatchable_count ?? 0,
       blocked: r?.blocked_count ?? 0,
       total: r?.pending_total ?? 0,
+      ...(Array.isArray(d?.items) && Array.isArray(d?.blocked)
+        ? {
+            stalledFrontier: d.items.filter((i: any) => i?.stalled === true).length,
+            blockedOnStalled: d.blocked.filter((b: any) => b?.stalled === true).length,
+          }
+        : {}),
     },
     items: d?.items ?? [],
+    // What each layer-1 row waits on, and how much of the frontier is stalled
+    // (no engine path moves it). Absent before the first tick with a graph.
+    ...(Array.isArray(d?.blocked) ? { blocked: d.blocked } : {}),
     checkout: d?.checkout ?? null,
   };
 }

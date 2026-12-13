@@ -441,11 +441,13 @@ function ensureInstruments(meter: Meter): void {
 
   // Ready plan items by dispatch decision (#592) — why `dispatchable` reads 0
   // while the plan still has dependency-free rows (archived_closed holds, spawn
-  // cap, in-flight). `decision` is the bounded DISPATCH_DECISIONS vocabulary.
+  // cap, in-flight), plus the layer-0 nodes dispatch skips (stalled partial
+  // merges, not-actionable containers). `decision` is the bounded
+  // DISPATCH_DECISIONS vocabulary.
   // Exported as `march_legate_dispatch_items{decision}`.
   const dispatchItems: ObservableGauge = meter.createObservableGauge(
     "march.legate.dispatch.items",
-    { description: "Ready plan items by dispatch decision (dispatch/spawn_cap/in_flight/recovery_*/archived_*)" },
+    { description: "Layer-0 plan items by dispatch decision (dispatch/spawn_cap/in_flight/recovery_*/held_*/archived_*/stalled_partial_merge/not_actionable)" },
   );
   dispatchItems.addCallback((result: ObservableResult) => {
     for (const s of latestByProfile.values()) {

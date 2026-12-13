@@ -12,6 +12,7 @@ import {
 } from "../pure/slice.js";
 import { emitLoopSpan } from "../../../observability/loop-spans.js";
 import { parseMs } from "../pure/self-heal.js";
+import { buildQueueFrontier } from "../pure/waits-on.js";
 import { isHardDownReason, parseAgentFailureReason } from "../spawn-breaker.js";
 
 /**
@@ -140,7 +141,6 @@ export async function apply(_decisions: DispatchDecision[], ctx: HandlerContext,
   // #592: publish WHY each ready item did or didn't dispatch, classified with the
   // same matchers assess() uses at the same moment (after completion).
   const rows = state.smithy.ok ? classifyReady(state.raw, state.smithy.ready, parseMs(state.ts), rearmed) : null;
-  if (rows) res.dispatchDecisions = rows;
   // Paused (#593): nothing launches or re-dispatches, so report those rows as
   // paused. Archive, in-flight and backoff reasons still hold and are kept.
   if (rows && state.dispatchPaused) {
@@ -174,6 +174,15 @@ export async function apply(_decisions: DispatchDecision[], ctx: HandlerContext,
     res.failures.push(...out.failures);
     if (out.mutated) res.mutated = true;
     await fireNotifications(deps, ts, out.notifications, res);
+  }
+
+  // `/queue` frontier (#queue-waits-on): annotate the final rows (after
+  // spawn_cap / paused), add the layer-0 nodes dispatch skips, and say what each
+  // layer-1 row waits on. Pure, from the graph already read this tick.
+  if (rows) {
+    const frontier = buildQueueFrontier(state.raw, state.smithy.status, state.smithy.ready, rows, ctx.meta?.profile || "<profile>");
+    res.dispatchDecisions = frontier.items;
+    res.queueBlocked = frontier.blocked;
   }
 
   // Feed the agent-health circuit-breaker from the un-gated failure list (see

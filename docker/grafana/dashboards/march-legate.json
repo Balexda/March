@@ -1830,7 +1830,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Why each dependency-free plan row did or did not dispatch last tick (#592). held_operator / held_until_input_changes / held_adopt rows are launch failures that need a change and are not retried (unpushed work in the way, an agent that declined until the plan changes, an open PR to adopt); the class and evidence are on `GET /escalations`. archived_closed/archived_merged rows are held by an archived slice; release a closed hold with `march legate requeue <heldBy> --profile <p>`; a merged hold also needs `--release-merged`, and only when the merged PR did not do this row's work (see `march legate queue`).",
+      "description": "Why each dependency-free plan row did or did not dispatch last tick (#592). held_operator / held_until_input_changes / held_adopt rows are launch failures that need a change and are not retried (unpushed work in the way, an agent that declined until the plan changes, an open PR to adopt); the class and evidence are on `GET /escalations`. archived_closed/archived_merged rows are held by an archived slice; release a closed hold with `march legate requeue <heldBy> --profile <p>`; a merged hold also needs `--release-merged`, and only when the merged PR did not do this row's work (see `march legate queue`). stalled_partial_merge / not_actionable rows are layer-0 nodes dispatch skips: a slice smithy marks in progress after its PR merged with tasks left (no engine path resumes it; an operator decision), or a container nothing dispatches. `GET /queue` (`march legate queue`) names each row's reason and lever, and lists what every blocked (layer-1) row waits on.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1908,7 +1908,7 @@
           "refId": "A"
         }
       ],
-      "title": "Ready rows by dispatch decision",
+      "title": "Layer-0 rows by dispatch decision",
       "type": "timeseries"
     },
     {
